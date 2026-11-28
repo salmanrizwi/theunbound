@@ -439,7 +439,8 @@ export class DashboardMetricsService {
     comparison: MetricPeriodComparison;
     baseCurrency: CurrencyCode;
   }): KeyBusinessMetrics {
-    const { bookings, leads, quotes, users, suppliers, currentUser, comparison, baseCurrency } = params;
+    const { bookings: rawBookings, leads, quotes, users, suppliers, currentUser, comparison, baseCurrency } = params;
+    const bookings = (rawBookings || []).filter(b => !b.isDeleted && !b.isArchived);
     const { currentRange, previousRange } = comparison;
 
     // Check financial permission
@@ -696,7 +697,8 @@ export class DashboardMetricsService {
     baseCurrency: CurrencyCode;
     isAuthorizedForFinance: boolean;
   }): BusinessPerformanceData {
-    const { bookings, leads, quotes, products, comparison, granularity, baseCurrency, isAuthorizedForFinance } = params;
+    const { bookings: rawBookings, leads, quotes, products, comparison, granularity, baseCurrency, isAuthorizedForFinance } = params;
+    const bookings = (rawBookings || []).filter(b => !b.isDeleted && !b.isArchived);
     const { currentRange } = comparison;
     let perfUnavailableCount = 0;
 
@@ -972,7 +974,8 @@ export class DashboardMetricsService {
     tasks: CalendarTask[];
     suppliers: Supplier[];
   }): NeedsAttentionItem[] {
-    const { leads, quotes, bookings, tasks, suppliers } = params;
+    const { leads, quotes, bookings: rawBookings, tasks, suppliers } = params;
+    const bookings = (rawBookings || []).filter(b => !b.isDeleted && !b.isArchived);
     const items: NeedsAttentionItem[] = [];
     const today = new Date();
     today.setHours(0, 0, 0, 0);
@@ -1258,7 +1261,8 @@ export class DashboardMetricsService {
     suppliers: Supplier[];
     todayDate?: Date;
   }): OperationsTodayData {
-    const { bookings, suppliers, todayDate = new Date() } = params;
+    const { bookings: rawBookings, suppliers, todayDate = new Date() } = params;
+    const bookings = (rawBookings || []).filter(b => !b.isDeleted && !b.isArchived);
     const todayStr = todayDate.toISOString().split('T')[0];
 
     const arrivals: OperationsTodayArrival[] = [];
@@ -1529,7 +1533,8 @@ export class DashboardMetricsService {
     quotes: Quotation[];
     suppliers: Supplier[];
   }): SystemAnalysisRiskIssue[] {
-    const { bookings, leads, quotes, suppliers } = params;
+    const { bookings: rawBookings, leads, quotes, suppliers } = params;
+    const bookings = (rawBookings || []).filter(b => !b.isDeleted && !b.isArchived);
     const issues: SystemAnalysisRiskIssue[] = [];
     const nowIso = new Date().toISOString();
 

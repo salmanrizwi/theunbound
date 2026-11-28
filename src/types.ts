@@ -342,6 +342,13 @@ export interface BookingOperationsPermissions {
   reverse_manual_discount?: boolean;
   view_discount_reports?: boolean;
   manage_payment_schedule?: boolean;
+  // Booking Lifecycle, Archive, Deletion & Manual Status Override Permissions
+  manage_booking_status?: boolean;
+  override_booking_status?: boolean;
+  archive_booking?: boolean;
+  restore_booking?: boolean;
+  delete_booking?: boolean;
+  hard_delete_booking?: boolean;
 }
 
 export interface SupplierPermissions {
@@ -4069,14 +4076,42 @@ export interface BookingTimelineEvent {
   metadata?: any;
 }
 
+export type BookingStatusManagementMode = 'AUTO' | 'MANUAL';
+
+export type BookingStatusUpdateSource =
+  | 'ADMIN'
+  | 'PAYMENT_AUTOMATION'
+  | 'SUPPLIER_AUTOMATION'
+  | 'PIPELINE_AUTOMATION'
+  | 'COMPLETION_AUTOMATION'
+  | 'CANCELLATION_AUTOMATION'
+  | 'CONFIRMATION_OVERRIDE'
+  | 'SCHEDULED_JOB'
+  | 'SYSTEM_AUTOMATION';
+
+export type BookingStatusTransitionResult =
+  | 'APPLIED'
+  | 'BLOCKED_MANUAL_OVERRIDE'
+  | 'NOOP';
+
 export interface BookingStatusHistoryItem {
   id: string;
+  bookingId?: string;
   previousStatus: string;
   newStatus: string;
+  previousMode?: BookingStatusManagementMode;
+  newMode?: BookingStatusManagementMode;
+  source?: BookingStatusUpdateSource | string;
   changedBy: string;
   changedByName: string;
+  changedByRole?: string;
   timestamp: string;
   reason: string;
+  relatedReference?: string;
+  idempotencyKey?: string;
+  applied?: boolean;
+  transitionResult?: BookingStatusTransitionResult;
+  blockedReason?: string;
 }
 
 export interface BookingDocumentItem {
@@ -4152,7 +4187,41 @@ export interface Booking {
   assignedTeamMemberNameSnapshot?: string;
   assignedTeamMemberEmailSnapshot?: string;
   hubName?: string;
+
+  // Controlled Booking Lifecycle: Archive & Soft/Hard Deletion
+  isArchived?: boolean;
+  archivedAt?: string;
+  archivedBy?: string;
+  archivedByName?: string;
+  archiveReason?: string;
+  restoredFromArchiveAt?: string;
+  restoredFromArchiveBy?: string;
+
   isDeleted?: boolean;
+  deletedAt?: string;
+  deletedBy?: string;
+  deletedByName?: string;
+  deletionReason?: string;
+  deletionType?: 'SOFT' | 'HARD';
+  restoredFromDeleteAt?: string;
+  restoredFromDeleteBy?: string;
+
+  // Authoritative Status Management & Persistent Admin Manual Override
+  statusManagementMode?: BookingStatusManagementMode;
+  manualStatusOverride?: boolean;
+  manualStatusOverrideAt?: string;
+  manualStatusOverrideBy?: string;
+  manualStatusOverrideByName?: string;
+  manualStatusOverrideReason?: string;
+  overrideReleasedAt?: string;
+  overrideReleasedBy?: string;
+  overrideReleasedByName?: string;
+  overrideReleaseReason?: string;
+  lastStatusUpdatedAt?: string;
+  lastStatusUpdatedBy?: string;
+  lastStatusUpdatedByName?: string;
+  lastStatusUpdateSource?: BookingStatusUpdateSource | string;
+  statusVersion?: number;
 
   assignmentStatus?: BookingAssignmentStatus;
   assignedAt?: string;
@@ -5378,6 +5447,15 @@ export type AuditAction =
   | 'BOOKING_CANCELLED'
   | 'BOOKING_CONFIRMED'
   | 'BOOKING_EMAIL_DISPATCHED'
+  | 'BOOKING_STATUS_AUTOMATION_BLOCKED'
+  | 'BOOKING_MANUAL_STATUS_OVERRIDE_SET'
+  | 'BOOKING_MANUAL_STATUS_OVERRIDE_RELEASED'
+  | 'BOOKING_ARCHIVED'
+  | 'BOOKING_RESTORED_FROM_ARCHIVE'
+  | 'BOOKING_SOFT_DELETED'
+  | 'BOOKING_RESTORED_FROM_DELETE'
+  | 'BOOKING_HARD_DELETED'
+  | 'PAYMENT_RECORDED'
   // General & Settings
   | 'STATUS_UPDATED'
   | 'SETTINGS_UPDATED'

@@ -254,7 +254,39 @@
         "paymentStatus": { "type": "string", "required": true },
         "travelDate": { "type": "string", "required": true },
         "createdAt": { "type": "string", "required": true },
-        "slaDeadline": { "type": "string", "required": false }
+        "slaDeadline": { "type": "string", "required": false },
+        "statusManagementMode": { "type": "string", "required": false, "enum": ["AUTO", "MANUAL"] },
+        "manualStatusOverride": { "type": "boolean", "required": false },
+        "manualStatusOverrideBy": { "type": "string", "required": false },
+        "manualStatusOverrideByName": { "type": "string", "required": false },
+        "manualStatusOverrideByRole": { "type": "string", "required": false },
+        "manualStatusOverrideAt": { "type": "string", "required": false },
+        "manualStatusOverrideReason": { "type": "string", "required": false },
+        "overrideReleasedAt": { "type": "string", "required": false },
+        "overrideReleasedBy": { "type": "string", "required": false },
+        "overrideReleasedByName": { "type": "string", "required": false },
+        "overrideReleaseReason": { "type": "string", "required": false },
+        "lastStatusUpdatedAt": { "type": "string", "required": false },
+        "lastStatusUpdatedBy": { "type": "string", "required": false },
+        "lastStatusUpdatedByName": { "type": "string", "required": false },
+        "lastStatusUpdateSource": { "type": "string", "required": false },
+        "statusVersion": { "type": "number", "required": false },
+        "statusHistory": { "type": "array", "required": false },
+        "isArchived": { "type": "boolean", "required": false },
+        "archivedAt": { "type": "string", "required": false },
+        "archivedBy": { "type": "string", "required": false },
+        "archivedByName": { "type": "string", "required": false },
+        "archiveReason": { "type": "string", "required": false },
+        "restoredFromArchiveAt": { "type": "string", "required": false },
+        "restoredFromArchiveBy": { "type": "string", "required": false },
+        "isDeleted": { "type": "boolean", "required": false },
+        "deletedAt": { "type": "string", "required": false },
+        "deletedBy": { "type": "string", "required": false },
+        "deletedByName": { "type": "string", "required": false },
+        "deletionReason": { "type": "string", "required": false },
+        "deletionType": { "type": "string", "required": false, "enum": ["SOFT", "HARD"] },
+        "restoredFromDeleteAt": { "type": "string", "required": false },
+        "restoredFromDeleteBy": { "type": "string", "required": false }
       }
     },
     "Hotel": {
@@ -1735,6 +1767,28 @@
         "status": { "type": "string", "required": false, "enum": ["ISSUED", "SUPERSEDED", "VOIDED", "DRAFT", "DELETED"] },
         "auditHistory": { "type": "array", "required": false },
         "createdAt": { "type": "string", "required": true, "maxLength": 64 }
+      }
+    },
+    "BookingStatusHistory": {
+      "collection": "booking_status_history",
+      "fields": {
+        "id": { "type": "string", "required": true, "maxLength": 128 },
+        "bookingId": { "type": "string", "required": true, "maxLength": 128 },
+        "previousStatus": { "type": "string", "required": true, "maxLength": 64 },
+        "newStatus": { "type": "string", "required": true, "maxLength": 64 },
+        "previousMode": { "type": "string", "required": true, "enum": ["AUTO", "MANUAL"] },
+        "newMode": { "type": "string", "required": true, "enum": ["AUTO", "MANUAL"] },
+        "source": { "type": "string", "required": true, "maxLength": 64 },
+        "transitionResult": { "type": "string", "required": true, "enum": ["APPLIED", "BLOCKED_MANUAL_OVERRIDE", "NOOP_UNCHANGED"] },
+        "applied": { "type": "boolean", "required": true },
+        "changedBy": { "type": "string", "required": true, "maxLength": 128 },
+        "changedByName": { "type": "string", "required": true, "maxLength": 160 },
+        "changedByRole": { "type": "string", "required": false, "maxLength": 64 },
+        "timestamp": { "type": "string", "required": true, "maxLength": 64 },
+        "reason": { "type": "string", "required": false, "maxLength": 2000 },
+        "blockedReason": { "type": "string", "required": false, "maxLength": 2000 },
+        "relatedReference": { "type": "string", "required": false, "maxLength": 256 },
+        "idempotencyKey": { "type": "string", "required": false, "maxLength": 256 }
       }
     }
   }

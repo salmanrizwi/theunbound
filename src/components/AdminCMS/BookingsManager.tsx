@@ -5,6 +5,15 @@ import { useAuth } from '../../context/AuthContext';
 import { useDisplayCurrency } from '../../context/DisplayCurrencyContext';
 import { resolveUserAccountManager } from '../../services/accountManagerService';
 import { resolveAuthoritativeBookingFinancials } from '../../services/bookingManualDiscountEngine';
+import {
+  isBookingManualOverrideActive,
+  resolveBookingLifecyclePermissions,
+  VALID_BOOKING_STATUSES
+} from '../../services/bookingStatusEngine';
+import {
+  restoreArchivedBookingViaApiAsync,
+  restoreDeletedBookingViaApiAsync
+} from '../../services/bookingLifecycleApiService';
 import { BookingDashboardCards } from '../Bookings/BookingDashboardCards';
 import { BookingOperationsDesk, DeskSection } from '../Bookings/BookingOperationsDesk';
 import { ManualOperationalBookingModal } from '../Bookings/ManualOperationalBookingModal';
@@ -29,7 +38,10 @@ import {
   TrendingUp,
   UserCheck,
   UserPlus,
-  RefreshCw
+  RefreshCw,
+  Archive,
+  Trash2,
+  Lock
 } from 'lucide-react';
 import { CalendarTask } from '../../types';
 
@@ -49,8 +61,12 @@ export const BookingsManager: React.FC<BookingsManagerProps> = ({
   const { user } = useAuth();
   const { convertForDisplay } = useDisplayCurrency();
   const db = AppDatabase.getInstance();
+  const lifecyclePerms = useMemo(() => resolveBookingLifecyclePermissions(user), [user]);
   
   const [bookings, setBookings] = useState<Booking[]>(() => db.getAllBookings());
+  const [archivedBookings, setArchivedBookings] = useState<Booking[]>(() => db.getArchivedBookings(user));
+  const [deletedBookings, setDeletedBookings] = useState<Booking[]>(() => db.getDeletedBookings(user));
+  const [lifecycleTab, setLifecycleTab] = useState<'ACTIVE' | 'ARCHIVED' | 'DELETED'>('ACTIVE');
   const [internalTeamMembers, setInternalTeamMembers] = useState(() => db.getEligibleInternalTeamMembers());
   const [selectedBookingId, setSelectedBookingId] = useState<string | null>(initialBookingId || null);
   const isHorizonSubTab = initialSubTab === 'HORIZON';
@@ -60,11 +76,35 @@ export const BookingsManager: React.FC<BookingsManagerProps> = ({
   const [currentPage, setCurrentPage] = useState(1);
   const bookingsPageSize = 25;
   const [activeFilter, setActiveFilter] = useState('ALL');
+  const [statusFilter, setStatusFilter] = useState<string>('ALL');
+  const [statusModeFilter, setStatusModeFilter] = useState<'ALL' | 'MANUAL' | 'AUTO'>('ALL');
   const [channelFilter, setChannelFilter] = useState('ALL');
   const [ownershipFilter, setOwnershipFilter] = useState<string>('ALL');
+  const [agencyFilter, setAgencyFilter] = useState<string>('ALL');
+  const [bookingDateFrom, setBookingDateFrom] = useState('');
+  const [bookingDateTo, setBookingDateTo] = useState('');
+  const [travelDateFrom, setTravelDateFrom] = useState('');
+  const [travelDateTo, setTravelDateTo] = useState('');
   const [isManualModalOpen, setIsManualModalOpen] = useState(false);
   const [isMigrating, setIsMigrating] = useState(false);
+  const [restoringBookingId, setRestoringBookingId] = useState<string | null>(null);
   const [migrationNotice, setMigrationNotice] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
+
+  const reloadBookingsState = () => {
+    setBookings(db.getAllBookings());
+    setArchivedBookings(db.getArchivedBookings(user));
+    setDeletedBookings(db.getDeletedBookings(user));
+    setInternalTeamMembers(db.getEligibleInternalTeamMembers());
+  };
+
+  // Ensure restricted tabs fall back cleanly if user permissions change
+  useEffect(() => {
+    if (lifecycleTab === 'DELETED' && !lifecyclePerms.canViewDeletedBookings) {
+      setLifecycleTab('ACTIVE');
+    } else if (lifecycleTab === 'ARCHIVED' && !lifecyclePerms.canViewArchivedBookings) {
+      setLifecycleTab('ACTIVE');
+    }
+  }, [lifecycleTab, lifecyclePerms.canViewArchivedBookings, lifecyclePerms.canViewDeletedBookings]);
 
   // When user switches to Booking Management -> Operational Horizon & Ground Dispatch Desk, clear any open booking detail view
   useEffect(() => {
@@ -83,7 +123,19 @@ export const BookingsManager: React.FC<BookingsManagerProps> = ({
 
   useEffect(() => {
     setCurrentPage(1);
-  }, [activeFilter, channelFilter, ownershipFilter]);
+  }, [
+    lifecycleTab,
+    activeFilter,
+    statusFilter,
+    statusModeFilter,
+    channelFilter,
+    ownershipFilter,
+    agencyFilter,
+    bookingDateFrom,
+    bookingDateTo,
+    travelDateFrom,
+    travelDateTo
+  ]);
 
   const handleRunMigration = () => {
     setIsMigrating(true);
@@ -94,8 +146,7 @@ export const BookingsManager: React.FC<BookingsManagerProps> = ({
         type: 'success',
         message: `Assignment reconciliation completed — Migrated/Updated: ${res.migratedCount}, Already Complete: ${res.alreadyAssignedCount}, Pending Owner: ${res.pendingInternalCount}, Pending Agent: ${res.pendingAgentCount}.`
       });
-      setBookings(db.getAllBookings());
-      setInternalTeamMembers(db.getEligibleInternalTeamMembers());
+      reloadBookingsState();
     } catch (e: any) {
       setMigrationNotice({
         type: 'error',
@@ -107,20 +158,21 @@ export const BookingsManager: React.FC<BookingsManagerProps> = ({
   };
 
   useEffect(() => {
+    reloadBookingsState();
     const unsub = db.subscribeToCollections(
       ['bookings', 'system_users', 'booking_pricing_snapshots', 'booking_manual_discounts'],
       () => {
-        setBookings(db.getAllBookings());
-        setInternalTeamMembers(db.getEligibleInternalTeamMembers());
+        reloadBookingsState();
       }
     );
     return unsub;
-  }, [db]);
+  }, [db, user?.id, user?.role]);
 
   useEffect(() => {
     if (initialBookingId) {
       const clean = initialBookingId.replace(/^#/, '').trim().toLowerCase();
-      const match = bookings.find(b => 
+      const pool = [...bookings, ...archivedBookings, ...deletedBookings];
+      const match = pool.find(b => 
         b.id === initialBookingId || 
         b.bookingReference === initialBookingId ||
         (b.id || '').toLowerCase() === clean ||
@@ -132,16 +184,46 @@ export const BookingsManager: React.FC<BookingsManagerProps> = ({
         setSelectedBookingId(initialBookingId);
       }
     }
-  }, [initialBookingId, bookings]);
+  }, [initialBookingId, bookings, archivedBookings, deletedBookings]);
 
   const handleSelectFilter = (filterKey: string) => {
+    setLifecycleTab('ACTIVE');
     setActiveFilter(filterKey);
   };
+
+  const tabDataset = useMemo(() => {
+    if (lifecycleTab === 'ARCHIVED') return archivedBookings;
+    if (lifecycleTab === 'DELETED') return deletedBookings;
+    return bookings;
+  }, [lifecycleTab, bookings, archivedBookings, deletedBookings]);
+
+  const agencyOptions = useMemo(() => {
+    const names = new Set<string>();
+    [...bookings, ...archivedBookings, ...deletedBookings].forEach(b => {
+      const ag = (b.agentAgencySnapshot || b.agencyName || '').trim();
+      if (ag) names.add(ag);
+    });
+    return Array.from(names).sort();
+  }, [bookings, archivedBookings, deletedBookings]);
+
+  const hasActiveFilters = Boolean(
+    activeFilter !== 'ALL' ||
+    statusFilter !== 'ALL' ||
+    statusModeFilter !== 'ALL' ||
+    channelFilter !== 'ALL' ||
+    ownershipFilter !== 'ALL' ||
+    agencyFilter !== 'ALL' ||
+    bookingDateFrom ||
+    bookingDateTo ||
+    travelDateFrom ||
+    travelDateTo ||
+    searchQuery
+  );
 
   // Filter Bookings
   const filteredBookings = useMemo(() => {
     const q = (debouncedSearchQuery || '').toLowerCase().trim();
-    return bookings.filter((b) => {
+    return tabDataset.filter((b) => {
       const matchesSearch = 
         !q ||
         (b.bookingReference || '').toLowerCase().includes(q) ||
@@ -159,6 +241,22 @@ export const BookingsManager: React.FC<BookingsManagerProps> = ({
 
       if (channelFilter !== 'ALL' && b.sourceType !== channelFilter) return false;
 
+      if (statusFilter !== 'ALL' && b.status !== statusFilter) return false;
+
+      const isManual = isBookingManualOverrideActive(b);
+      if (statusModeFilter === 'MANUAL' && !isManual) return false;
+      if (statusModeFilter === 'AUTO' && isManual) return false;
+
+      if (agencyFilter !== 'ALL') {
+        const ag = (b.agentAgencySnapshot || b.agencyName || '').trim();
+        if (ag !== agencyFilter) return false;
+      }
+
+      if (bookingDateFrom && (b.createdAt || '').slice(0, 10) < bookingDateFrom) return false;
+      if (bookingDateTo && (b.createdAt || '').slice(0, 10) > bookingDateTo) return false;
+      if (travelDateFrom && (b.travelStartDate || '').slice(0, 10) < travelDateFrom) return false;
+      if (travelDateTo && (b.travelStartDate || '').slice(0, 10) > travelDateTo) return false;
+
       // Ownership / Assigned Team Member Filter
       if (ownershipFilter === 'ASSIGNED_TO_ME') {
         if (b.assignedTeamMemberId !== user?.id) return false;
@@ -170,19 +268,41 @@ export const BookingsManager: React.FC<BookingsManagerProps> = ({
         if (b.assignedTeamMemberId !== ownershipFilter) return false;
       }
 
-      if (activeFilter === 'STATUS_NEW') return b.status === 'NEW' || b.status === 'PENDING_CONFIRMATION';
-      if (activeFilter === 'STATUS_TO_BE_PROCESSED') return b.status === 'TO_BE_PROCESSED';
-      if (activeFilter === 'STATUS_PROCESSING') return b.status === 'PROCESSING' || b.status === 'IN_PROGRESS';
-      if (activeFilter === 'STATUS_WAITING_FOR_UPDATE') return b.status === 'WAITING_FOR_UPDATE';
-      if (activeFilter === 'PAY_PENDING') return b.paymentStatus === 'PENDING_PAYMENT';
-      if (activeFilter === 'PAY_PARTIAL') return b.paymentStatus === 'PARTIALLY_PAID';
-      if (activeFilter === 'PAY_PAID') return b.paymentStatus === 'PAID';
-      if (activeFilter === 'CONFIRMED') return b.status === 'CONFIRMED';
-      if (activeFilter === 'UNALLOCATED') return b.items?.some(it => !it.supplierId && !it.supplierName);
+      if (lifecycleTab === 'ACTIVE') {
+        if (activeFilter === 'STATUS_NEW') return b.status === 'NEW' || b.status === 'PENDING_CONFIRMATION';
+        if (activeFilter === 'STATUS_TO_BE_PROCESSED') return b.status === 'TO_BE_PROCESSED';
+        if (activeFilter === 'STATUS_PROCESSING') return b.status === 'PROCESSING' || b.status === 'IN_PROGRESS';
+        if (activeFilter === 'STATUS_WAITING_FOR_UPDATE') return b.status === 'WAITING_FOR_UPDATE';
+        if (activeFilter === 'PAY_PENDING') return b.paymentStatus === 'PENDING_PAYMENT';
+        if (activeFilter === 'PAY_PARTIAL') return b.paymentStatus === 'PARTIALLY_PAID';
+        if (activeFilter === 'PAY_PAID') return b.paymentStatus === 'PAID';
+        if (activeFilter === 'DOCS_PENDING') return b.documentStatus === 'DOCUMENTS_PENDING' || (b.missingDocuments && b.missingDocuments.length > 0);
+        if (activeFilter === 'SUPPLIER_PENDING') return b.supplierAllocationStatus !== 'FULLY_CONFIRMED_BY_SUPPLIERS' && b.status !== 'CANCELLED' && b.status !== 'COMPLETED';
+        if (activeFilter === 'STATUS_CONFIRMED' || activeFilter === 'CONFIRMED') return b.status === 'CONFIRMED';
+        if (activeFilter === 'STATUS_CANCELLED') return b.status === 'CANCELLED';
+        if (activeFilter === 'STATUS_COMPLETED') return b.status === 'COMPLETED';
+        if (activeFilter === 'MODE_MANUAL') return isManual;
+        if (activeFilter === 'UNALLOCATED') return b.items?.some(it => !it.supplierId && !it.supplierName);
+      }
 
       return true;
     });
-  }, [bookings, debouncedSearchQuery, channelFilter, ownershipFilter, activeFilter, user?.id]);
+  }, [
+    tabDataset,
+    lifecycleTab,
+    debouncedSearchQuery,
+    channelFilter,
+    statusFilter,
+    statusModeFilter,
+    agencyFilter,
+    bookingDateFrom,
+    bookingDateTo,
+    travelDateFrom,
+    travelDateTo,
+    ownershipFilter,
+    activeFilter,
+    user?.id
+  ]);
 
   // Dedicated Booking Management -> Operational Horizon & Ground Dispatch Desk view
   // Exclusively accessible under Booking Management -> Operational Horizon & Ground Dispatch Desk
@@ -284,75 +404,212 @@ export const BookingsManager: React.FC<BookingsManagerProps> = ({
         </div>
       </div>
 
-      {/* Dashboard Status Metric Cards */}
+      {/* Dashboard Status Metric Cards (Active Bookings Only) */}
       <BookingDashboardCards
         bookings={bookings}
         activeFilter={activeFilter}
         onSelectFilter={handleSelectFilter}
       />
 
-      {/* Filter and Search Bar */}
-      <div className="bg-white rounded-2xl p-4 border border-slate-200 shadow-xs flex flex-col md:flex-row md:items-center justify-between gap-3">
-        <div className="relative flex-1">
-          <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
-          <input
-            id="input-search-bookings"
-            type="text"
-            value={searchQuery}
-            onChange={(e) => setSearchQuery(e.target.value)}
-            placeholder="Search bookings by Reference, Lead Passenger, Agency, or SKU..."
-            className="w-full pl-10 pr-4 py-2.5 rounded-xl text-xs bg-slate-50 border border-slate-200 text-slate-900 placeholder-slate-400 focus:bg-white focus:outline-hidden focus:border-[#008972] focus:ring-2 focus:ring-[#008972]/20 transition-all"
-          />
-        </div>
-
-        <div className="flex items-center gap-2 flex-wrap">
-          <select
-            id="select-ownership-filter"
-            value={ownershipFilter}
-            onChange={(e) => setOwnershipFilter(e.target.value)}
-            className="px-3.5 py-2.5 rounded-xl text-xs bg-white border border-slate-200 text-slate-700 font-semibold focus:outline-hidden focus:border-[#008972]"
+      {/* Lifecycle View Tabs (Active / Archived / Restricted Deleted) */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="inline-flex items-center p-1 rounded-2xl bg-slate-100 border border-slate-200 gap-1">
+          <button
+            type="button"
+            id="tab-bookings-active"
+            onClick={() => setLifecycleTab('ACTIVE')}
+            className={`px-4 py-2 rounded-xl text-xs font-bold transition-all cursor-pointer ${
+              lifecycleTab === 'ACTIVE'
+                ? 'bg-white text-slate-900 shadow-xs'
+                : 'text-slate-600 hover:text-slate-900'
+            }`}
           >
-            <option value="ALL">All Team Assignments</option>
-            <option value="UNASSIGNED">Unassigned (Pending Internal Owner)</option>
-            <option value="ASSIGNED_TO_ME">Assigned to Me (Owner)</option>
-            <option value="PENDING_AGENT">Pending Agent Association</option>
-            {internalTeamMembers.length === 0 ? (
-              <option value="" disabled>No active team members available</option>
-            ) : (
-              <optgroup label="Internal Team Members">
-                {internalTeamMembers.map(tm => (
-                  <option key={tm.id} value={tm.id}>
-                    {tm.name} ({tm.role})
-                  </option>
-                ))}
-              </optgroup>
-            )}
-          </select>
-
-          <select
-            id="select-channel-filter"
-            value={channelFilter}
-            onChange={(e) => setChannelFilter(e.target.value)}
-            className="px-3.5 py-2.5 rounded-xl text-xs bg-white border border-slate-200 text-slate-700 font-semibold focus:outline-hidden focus:border-[#008972]"
-          >
-            <option value="ALL">All Sources</option>
-            <option value="B2B_PORTAL">B2B Agent Portal</option>
-            <option value="DIRECT_WEB">Direct B2C Web</option>
-            <option value="MANUAL">Internal Ops / Manual</option>
-          </select>
-
-          {(activeFilter !== 'ALL' || ownershipFilter !== 'ALL') && (
+            Active Bookings ({bookings.length})
+          </button>
+          {lifecyclePerms.canViewArchivedBookings && (
             <button
-              onClick={() => {
-                setActiveFilter('ALL');
-                setOwnershipFilter('ALL');
-              }}
-              className="px-3.5 py-2.5 rounded-xl text-xs text-[#008972] hover:bg-[#008972]/10 border border-slate-200 flex items-center gap-1.5 font-bold transition-colors cursor-pointer"
+              type="button"
+              id="tab-bookings-archived"
+              onClick={() => setLifecycleTab('ARCHIVED')}
+              className={`px-4 py-2 rounded-xl text-xs font-bold transition-all inline-flex items-center gap-1.5 cursor-pointer ${
+                lifecycleTab === 'ARCHIVED'
+                  ? 'bg-white text-slate-900 shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
             >
-              <RotateCcw className="w-3.5 h-3.5" />
-              Reset Filters
+              <Archive className="w-3.5 h-3.5" />
+              <span>Archived ({archivedBookings.length})</span>
             </button>
           )}
+          {lifecyclePerms.canViewDeletedBookings && (
+            <button
+              type="button"
+              id="tab-bookings-deleted"
+              onClick={() => setLifecycleTab('DELETED')}
+              className={`px-4 py-2 rounded-xl text-xs font-bold transition-all inline-flex items-center gap-1.5 cursor-pointer ${
+                lifecycleTab === 'DELETED'
+                  ? 'bg-rose-700 text-white shadow-xs'
+                  : 'text-rose-700 hover:bg-rose-50'
+              }`}
+            >
+              <Trash2 className="w-3.5 h-3.5" />
+              <span>Deleted ({deletedBookings.length})</span>
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* Filter and Search Bar */}
+      <div className="bg-white rounded-2xl p-4 border border-slate-200 shadow-xs space-y-3">
+        <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
+          <div className="relative flex-1">
+            <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
+            <input
+              id="input-search-bookings"
+              type="text"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder="Search bookings by Reference, Lead Passenger, Agency, or SKU..."
+              className="w-full pl-10 pr-4 py-2.5 rounded-xl text-xs bg-slate-50 border border-slate-200 text-slate-900 placeholder-slate-400 focus:bg-white focus:outline-hidden focus:border-[#008972] focus:ring-2 focus:ring-[#008972]/20 transition-all"
+            />
+          </div>
+
+          <div className="flex items-center gap-2 flex-wrap">
+            <select
+              id="select-status-filter"
+              value={statusFilter}
+              onChange={(e) => setStatusFilter(e.target.value)}
+              className="px-3 py-2.5 rounded-xl text-xs bg-white border border-slate-200 text-slate-700 font-semibold focus:outline-hidden focus:border-[#008972]"
+            >
+              <option value="ALL">All Statuses</option>
+              {VALID_BOOKING_STATUSES.map(st => (
+                <option key={st.value} value={st.value}>
+                  {st.label}
+                </option>
+              ))}
+            </select>
+
+            <select
+              id="select-status-mode-filter"
+              value={statusModeFilter}
+              onChange={(e) => setStatusModeFilter(e.target.value as 'ALL' | 'MANUAL' | 'AUTO')}
+              className="px-3 py-2.5 rounded-xl text-xs bg-white border border-slate-200 text-slate-700 font-semibold focus:outline-hidden focus:border-[#008972]"
+            >
+              <option value="ALL">All Status Modes</option>
+              <option value="MANUAL">Manual Override Only</option>
+              <option value="AUTO">Automatic Mode Only</option>
+            </select>
+
+            <select
+              id="select-ownership-filter"
+              value={ownershipFilter}
+              onChange={(e) => setOwnershipFilter(e.target.value)}
+              className="px-3 py-2.5 rounded-xl text-xs bg-white border border-slate-200 text-slate-700 font-semibold focus:outline-hidden focus:border-[#008972]"
+            >
+              <option value="ALL">All Team Assignments</option>
+              <option value="UNASSIGNED">Unassigned (Pending Internal Owner)</option>
+              <option value="ASSIGNED_TO_ME">Assigned to Me (Owner)</option>
+              <option value="PENDING_AGENT">Pending Agent Association</option>
+              {internalTeamMembers.length === 0 ? (
+                <option value="" disabled>No active team members available</option>
+              ) : (
+                <optgroup label="Internal Team Members">
+                  {internalTeamMembers.map(tm => (
+                    <option key={tm.id} value={tm.id}>
+                      {tm.name} ({tm.role})
+                    </option>
+                  ))}
+                </optgroup>
+              )}
+            </select>
+
+            <select
+              id="select-channel-filter"
+              value={channelFilter}
+              onChange={(e) => setChannelFilter(e.target.value)}
+              className="px-3 py-2.5 rounded-xl text-xs bg-white border border-slate-200 text-slate-700 font-semibold focus:outline-hidden focus:border-[#008972]"
+            >
+              <option value="ALL">All Sources</option>
+              <option value="B2B_PORTAL">B2B Agent Portal</option>
+              <option value="DIRECT_WEB">Direct B2C Web</option>
+              <option value="MANUAL">Internal Ops / Manual</option>
+            </select>
+
+            {hasActiveFilters && (
+              <button
+                type="button"
+                onClick={() => {
+                  setActiveFilter('ALL');
+                  setStatusFilter('ALL');
+                  setStatusModeFilter('ALL');
+                  setChannelFilter('ALL');
+                  setOwnershipFilter('ALL');
+                  setAgencyFilter('ALL');
+                  setBookingDateFrom('');
+                  setBookingDateTo('');
+                  setTravelDateFrom('');
+                  setTravelDateTo('');
+                  setSearchQuery('');
+                }}
+                className="px-3.5 py-2.5 rounded-xl text-xs text-[#008972] hover:bg-[#008972]/10 border border-slate-200 flex items-center gap-1.5 font-bold transition-colors cursor-pointer"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+                Reset Filters
+              </button>
+            )}
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-3 pt-2 border-t border-slate-100 text-[11px] text-slate-600">
+          {agencyOptions.length > 0 && (
+            <div className="flex items-center gap-1.5">
+              <span className="font-bold text-slate-500">Agency:</span>
+              <select
+                value={agencyFilter}
+                onChange={(e) => setAgencyFilter(e.target.value)}
+                className="px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-xs font-semibold text-slate-700"
+              >
+                <option value="ALL">All Agencies</option>
+                {agencyOptions.map(ag => (
+                  <option key={ag} value={ag}>{ag}</option>
+                ))}
+              </select>
+            </div>
+          )}
+
+          <div className="flex items-center gap-1.5">
+            <span className="font-bold text-slate-500">Booked Date:</span>
+            <input
+              type="date"
+              value={bookingDateFrom}
+              onChange={(e) => setBookingDateFrom(e.target.value)}
+              className="px-2 py-1 rounded-lg border border-slate-200 bg-slate-50 text-xs"
+            />
+            <span>to</span>
+            <input
+              type="date"
+              value={bookingDateTo}
+              onChange={(e) => setBookingDateTo(e.target.value)}
+              className="px-2 py-1 rounded-lg border border-slate-200 bg-slate-50 text-xs"
+            />
+          </div>
+
+          <div className="flex items-center gap-1.5">
+            <span className="font-bold text-slate-500">Travel Date:</span>
+            <input
+              type="date"
+              value={travelDateFrom}
+              onChange={(e) => setTravelDateFrom(e.target.value)}
+              className="px-2 py-1 rounded-lg border border-slate-200 bg-slate-50 text-xs"
+            />
+            <span>to</span>
+            <input
+              type="date"
+              value={travelDateTo}
+              onChange={(e) => setTravelDateTo(e.target.value)}
+              className="px-2 py-1 rounded-lg border border-slate-200 bg-slate-50 text-xs"
+            />
+          </div>
         </div>
       </div>
 
@@ -557,30 +814,102 @@ export const BookingsManager: React.FC<BookingsManagerProps> = ({
 
                       {/* Status */}
                       <td className="py-4 px-4 align-top text-center whitespace-nowrap">
-                        <span className={`px-2.5 py-1 rounded-full text-[10px] font-bold border inline-block ${
-                          b.status === 'CONFIRMED'
-                            ? 'bg-emerald-50 text-emerald-800 border-emerald-300'
-                            : b.status === 'CANCELLED'
-                            ? 'bg-rose-50 text-rose-800 border-rose-300'
-                            : 'bg-amber-50 text-amber-800 border-amber-300'
-                        }`}>
-                          {b.status}
-                        </span>
+                        <div className="inline-flex flex-col items-center gap-1">
+                          <span className={`px-2.5 py-1 rounded-full text-[10px] font-bold border inline-block ${
+                            b.status === 'CONFIRMED'
+                              ? 'bg-emerald-50 text-emerald-800 border-emerald-300'
+                              : b.status === 'CANCELLED'
+                              ? 'bg-rose-50 text-rose-800 border-rose-300'
+                              : 'bg-amber-50 text-amber-800 border-amber-300'
+                          }`}>
+                            {b.status}
+                          </span>
+                          {isBookingManualOverrideActive(b) && (
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[9px] font-bold bg-indigo-50 text-indigo-800 border border-indigo-200">
+                              <Lock className="w-2.5 h-2.5" />
+                              MANUAL OVERRIDE
+                            </span>
+                          )}
+                          {b.isArchived && !b.isDeleted && (
+                            <span className="px-2 py-0.5 rounded-full text-[9px] font-bold bg-slate-100 text-slate-700 border border-slate-300">
+                              ARCHIVED
+                            </span>
+                          )}
+                          {b.isDeleted && (
+                            <span className="px-2 py-0.5 rounded-full text-[9px] font-bold bg-rose-100 text-rose-800 border border-rose-300">
+                              SOFT-DELETED
+                            </span>
+                          )}
+                        </div>
                       </td>
 
                       {/* Actions */}
                       <td className="py-4 px-4 align-top text-right whitespace-nowrap">
-                        <button
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            setInitialDeskSection('OVERVIEW');
-                            setSelectedBookingId(b.id);
-                          }}
-                          className="px-3 py-1.5 bg-slate-900 hover:bg-slate-800 text-white rounded-xl text-xs font-bold transition-all cursor-pointer inline-flex items-center gap-1 shadow-xs"
-                        >
-                          <span>Open Desk</span>
-                          <ArrowRight className="w-3 h-3" />
-                        </button>
+                        <div className="inline-flex items-center gap-1.5">
+                          {lifecycleTab === 'ARCHIVED' && lifecyclePerms.canRestoreArchivedBooking && (
+                            <button
+                              type="button"
+                              disabled={restoringBookingId === b.id}
+                              onClick={async (e) => {
+                                e.stopPropagation();
+                                setRestoringBookingId(b.id);
+                                const res = await restoreArchivedBookingViaApiAsync({
+                                  bookingId: b.id,
+                                  reason: 'Restored from Archived Bookings tab',
+                                  user
+                                });
+                                setRestoringBookingId(null);
+                                if (res.ok === false) {
+                                  setMigrationNotice({ type: 'error', message: res.error });
+                                } else {
+                                  setMigrationNotice({ type: 'success', message: `Booking ${b.bookingReference} restored to Active Bookings.` });
+                                  reloadBookingsState();
+                                }
+                              }}
+                              className="px-2.5 py-1.5 bg-emerald-700 hover:bg-emerald-800 text-white rounded-xl text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                            >
+                              <RotateCcw className="w-3 h-3" />
+                              <span>Restore</span>
+                            </button>
+                          )}
+                          {lifecycleTab === 'DELETED' && lifecyclePerms.canRestoreDeletedBooking && (
+                            <button
+                              type="button"
+                              disabled={restoringBookingId === b.id}
+                              onClick={async (e) => {
+                                e.stopPropagation();
+                                setRestoringBookingId(b.id);
+                                const res = await restoreDeletedBookingViaApiAsync({
+                                  bookingId: b.id,
+                                  reason: 'Restored from Deleted Bookings tab',
+                                  user
+                                });
+                                setRestoringBookingId(null);
+                                if (res.ok === false) {
+                                  setMigrationNotice({ type: 'error', message: res.error });
+                                } else {
+                                  setMigrationNotice({ type: 'success', message: `Booking ${b.bookingReference} restored from Deleted Bookings.` });
+                                  reloadBookingsState();
+                                }
+                              }}
+                              className="px-2.5 py-1.5 bg-emerald-700 hover:bg-emerald-800 text-white rounded-xl text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                            >
+                              <RotateCcw className="w-3 h-3" />
+                              <span>Restore</span>
+                            </button>
+                          )}
+                          <button
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setInitialDeskSection('OVERVIEW');
+                              setSelectedBookingId(b.id);
+                            }}
+                            className="px-3 py-1.5 bg-slate-900 hover:bg-slate-800 text-white rounded-xl text-xs font-bold transition-all cursor-pointer inline-flex items-center gap-1 shadow-xs"
+                          >
+                            <span>Open Desk</span>
+                            <ArrowRight className="w-3 h-3" />
+                          </button>
+                        </div>
                       </td>
                     </tr>
                   );

@@ -20,6 +20,7 @@ import { createPromotionRouter, createAdminPromotionRouter } from "./promotionSe
 import { createAdminBookingManualDiscountRouter } from "./bookingManualDiscountService";
 import { createUserCartRouter, createAdminUserCartRouter } from "./userCartService";
 import { createAdminSupplierAllocationRouter } from "./supplierAllocationService";
+import { createAdminBookingLifecycleRouter } from "./bookingLifecycleService";
 
 // Prevent unexpected unhandled crashes
 process.on('unhandledRejection', (reason) => {
@@ -104,6 +105,9 @@ export async function startServer() {
 
       // Secure Server-Side Consolidated Supplier Allocation & Net Cost Governance Router
       app.use("/api/admin/supplier-allocations", createAdminSupplierAllocationRouter());
+
+      // Secure Server-Side Admin Booking Lifecycle, Delete, Archive & Manual Status Override Router
+      app.use("/api/admin/bookings", createAdminBookingLifecycleRouter());
 
       // Centralized Live XE.com FX Currency Engine Router
       app.use("/api/fx", createFXRouter());

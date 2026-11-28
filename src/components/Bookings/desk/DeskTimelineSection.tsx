@@ -97,10 +97,46 @@ export const DeskTimelineSection: React.FC<DeskTimelineSectionProps> = ({
       });
     });
 
-    // De-duplicate by title + timestamp (within 1 second)
+    // 3. Map authoritative statusHistory (manual updates, override releases, blocked automated attempts)
+    (booking.statusHistory || []).forEach((entry, idx) => {
+      const isBlocked = entry.transitionResult === 'BLOCKED_MANUAL_OVERRIDE' || entry.applied === false;
+      const isRelease = entry.previousMode === 'MANUAL' && entry.newMode === 'AUTO';
+      const title = isBlocked
+        ? `AUTOMATED STATUS UPDATE BLOCKED (${entry.newStatus})`
+        : isRelease
+        ? `MANUAL OVERRIDE RELEASED (${entry.newStatus})`
+        : entry.source === 'ADMIN'
+        ? `ADMIN MANUAL STATUS OVERRIDE -> ${entry.newStatus}`
+        : `${(entry.source || 'SYSTEM').replace(/_/g, ' ')} -> ${entry.newStatus}`;
+
+      const description = isBlocked
+        ? entry.blockedReason ||
+          `Automated source (${entry.source || 'SYSTEM'}) attempted to change status to ${entry.newStatus}, but status remained ${entry.previousStatus} because Admin manual override is active.`
+        : isRelease
+        ? `Admin resumed automatic status management. Current status (${entry.newStatus}) preserved.`
+        : `Status transitioned from ${entry.previousStatus} to ${entry.newStatus} (Mode: ${entry.previousMode || 'AUTO'} -> ${entry.newMode || 'AUTO'}).`;
+
+      list.push({
+        id: entry.id || `sh-${idx}`,
+        timestamp: entry.timestamp,
+        category: 'STATUS',
+        title,
+        description,
+        actorName: entry.changedByName || 'System',
+        actorRole: entry.changedByRole,
+        previousValue: `${entry.previousStatus} (${entry.previousMode || 'AUTO'})`,
+        newValue: isBlocked
+          ? `Kept ${entry.previousStatus} (attempted ${entry.newStatus})`
+          : `${entry.newStatus} (${entry.newMode || 'AUTO'})`,
+        reason: entry.reason,
+        rawType: entry.transitionResult || 'STATUS_CHANGE'
+      });
+    });
+
+    // De-duplicate by id or title + timestamp (within 1 second)
     const seen = new Set<string>();
     const unique = list.filter(item => {
-      const key = `${item.title}-${item.timestamp.slice(0, 19)}`;
+      const key = `${item.title}-${(item.timestamp || '').slice(0, 19)}`;
       if (seen.has(key)) return false;
       seen.add(key);
       return true;
@@ -108,7 +144,7 @@ export const DeskTimelineSection: React.FC<DeskTimelineSectionProps> = ({
 
     // Sort descending by timestamp
     return unique.sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
-  }, [booking.timeline, booking.serviceItemActivities]);
+  }, [booking.timeline, booking.serviceItemActivities, booking.statusHistory]);
 
   // Filtered
   const filteredEvents = useMemo(() => {

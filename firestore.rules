@@ -1547,13 +1547,17 @@ service cloud.firestore {
           !('remainingTheUnboundMargin' in request.resource.data) &&
           !('adminManualDiscountTotal' in request.resource.data) &&
           !('manualDiscountAdjustments' in request.resource.data) &&
-          !('pricingSnapshotHistory' in request.resource.data)
+          !('pricingSnapshotHistory' in request.resource.data) &&
+          (!('statusManagementMode' in request.resource.data) || request.resource.data.statusManagementMode != 'MANUAL') &&
+          (!('manualStatusOverride' in request.resource.data) || request.resource.data.manualStatusOverride != true) &&
+          (!('isArchived' in request.resource.data) || request.resource.data.isArchived != true) &&
+          (!('isDeleted' in request.resource.data) || request.resource.data.isDeleted != true)
         )
       );
 
       // Update: Internal operations can update all operational fields, supplier allocations, and pricing
       // External booking owner / assigned agent:
-      // 1. Cannot touch any supplier or internal commercial fields under any circumstances
+      // 1. Cannot touch any supplier, internal commercial, override, archive, or delete fields
       // 2. Once booking is SUBMITTED or CONFIRMED, external agents CANNOT edit core booking details.
       //    They are restricted to managing passenger documentation (passports, PAN, visas).
       allow update: if canAccessCMSOperations() || (
@@ -1602,7 +1606,42 @@ service cloud.firestore {
             'agentVisibilityStatus',
             'lastReassignedAt',
             'lastReassignedByUserId',
-            'lastReassignedByUserNameSnapshot'
+            'lastReassignedByUserNameSnapshot',
+            'status',
+            'statusManagementMode',
+            'manualStatusOverride',
+            'manualStatusOverrideBy',
+            'manualStatusOverrideByName',
+            'manualStatusOverrideByRole',
+            'manualStatusOverrideAt',
+            'manualStatusOverrideReason',
+            'overrideReleasedAt',
+            'overrideReleasedBy',
+            'overrideReleasedByName',
+            'overrideReleasedReason',
+            'overrideReleaseReason',
+            'lastStatusUpdatedAt',
+            'lastStatusUpdatedBy',
+            'lastStatusUpdatedByName',
+            'lastStatusSource',
+            'lastStatusUpdateSource',
+            'statusVersion',
+            'statusHistory',
+            'isArchived',
+            'archivedAt',
+            'archivedBy',
+            'archivedByName',
+            'archiveReason',
+            'restoredFromArchiveAt',
+            'restoredFromArchiveBy',
+            'isDeleted',
+            'deletedAt',
+            'deletedBy',
+            'deletedByName',
+            'deletionReason',
+            'deletionType',
+            'restoredFromDeleteAt',
+            'restoredFromDeleteBy'
           ]) && (
             !(
               resource.data.status in ['SUBMITTED', 'CONFIRMED', 'PROCESSING', 'IN_PROGRESS', 'COMPLETED', 'CANCELLED'] ||
@@ -1618,22 +1657,24 @@ service cloud.firestore {
               'updatedBy',
               'updatedByRole',
               'updatedByEmail',
-              'isDeleted',
               'customerFacingNotes'
-            ]) && (
-              !('isDeleted' in request.resource.data) ||
-              request.resource.data.isDeleted == resource.data.isDeleted
-            )
+            ])
           )
         )
       );
 
-      // Deletion: STRICTLY RESERVED for Authorized Internal Operations
-      allow delete: if canAccessCMSOperations() || isValidAdminCMSData() || isResourceAdminOwned();
+      // Permanent Hard Deletion: STRICTLY RESERVED for Master / Super Admin
+      allow delete: if isSuperAdmin();
 
       // Subcollection: Booking activity log and operational timeline
       match /operations_history/{historyId} {
         allow read, write: if canAccessCMSOperations();
+      }
+
+      // Immutable subcollection: Booking status & override audit log
+      match /status_history/{entryId} {
+        allow get, list, create: if canAccessCMSOperations();
+        allow update, delete: if false;
       }
     }
 
@@ -2636,6 +2677,17 @@ service cloud.firestore {
         request.resource.data.id == resource.data.id &&
         request.resource.data.discoveredAt == resource.data.discoveredAt;
       allow delete: if isValidId(recordId) && isAuthorisedCartAdmin();
+    }
+
+    // Immutable Booking Status Transition & Override History Ledger
+    match /booking_status_history/{entryId} {
+      allow get, list: if isValidId(entryId) && canAccessCMSOperations();
+      allow create: if isValidId(entryId) && canAccessCMSOperations() &&
+        request.resource.data.id == entryId &&
+        request.resource.data.bookingId is string &&
+        request.resource.data.changedBy is string &&
+        request.resource.data.timestamp is string;
+      allow update, delete: if false;
     }
   }
 }

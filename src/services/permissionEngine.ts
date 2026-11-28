@@ -148,7 +148,13 @@ export function getDefaultPermissionsForRole(role: UserRole): UserPermissionAcce
           upload_invoices: true,
           view_internal_financials: true,
           override_confirmation: true,
-          manage_supplier_records: true
+          manage_supplier_records: true,
+          manage_booking_status: true,
+          override_booking_status: true,
+          archive_booking: true,
+          restore_booking: true,
+          delete_booking: true,
+          hard_delete_booking: role === 'SUPER_ADMIN'
         }
       };
 
@@ -281,7 +287,13 @@ export function getDefaultPermissionsForRole(role: UserRole): UserPermissionAcce
           upload_invoices: true,
           view_internal_financials: false,
           override_confirmation: false,
-          manage_supplier_records: true
+          manage_supplier_records: true,
+          manage_booking_status: true,
+          override_booking_status: true,
+          archive_booking: true,
+          restore_booking: false,
+          delete_booking: false,
+          hard_delete_booking: false
         }
       };
 
@@ -1023,7 +1035,10 @@ export function hasBookingOperationsPermission(
       cleanKey === 'confirm_service_items' ||
       cleanKey === 'generate_vouchers' ||
       cleanKey === 'upload_invoices' ||
-      cleanKey === 'manage_supplier_records'
+      cleanKey === 'manage_supplier_records' ||
+      cleanKey === 'manage_booking_status' ||
+      cleanKey === 'override_booking_status' ||
+      cleanKey === 'archive_booking'
     ) {
       return true;
     }
@@ -1498,9 +1513,26 @@ export function toB2BAgentBookingDTO(booking: any): B2BAgentBookingDTO {
     ? booking.customerNotes 
     : booking.customerNotes ? [booking.customerNotes] : [];
 
-  // Filter timeline entries to only customer-facing ones
+  // Filter timeline entries to only customer-facing ones (never expose internal override, archive, or delete events)
   const customerTimeline = (booking.auditLog || booking.timeline || [])
-    .filter((e: any) => !e.internalOnly && !e.isInternal && e.type !== 'SUPPLIER_ACTION' && e.type !== 'INTERNAL_NOTE')
+    .filter((e: any) => {
+      if (e.internalOnly || e.isInternal) return false;
+      if (e.type === 'SUPPLIER_ACTION' || e.type === 'INTERNAL_NOTE') return false;
+      const titleLower = String(e.title || '').toLowerCase();
+      const descLower = String(e.description || '').toLowerCase();
+      if (
+        titleLower.includes('override') ||
+        titleLower.includes('status mode') ||
+        titleLower.includes('archived') ||
+        titleLower.includes('soft-deleted') ||
+        titleLower.includes('deleted booking') ||
+        descLower.includes('manual status override') ||
+        descLower.includes('automatic status updates')
+      ) {
+        return false;
+      }
+      return true;
+    })
     .map((e: any) => ({
       id: e.id || `tl-${Math.random()}`,
       title: e.title || e.action || 'Booking Update',

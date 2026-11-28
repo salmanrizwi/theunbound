@@ -27,23 +27,27 @@ export const BookingDashboardCards: React.FC<BookingDashboardCardsProps> = ({
   activeFilter,
   onSelectFilter
 }) => {
-  // Compute exact live counts
-  const total = bookings.length;
-  const newBookings = bookings.filter(b => b.status === 'NEW' || b.status === 'PENDING_CONFIRMATION').length;
-  const toBeProcessed = bookings.filter(b => b.status === 'TO_BE_PROCESSED').length;
-  const processing = bookings.filter(b => b.status === 'PROCESSING' || b.status === 'IN_PROGRESS').length;
-  const waitingForUpdate = bookings.filter(b => b.status === 'WAITING_FOR_UPDATE').length;
+  // Strictly compute live counts from active (non-archived, non-deleted) bookings
+  const activeBookings = bookings.filter(b => !b.isDeleted && !b.isArchived);
+  const total = activeBookings.length;
+  const newBookings = activeBookings.filter(b => b.status === 'NEW' || b.status === 'PENDING_CONFIRMATION').length;
+  const toBeProcessed = activeBookings.filter(b => b.status === 'TO_BE_PROCESSED').length;
+  const processing = activeBookings.filter(b => b.status === 'PROCESSING' || b.status === 'IN_PROGRESS').length;
+  const waitingForUpdate = activeBookings.filter(b => b.status === 'WAITING_FOR_UPDATE').length;
   
-  const paymentPending = bookings.filter(b => b.paymentStatus === 'PENDING_PAYMENT').length;
-  const paymentPartially = bookings.filter(b => b.paymentStatus === 'PARTIALLY_PAID').length;
-  const paymentCompleted = bookings.filter(b => b.paymentStatus === 'PAID').length;
+  const paymentPending = activeBookings.filter(b => b.paymentStatus === 'PENDING_PAYMENT').length;
+  const paymentPartially = activeBookings.filter(b => b.paymentStatus === 'PARTIALLY_PAID').length;
+  const paymentCompleted = activeBookings.filter(b => b.paymentStatus === 'PAID').length;
   
-  const documentsPending = bookings.filter(b => b.documentStatus === 'DOCUMENTS_PENDING' || (b.missingDocuments && b.missingDocuments.length > 0)).length;
-  const supplierPending = bookings.filter(b => b.supplierAllocationStatus !== 'FULLY_CONFIRMED_BY_SUPPLIERS' && b.status !== 'CANCELLED' && b.status !== 'COMPLETED').length;
+  const documentsPending = activeBookings.filter(b => b.documentStatus === 'DOCUMENTS_PENDING' || (b.missingDocuments && b.missingDocuments.length > 0)).length;
+  const supplierPending = activeBookings.filter(b => b.supplierAllocationStatus !== 'FULLY_CONFIRMED_BY_SUPPLIERS' && b.status !== 'CANCELLED' && b.status !== 'COMPLETED').length;
   
-  const confirmed = bookings.filter(b => b.status === 'CONFIRMED').length;
-  const cancelled = bookings.filter(b => b.status === 'CANCELLED').length;
-  const completed = bookings.filter(b => b.status === 'COMPLETED').length;
+  const confirmed = activeBookings.filter(b => b.status === 'CONFIRMED').length;
+  const cancelled = activeBookings.filter(b => b.status === 'CANCELLED').length;
+  const completed = activeBookings.filter(b => b.status === 'COMPLETED').length;
+  const manualOverrideCount = activeBookings.filter(
+    b => b.statusManagementMode === 'MANUAL' || b.manualStatusOverride === true
+  ).length;
 
   const cards = [
     {
@@ -153,35 +157,52 @@ export const BookingDashboardCards: React.FC<BookingDashboardCardsProps> = ({
   ];
 
   return (
-    <div id="booking-dashboard-metrics-grid" className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-7 gap-3 mb-6">
-      {cards.map((card) => {
-        const Icon = card.icon;
-        const isActive = activeFilter === card.id;
-        return (
+    <div id="booking-dashboard-metrics-grid" className="space-y-2 mb-6">
+      <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-7 gap-3">
+        {cards.map((card) => {
+          const Icon = card.icon;
+          const isActive = activeFilter === card.id;
+          return (
+            <button
+              key={card.id}
+              id={`filter-btn-${card.id.toLowerCase()}`}
+              onClick={() => onSelectFilter(card.id)}
+              className={`p-3 rounded-2xl border text-left transition-all relative overflow-hidden flex flex-col justify-between cursor-pointer ${
+                isActive 
+                  ? `${card.activeBorder} ring-2 ring-[#00C6A6]/20 bg-teal-50/30 shadow-xs` 
+                  : 'border-slate-200 bg-white hover:border-slate-300 shadow-xs'
+              }`}
+            >
+              <div className="flex items-center justify-between gap-1 mb-2">
+                <span className={`p-1.5 rounded-xl ${card.color}`}>
+                  <Icon className="w-4 h-4" />
+                </span>
+                <span className={`text-xl font-black font-mono ${card.count > 0 ? 'text-slate-900' : 'text-slate-400'}`}>
+                  {card.count}
+                </span>
+              </div>
+              <p className="text-xs font-semibold text-slate-600 truncate">
+                {card.label}
+              </p>
+            </button>
+          );
+        })}
+      </div>
+      {manualOverrideCount > 0 && (
+        <div className="flex items-center justify-end">
           <button
-            key={card.id}
-            id={`filter-btn-${card.id.toLowerCase()}`}
-            onClick={() => onSelectFilter(card.id)}
-            className={`p-3 rounded-2xl border text-left transition-all relative overflow-hidden flex flex-col justify-between cursor-pointer ${
-              isActive 
-                ? `${card.activeBorder} ring-2 ring-[#00C6A6]/20 bg-teal-50/30 shadow-xs` 
-                : 'border-slate-200 bg-white hover:border-slate-300 shadow-xs'
+            type="button"
+            onClick={() => onSelectFilter(activeFilter === 'MODE_MANUAL' ? 'ALL' : 'MODE_MANUAL')}
+            className={`px-3 py-1 rounded-xl text-[11px] font-bold border transition-all cursor-pointer ${
+              activeFilter === 'MODE_MANUAL'
+                ? 'bg-indigo-600 text-white border-indigo-700'
+                : 'bg-indigo-50 text-indigo-800 border-indigo-200 hover:bg-indigo-100'
             }`}
           >
-            <div className="flex items-center justify-between gap-1 mb-2">
-              <span className={`p-1.5 rounded-xl ${card.color}`}>
-                <Icon className="w-4 h-4" />
-              </span>
-              <span className={`text-xl font-black font-mono ${card.count > 0 ? 'text-slate-900' : 'text-slate-400'}`}>
-                {card.count}
-              </span>
-            </div>
-            <p className="text-xs font-semibold text-slate-600 truncate">
-              {card.label}
-            </p>
+            Manual Status Override Active: {manualOverrideCount}
           </button>
-        );
-      })}
+        </div>
+      )}
     </div>
   );
 };

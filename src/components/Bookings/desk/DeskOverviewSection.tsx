@@ -3,6 +3,22 @@ import { Booking, User, BookingStatus } from '../../../types';
 import { AppDatabase } from '../../../services/db';
 import { formatCurrency } from '../../../services/pricingEngine';
 import { isInternalStaff, isExternalUser, canEditSubmittedBooking } from '../../../services/permissionEngine';
+import {
+  BookingDeletionDependencyReport,
+  isBookingManualOverrideActive,
+  resolveBookingLifecyclePermissions,
+  VALID_BOOKING_STATUSES
+} from '../../../services/bookingStatusEngine';
+import {
+  archiveBookingViaApiAsync,
+  checkBookingDeletionDependenciesViaApiAsync,
+  deleteBookingViaApiAsync,
+  fetchBookingStatusHistoryViaApiAsync,
+  releaseBookingStatusOverrideViaApiAsync,
+  restoreArchivedBookingViaApiAsync,
+  restoreDeletedBookingViaApiAsync,
+  updateBookingStatusViaApiAsync
+} from '../../../services/bookingLifecycleApiService';
 import { resolveAuthoritativeBookingFinancials } from '../../../services/bookingManualDiscountEngine';
 import { 
   Calendar, 
@@ -23,30 +39,40 @@ import {
   DollarSign,
   TrendingUp,
   Lock,
+  Unlock,
   X,
   History,
   UserCheck,
-  UserPlus
+  UserPlus,
+  Archive,
+  RotateCcw,
+  Trash2,
+  ShieldAlert
 } from 'lucide-react';
+import { BookingStatusHistoryItem } from '../../../types';
 
 interface DeskOverviewSectionProps {
   booking: Booking;
   currentUser: User | null;
   onNavigateToSection: (section: any) => void;
   onRefresh: () => void;
+  onBookingDeleted?: () => void;
 }
 
 export const DeskOverviewSection: React.FC<DeskOverviewSectionProps> = ({
   booking,
   currentUser,
   onNavigateToSection,
-  onRefresh
+  onRefresh,
+  onBookingDeleted
 }) => {
   const db = AppDatabase.getInstance();
 
   const isInternal = isInternalStaff(currentUser);
   const isExternal = isExternalUser(currentUser);
   const isSubmitted = booking.status !== 'DRAFT';
+  const lifecyclePerms = React.useMemo(() => resolveBookingLifecyclePermissions(currentUser), [currentUser]);
+  const manualOverrideActive = isBookingManualOverrideActive(booking);
 
   // Calculation helpers (Single Authoritative Pricing Snapshot Source)
   const authoritativeFinancials = resolveAuthoritativeBookingFinancials(booking);
@@ -66,16 +92,45 @@ export const DeskOverviewSection: React.FC<DeskOverviewSectionProps> = ({
     booking.items?.reduce((max, it) => Math.max(max, it.totalPax), 0) || 1;
   const registeredPax = booking.passengers?.length || 0;
 
+  // Inline Feedback Banner (replaces window.alert)
+  const [actionFeedback, setActionFeedback] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
+
   // Travel Dates Edit Modal State
   const [isDatesModalOpen, setIsDatesModalOpen] = useState(false);
   const [editStartDate, setEditStartDate] = useState(booking.travelStartDate || '');
   const [editEndDate, setEditEndDate] = useState(booking.travelEndDate || '');
   const [dateChangeReason, setDateChangeReason] = useState('');
 
-  // Status Change State
+  // Status Change & Manual Override State
   const [isStatusModalOpen, setIsStatusModalOpen] = useState(false);
   const [newStatus, setNewStatus] = useState<BookingStatus>(booking.status);
   const [statusReason, setStatusReason] = useState('');
+  const [isStatusBusy, setIsStatusBusy] = useState(false);
+  const [isReleaseOverrideModalOpen, setIsReleaseOverrideModalOpen] = useState(false);
+  const [releaseOverrideReason, setReleaseOverrideReason] = useState('');
+  const [isStatusHistoryModalOpen, setIsStatusHistoryModalOpen] = useState(false);
+  const [statusHistoryItems, setStatusHistoryItems] = useState<BookingStatusHistoryItem[]>(booking.statusHistory || []);
+  const [isLoadingStatusHistory, setIsLoadingStatusHistory] = useState(false);
+
+  // Archive / Restore Confirmation Modal State
+  const [isArchiveModalOpen, setIsArchiveModalOpen] = useState(false);
+  const [archiveReasonInput, setArchiveReasonInput] = useState('');
+  const [isRestoreArchiveModalOpen, setIsRestoreArchiveModalOpen] = useState(false);
+  const [isRestoreDeletedModalOpen, setIsRestoreDeletedModalOpen] = useState(false);
+  const [isLifecycleBusy, setIsLifecycleBusy] = useState(false);
+
+  // Two-Step Controlled Deletion Modal State
+  const [isDeleteModalOpen, setIsDeleteModalOpen] = useState(false);
+  const [deleteStep, setDeleteStep] = useState<1 | 2>(1);
+  const [deleteTypeChoice, setDeleteTypeChoice] = useState<'SOFT' | 'HARD'>('SOFT');
+  const [deletionReasonInput, setDeletionReasonInput] = useState('');
+  const [hardDeleteConfirmText, setHardDeleteConfirmText] = useState('');
+  const [deleteDepsReport, setDeleteDepsReport] = useState<BookingDeletionDependencyReport | null>(null);
+  const [isLoadingDeleteDeps, setIsLoadingDeleteDeps] = useState(false);
+
+  // In-app Unassign Confirm Modals (replaces window.confirm)
+  const [confirmUnassignAgentOpen, setConfirmUnassignAgentOpen] = useState(false);
+  const [confirmUnassignTeamMemberOpen, setConfirmUnassignTeamMemberOpen] = useState(false);
 
   // B2B Agent Booking Assignment State
   const [selectedBookingAgentId, setSelectedBookingAgentId] = useState('');
@@ -86,6 +141,11 @@ export const DeskOverviewSection: React.FC<DeskOverviewSectionProps> = ({
   const [teamMemberNotes, setTeamMemberNotes] = useState('');
   const [isAssigningTeamMember, setIsAssigningTeamMember] = useState(false);
   const [showAssignmentHistoryModal, setShowAssignmentHistoryModal] = useState(false);
+
+  React.useEffect(() => {
+    setNewStatus(booking.status);
+    setStatusHistoryItems(booking.statusHistory || []);
+  }, [booking.id, booking.status, booking.statusHistory]);
 
   const b2bAgents = React.useMemo(() => {
     return db.getUsers().filter(u => u.role === 'B2B_AGENT' && u.approvalStatus === 'APPROVED');
@@ -101,16 +161,22 @@ export const DeskOverviewSection: React.FC<DeskOverviewSectionProps> = ({
       db.assignBookingToAgent(booking.id, selectedBookingAgentId, currentUser);
       setIsAssigningBookingAgent(false);
       setSelectedBookingAgentId('');
+      setActionFeedback({ type: 'success', message: 'B2B partner agent assigned to booking.' });
       onRefresh();
     } catch (err: any) {
-      alert(err?.message || 'Failed to assign agent to booking');
+      setActionFeedback({ type: 'error', message: err?.message || 'Failed to assign agent to booking' });
     }
   };
 
-  const handleUnassignBookingAgent = () => {
-    if (!window.confirm('Are you sure you want to unassign this B2B Agent from this booking? The booking will no longer be visible to them in their portal.')) return;
-    db.unassignBooking(booking.id, currentUser, 'Unassigned from Operations Desk');
-    onRefresh();
+  const handleConfirmUnassignBookingAgent = () => {
+    try {
+      db.unassignBooking(booking.id, currentUser, 'Unassigned from Operations Desk');
+      setConfirmUnassignAgentOpen(false);
+      setActionFeedback({ type: 'success', message: 'B2B partner agent unassigned from booking.' });
+      onRefresh();
+    } catch (err: any) {
+      setActionFeedback({ type: 'error', message: err?.message || 'Failed to unassign B2B agent' });
+    }
   };
 
   const handleAssignTeamMember = () => {
@@ -120,19 +186,21 @@ export const DeskOverviewSection: React.FC<DeskOverviewSectionProps> = ({
       setIsAssigningTeamMember(false);
       setSelectedTeamMemberId('');
       setTeamMemberNotes('');
+      setActionFeedback({ type: 'success', message: 'Operational owner assigned.' });
       onRefresh();
     } catch (err: any) {
-      alert(err?.message || 'Failed to assign internal team member');
+      setActionFeedback({ type: 'error', message: err?.message || 'Failed to assign internal team member' });
     }
   };
 
-  const handleUnassignTeamMember = () => {
-    if (!window.confirm('Are you sure you want to unassign the operational owner? The booking will be marked as Pending Internal Assignment.')) return;
+  const handleConfirmUnassignTeamMember = () => {
     try {
       db.unassignBookingTeamMember(booking.id, currentUser, 'Unassigned from Operations Desk');
+      setConfirmUnassignTeamMemberOpen(false);
+      setActionFeedback({ type: 'success', message: 'Operational owner unassigned.' });
       onRefresh();
     } catch (err: any) {
-      alert(err?.message || 'Failed to unassign operational owner');
+      setActionFeedback({ type: 'error', message: err?.message || 'Failed to unassign operational owner' });
     }
   };
 
@@ -142,8 +210,7 @@ export const DeskOverviewSection: React.FC<DeskOverviewSectionProps> = ({
     if (!editStartDate || !editEndDate) return;
 
     const all = db.getAllBookings();
-    const b = all.find(item => item.id === booking.id);
-    if (!b) return;
+    const b = all.find(item => item.id === booking.id) || booking;
 
     const prevStart = b.travelStartDate;
     const prevEnd = b.travelEndDate;
@@ -166,25 +233,389 @@ export const DeskOverviewSection: React.FC<DeskOverviewSectionProps> = ({
 
     db.saveBooking(b, currentUser);
     setIsDatesModalOpen(false);
+    setActionFeedback({ type: 'success', message: 'Travel dates updated.' });
     onRefresh();
   };
 
-  // Save Status Change
-  const handleSaveStatus = (e: React.FormEvent) => {
+  const handleOpenStatusConfirmModal = () => {
+    setActionFeedback(null);
+    setIsStatusModalOpen(true);
+  };
+
+  const handleConfirmManualStatusUpdate = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (newStatus === 'CONFIRMED' && !readiness.canConfirm) {
-      alert(`Cannot confirm booking: ${(readiness.blockingReasons || []).join(', ')}`);
+    setIsStatusBusy(true);
+    setActionFeedback(null);
+    const res = await updateBookingStatusViaApiAsync({
+      bookingId: booking.id,
+      targetStatus: newStatus,
+      modeAction: 'MANUAL_UPDATE',
+      source: 'ADMIN',
+      reason: statusReason.trim() || undefined,
+      expectedStatusVersion: booking.statusVersion,
+      user: currentUser
+    });
+    setIsStatusBusy(false);
+    if (res.ok === false) {
+      setActionFeedback({ type: 'error', message: res.error });
       return;
     }
-
-    db.updateBookingStatus(booking.id, newStatus, currentUser);
     setIsStatusModalOpen(false);
+    setStatusReason('');
+    setActionFeedback({
+      type: 'success',
+      message: `${res.message} Automated workflow updates will not overwrite this status while Manual Override is active.`
+    });
     onRefresh();
+  };
+
+  const handleConfirmReleaseOverride = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setIsStatusBusy(true);
+    setActionFeedback(null);
+    const res = await releaseBookingStatusOverrideViaApiAsync({
+      bookingId: booking.id,
+      reason: releaseOverrideReason.trim() || undefined,
+      expectedStatusVersion: booking.statusVersion,
+      user: currentUser
+    });
+    setIsStatusBusy(false);
+    if (res.ok === false) {
+      setActionFeedback({ type: 'error', message: res.error });
+      return;
+    }
+    setIsReleaseOverrideModalOpen(false);
+    setReleaseOverrideReason('');
+    setActionFeedback({
+      type: 'success',
+      message: res.message
+    });
+    onRefresh();
+  };
+
+  const handleOpenStatusHistoryModal = async () => {
+    setIsStatusHistoryModalOpen(true);
+    setIsLoadingStatusHistory(true);
+    const res = await fetchBookingStatusHistoryViaApiAsync({
+      bookingId: booking.id,
+      user: currentUser
+    });
+    setIsLoadingStatusHistory(false);
+    if (res.ok) {
+      setStatusHistoryItems(res.history);
+    }
+  };
+
+  const handleConfirmArchiveBooking = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setIsLifecycleBusy(true);
+    setActionFeedback(null);
+    const res = await archiveBookingViaApiAsync({
+      bookingId: booking.id,
+      reason: archiveReasonInput.trim() || undefined,
+      user: currentUser
+    });
+    setIsLifecycleBusy(false);
+    if (res.ok === false) {
+      setActionFeedback({ type: 'error', message: res.error });
+      return;
+    }
+    setIsArchiveModalOpen(false);
+    setArchiveReasonInput('');
+    setActionFeedback({
+      type: 'success',
+      message: 'Booking archived. It has been removed from the active booking list while all financials, allocations, and audit records remain preserved.'
+    });
+    onRefresh();
+  };
+
+  const handleConfirmRestoreArchive = async () => {
+    setIsLifecycleBusy(true);
+    setActionFeedback(null);
+    const res = await restoreArchivedBookingViaApiAsync({
+      bookingId: booking.id,
+      reason: 'Restored from Booking Overview Desk',
+      user: currentUser
+    });
+    setIsLifecycleBusy(false);
+    if (res.ok === false) {
+      setActionFeedback({ type: 'error', message: res.error });
+      return;
+    }
+    setIsRestoreArchiveModalOpen(false);
+    setActionFeedback({
+      type: 'success',
+      message: 'Archived booking restored to the active booking list with its status and override state intact.'
+    });
+    onRefresh();
+  };
+
+  const handleConfirmRestoreDeleted = async () => {
+    setIsLifecycleBusy(true);
+    setActionFeedback(null);
+    const res = await restoreDeletedBookingViaApiAsync({
+      bookingId: booking.id,
+      reason: 'Restored from Booking Overview Desk',
+      user: currentUser
+    });
+    setIsLifecycleBusy(false);
+    if (res.ok === false) {
+      setActionFeedback({ type: 'error', message: res.error });
+      return;
+    }
+    setIsRestoreDeletedModalOpen(false);
+    setActionFeedback({
+      type: 'success',
+      message: 'Soft-deleted booking restored.'
+    });
+    onRefresh();
+  };
+
+  const handleOpenDeleteWorkflow = async () => {
+    setIsDeleteModalOpen(true);
+    setDeleteStep(1);
+    setDeleteTypeChoice('SOFT');
+    setDeletionReasonInput('');
+    setHardDeleteConfirmText('');
+    setDeleteDepsReport(null);
+    setIsLoadingDeleteDeps(true);
+    const res = await checkBookingDeletionDependenciesViaApiAsync({
+      bookingId: booking.id,
+      user: currentUser
+    });
+    setIsLoadingDeleteDeps(false);
+    if (res.ok) {
+      setDeleteDepsReport(res.report);
+    }
+  };
+
+  const handleExecuteDelete = async () => {
+    if (!deletionReasonInput.trim()) {
+      setActionFeedback({ type: 'error', message: 'A mandatory deletion reason is required.' });
+      return;
+    }
+    setIsLifecycleBusy(true);
+    setActionFeedback(null);
+    const res = await deleteBookingViaApiAsync({
+      bookingId: booking.id,
+      reason: deletionReasonInput.trim(),
+      deletionType: deleteTypeChoice,
+      confirmPermanentDelete: deleteTypeChoice === 'HARD' && hardDeleteConfirmText.trim().toUpperCase() === 'DELETE',
+      user: currentUser
+    });
+    setIsLifecycleBusy(false);
+    if (res.ok === false) {
+      setActionFeedback({ type: 'error', message: res.error });
+      return;
+    }
+    setIsDeleteModalOpen(false);
+    if (onBookingDeleted) {
+      onBookingDeleted();
+    } else {
+      onRefresh();
+    }
   };
 
   return (
     <div id="desk-overview-section" className="space-y-6">
-      {/* 0. B2B AGENT SUBMITTED READ-ONLY BANNER */}
+      {actionFeedback && (
+        <div
+          className={`p-3.5 rounded-2xl border text-xs flex items-center justify-between gap-3 ${
+            actionFeedback.type === 'success'
+              ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+              : 'bg-rose-50 border-rose-200 text-rose-900'
+          }`}
+        >
+          <span className="font-semibold">{actionFeedback.message}</span>
+          <button
+            type="button"
+            onClick={() => setActionFeedback(null)}
+            className="text-xs font-bold underline cursor-pointer shrink-0"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
+
+      {/* 0. ADMIN BOOKING STATUS, OVERRIDE & LIFECYCLE CONTROL PANEL (INTERNAL ONLY) */}
+      {isInternal && (
+        <div
+          id="admin-booking-lifecycle-panel"
+          className="bg-white rounded-3xl p-6 border border-slate-200 shadow-xs space-y-5"
+        >
+          <div className="flex flex-col md:flex-row md:items-center justify-between gap-3 pb-4 border-b border-slate-100">
+            <div>
+              <div className="flex flex-wrap items-center gap-2">
+                <h3 className="text-xs font-black uppercase tracking-wider text-slate-900 flex items-center gap-1.5">
+                  <ShieldCheck className="w-4 h-4 text-[#008f77]" />
+                  <span>Admin Booking Status &amp; Lifecycle Control</span>
+                </h3>
+                <span
+                  className={`px-2.5 py-0.5 rounded-full text-[10px] font-bold border ${
+                    booking.status === 'CONFIRMED'
+                      ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                      : booking.status === 'CANCELLED'
+                      ? 'bg-rose-50 text-rose-800 border-rose-200'
+                      : 'bg-amber-50 text-amber-800 border-amber-200'
+                  }`}
+                >
+                  Current Status: {booking.status}
+                </span>
+                <span
+                  className={`px-2.5 py-0.5 rounded-full text-[10px] font-bold border inline-flex items-center gap-1 ${
+                    manualOverrideActive
+                      ? 'bg-indigo-50 text-indigo-800 border-indigo-200'
+                      : 'bg-teal-50 text-[#008f77] border-teal-200'
+                  }`}
+                >
+                  {manualOverrideActive ? <Lock className="w-3 h-3" /> : <Unlock className="w-3 h-3" />}
+                  {manualOverrideActive ? 'Manual Override Active (Protected)' : 'Automatic Workflow Mode'}
+                </span>
+              </div>
+              {manualOverrideActive && (
+                <p className="text-[11px] text-indigo-800 mt-1.5">
+                  Manually set by <strong>{booking.manualStatusOverrideByName || 'Admin'}</strong>
+                  {booking.manualStatusOverrideAt
+                    ? ` on ${new Date(booking.manualStatusOverrideAt).toLocaleString()}`
+                    : ''}.
+                  {booking.manualStatusOverrideReason
+                    ? ` Reason: "${booking.manualStatusOverrideReason}".`
+                    : ''}{' '}
+                  System events (payments, supplier confirmations, scheduled jobs) will not overwrite this status until released.
+                </p>
+              )}
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={handleOpenStatusHistoryModal}
+                className="px-3 py-1.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                <History className="w-3.5 h-3.5" />
+                <span>Status History ({(booking.statusHistory || []).length})</span>
+              </button>
+
+              {manualOverrideActive && lifecyclePerms.canReleaseOverride && (
+                <button
+                  type="button"
+                  id="btn-release-status-override"
+                  onClick={() => setIsReleaseOverrideModalOpen(true)}
+                  className="px-3 py-1.5 rounded-xl bg-indigo-50 hover:bg-indigo-100 text-indigo-800 border border-indigo-200 text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Unlock className="w-3.5 h-3.5" />
+                  <span>Resume Automatic Status Updates</span>
+                </button>
+              )}
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-end">
+            {/* Manual Status Update Form */}
+            {lifecyclePerms.canManageStatus && (
+              <div className="lg:col-span-7 grid grid-cols-1 sm:grid-cols-12 gap-3 items-end">
+                <div className="sm:col-span-4">
+                  <label className="text-[10px] font-bold uppercase text-slate-500 block mb-1">
+                    Select Booking Status
+                  </label>
+                  <select
+                    id="select-admin-booking-status"
+                    value={newStatus}
+                    onChange={(e) => setNewStatus(e.target.value as BookingStatus)}
+                    className="w-full px-3 py-2 rounded-xl bg-slate-50 border border-slate-200 text-xs font-bold text-slate-900 focus:outline-none focus:border-[#008f77]"
+                  >
+                    {VALID_BOOKING_STATUSES.map(st => (
+                      <option key={st.value} value={st.value}>
+                        {st.label} ({st.value})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div className="sm:col-span-5">
+                  <label className="text-[10px] font-bold uppercase text-slate-500 block mb-1">
+                    Internal Reason / Note (Optional)
+                  </label>
+                  <input
+                    id="input-admin-status-reason"
+                    type="text"
+                    value={statusReason}
+                    onChange={(e) => setStatusReason(e.target.value)}
+                    placeholder="e.g. Verified offline via supplier contract..."
+                    className="w-full px-3 py-2 rounded-xl bg-slate-50 border border-slate-200 text-xs text-slate-900 focus:outline-none focus:border-[#008f77]"
+                  />
+                </div>
+                <div className="sm:col-span-3">
+                  <button
+                    type="button"
+                    id="btn-update-booking-status"
+                    onClick={handleOpenStatusConfirmModal}
+                    className="w-full px-3.5 py-2 rounded-xl bg-[#008f77] hover:bg-[#00705d] text-white text-xs font-bold cursor-pointer transition-colors"
+                  >
+                    Update Status
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {/* Archive / Restore / Delete Actions */}
+            <div className={`${lifecyclePerms.canManageStatus ? 'lg:col-span-5' : 'lg:col-span-12'} flex flex-wrap items-center justify-start lg:justify-end gap-2`}>
+              {!booking.isArchived && !booking.isDeleted && lifecyclePerms.canArchiveBooking && (
+                <button
+                  type="button"
+                  id="btn-archive-booking"
+                  onClick={() => {
+                    setArchiveReasonInput('');
+                    setIsArchiveModalOpen(true);
+                  }}
+                  className="px-3.5 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-800 border border-slate-300 text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Archive className="w-3.5 h-3.5" />
+                  <span>Archive Booking</span>
+                </button>
+              )}
+
+              {booking.isArchived && !booking.isDeleted && lifecyclePerms.canRestoreArchivedBooking && (
+                <button
+                  type="button"
+                  id="btn-restore-archived-booking"
+                  onClick={() => setIsRestoreArchiveModalOpen(true)}
+                  className="px-3.5 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" />
+                  <span>Restore Archived Booking</span>
+                </button>
+              )}
+
+              {booking.isDeleted && lifecyclePerms.canRestoreDeletedBooking && (
+                <button
+                  type="button"
+                  id="btn-restore-deleted-booking"
+                  onClick={() => setIsRestoreDeletedModalOpen(true)}
+                  className="px-3.5 py-2 rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" />
+                  <span>Restore Deleted Booking</span>
+                </button>
+              )}
+
+              {(!booking.isDeleted && lifecyclePerms.canSoftDeleteBooking) ||
+              (booking.isDeleted && lifecyclePerms.canHardDeleteBooking) ? (
+                <button
+                  type="button"
+                  id="btn-delete-booking"
+                  onClick={handleOpenDeleteWorkflow}
+                  className="px-3.5 py-2 rounded-xl bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  <span>Delete Booking</span>
+                </button>
+              ) : null}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* 0b. B2B AGENT SUBMITTED READ-ONLY BANNER */}
       {isExternal && isSubmitted && (
         <div className="p-4 rounded-2xl bg-sky-50 border border-sky-200 text-sky-950 flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-xs">
           <div className="flex items-center gap-3">
@@ -601,7 +1032,7 @@ export const DeskOverviewSection: React.FC<DeskOverviewSectionProps> = ({
                     </div>
                     <button
                       type="button"
-                      onClick={handleUnassignBookingAgent}
+                      onClick={() => setConfirmUnassignAgentOpen(true)}
                       className="px-2 py-1 rounded bg-white text-rose-600 hover:bg-rose-50 border border-rose-200 text-[10px] font-bold cursor-pointer"
                     >
                       Unassign
@@ -711,7 +1142,7 @@ export const DeskOverviewSection: React.FC<DeskOverviewSectionProps> = ({
                       </button>
                       <button
                         type="button"
-                        onClick={handleUnassignTeamMember}
+                        onClick={() => setConfirmUnassignTeamMemberOpen(true)}
                         className="px-2 py-1 rounded bg-white text-rose-600 hover:bg-rose-50 border border-rose-200 text-[10px] font-bold cursor-pointer"
                       >
                         Unassign
@@ -1091,6 +1522,634 @@ export const DeskOverviewSection: React.FC<DeskOverviewSectionProps> = ({
                 className="px-4 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold cursor-pointer"
               >
                 Close History
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* 7. MODAL: CONFIRM MANUAL BOOKING STATUS UPDATE */}
+      {isStatusModalOpen && (
+        <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4">
+          <form
+            onSubmit={handleConfirmManualStatusUpdate}
+            className="bg-white rounded-3xl max-w-md w-full p-6 shadow-2xl space-y-4"
+          >
+            <div className="flex items-center justify-between pb-3 border-b border-slate-100">
+              <h3 className="text-sm font-black text-slate-900 flex items-center gap-2">
+                <Lock className="w-4 h-4 text-indigo-700" />
+                Confirm Manual Booking Status Update
+              </h3>
+              <button
+                type="button"
+                onClick={() => setIsStatusModalOpen(false)}
+                className="p-1 rounded-lg text-slate-400 hover:text-slate-600 hover:bg-slate-100"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-3.5 rounded-2xl bg-slate-50 border border-slate-200 space-y-2 text-xs">
+              <div className="flex items-center justify-between">
+                <span className="text-slate-500 font-semibold">Previous Status</span>
+                <span className="font-mono font-bold text-slate-800">{booking.status}</span>
+              </div>
+              <div className="flex items-center justify-between">
+                <span className="text-slate-500 font-semibold">New Selected Status</span>
+                <span className="font-mono font-black text-[#008f77]">{newStatus}</span>
+              </div>
+              <div className="flex items-center justify-between pt-1 border-t border-slate-200">
+                <span className="text-slate-500 font-semibold">Status Management Mode</span>
+                <span className="font-bold text-indigo-700">MANUAL OVERRIDE</span>
+              </div>
+            </div>
+
+            {newStatus === 'CONFIRMED' && !readiness.canConfirm && (
+              <div className="p-3 rounded-2xl bg-amber-50 border border-amber-200 text-[11px] text-amber-900 space-y-1">
+                <p className="font-bold">Operational Readiness Advisory:</p>
+                <p>{(readiness.blockingReasons || []).join('; ')}. Confirming manually will override workflow readiness gates.</p>
+              </div>
+            )}
+
+            <p className="text-xs text-slate-600 leading-relaxed">
+              The system will remember this manual status override and prevent automated payment, supplier, or scheduled workflow events from overwriting <strong>{newStatus}</strong> until an authorized Admin releases the override.
+            </p>
+
+            <div>
+              <label className="text-[10px] font-bold uppercase text-slate-500 block mb-1">
+                Internal Reason / Audit Note
+              </label>
+              <textarea
+                rows={2}
+                value={statusReason}
+                onChange={(e) => setStatusReason(e.target.value)}
+                placeholder="Optional internal explanation for status change..."
+                className="w-full px-3 py-2 rounded-xl bg-slate-50 border border-slate-200 text-xs focus:outline-none focus:border-[#008f77]"
+              />
+            </div>
+
+            <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-100">
+              <button
+                type="button"
+                disabled={isStatusBusy}
+                onClick={() => setIsStatusModalOpen(false)}
+                className="px-4 py-2 rounded-xl text-xs font-bold text-slate-600 hover:bg-slate-100 cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                id="btn-confirm-manual-status-save"
+                disabled={isStatusBusy}
+                className="px-4 py-2 rounded-xl bg-[#008f77] hover:bg-[#00705d] text-white text-xs font-bold cursor-pointer disabled:opacity-50"
+              >
+                {isStatusBusy ? 'Saving...' : 'Confirm Status Update'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* 8. MODAL: RELEASE MANUAL STATUS OVERRIDE */}
+      {isReleaseOverrideModalOpen && (
+        <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4">
+          <form
+            onSubmit={handleConfirmReleaseOverride}
+            className="bg-white rounded-3xl max-w-md w-full p-6 shadow-2xl space-y-4"
+          >
+            <div className="flex items-center justify-between pb-3 border-b border-slate-100">
+              <h3 className="text-sm font-black text-slate-900 flex items-center gap-2">
+                <Unlock className="w-4 h-4 text-indigo-700" />
+                Resume Automatic Status Updates
+              </h3>
+              <button
+                type="button"
+                onClick={() => setIsReleaseOverrideModalOpen(false)}
+                className="p-1 rounded-lg text-slate-400 hover:text-slate-600 hover:bg-slate-100"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <p className="text-xs text-slate-700 leading-relaxed">
+              Releasing the manual override switches status management back to <strong>Automatic Mode</strong>.
+              The current status (<strong>{booking.status}</strong>) will remain unchanged right now, and future automatic payment or supplier workflow events will resume updating the status.
+            </p>
+
+            <div>
+              <label className="text-[10px] font-bold uppercase text-slate-500 block mb-1">
+                Release Note (Optional)
+              </label>
+              <input
+                type="text"
+                value={releaseOverrideReason}
+                onChange={(e) => setReleaseOverrideReason(e.target.value)}
+                placeholder="e.g. Returning booking to automated pipeline..."
+                className="w-full px-3 py-2 rounded-xl bg-slate-50 border border-slate-200 text-xs focus:outline-none focus:border-[#008f77]"
+              />
+            </div>
+
+            <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-100">
+              <button
+                type="button"
+                disabled={isStatusBusy}
+                onClick={() => setIsReleaseOverrideModalOpen(false)}
+                className="px-4 py-2 rounded-xl text-xs font-bold text-slate-600 hover:bg-slate-100 cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                id="btn-confirm-release-override"
+                disabled={isStatusBusy}
+                className="px-4 py-2 rounded-xl bg-indigo-700 hover:bg-indigo-800 text-white text-xs font-bold cursor-pointer disabled:opacity-50"
+              >
+                {isStatusBusy ? 'Releasing...' : 'Resume Automatic Updates'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* 9. MODAL: IMMUTABLE STATUS HISTORY LEDGER */}
+      {isStatusHistoryModalOpen && (
+        <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white rounded-3xl max-w-2xl w-full p-6 shadow-2xl space-y-4 max-h-[85vh] flex flex-col">
+            <div className="flex items-center justify-between pb-3 border-b border-slate-100 shrink-0">
+              <div>
+                <h3 className="text-sm font-black text-slate-900 flex items-center gap-2">
+                  <History className="w-4 h-4 text-[#008f77]" />
+                  Booking Status &amp; Override History
+                </h3>
+                <p className="text-xs text-slate-500">
+                  Immutable log of manual status updates, override releases, and blocked automatic transitions.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setIsStatusHistoryModalOpen(false)}
+                className="p-1 rounded-lg text-slate-400 hover:text-slate-600 hover:bg-slate-100"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="overflow-y-auto space-y-2.5 pr-1 grow">
+              {isLoadingStatusHistory ? (
+                <div className="p-8 text-center text-xs text-slate-500">Loading status history...</div>
+              ) : statusHistoryItems.length === 0 ? (
+                <div className="p-8 text-center text-xs text-slate-400">
+                  No status transition history entries recorded yet for this booking.
+                </div>
+              ) : (
+                statusHistoryItems.map((entry, idx) => {
+                  const isBlocked = entry.transitionResult === 'BLOCKED_MANUAL_OVERRIDE' || entry.applied === false;
+                  return (
+                    <div
+                      key={entry.id || idx}
+                      className={`p-3.5 rounded-2xl border text-xs space-y-1.5 ${
+                        isBlocked
+                          ? 'bg-amber-50/70 border-amber-200'
+                          : 'bg-slate-50 border-slate-200'
+                      }`}
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex items-center gap-2">
+                          <span
+                            className={`px-2 py-0.5 rounded-full text-[9px] font-black uppercase border ${
+                              isBlocked
+                                ? 'bg-amber-100 text-amber-900 border-amber-300'
+                                : entry.source === 'ADMIN'
+                                ? 'bg-indigo-100 text-indigo-800 border-indigo-200'
+                                : 'bg-emerald-100 text-emerald-800 border-emerald-200'
+                            }`}
+                          >
+                            {isBlocked ? 'BLOCKED BY MANUAL OVERRIDE' : entry.source || 'SYSTEM'}
+                          </span>
+                          <span className="font-mono font-bold text-slate-900">
+                            {entry.previousStatus} → {isBlocked ? `${entry.newStatus} (Blocked, Kept ${entry.previousStatus})` : entry.newStatus}
+                          </span>
+                        </div>
+                        <span className="text-[10px] font-mono text-slate-400">
+                          {new Date(entry.timestamp).toLocaleString()}
+                        </span>
+                      </div>
+                      <div className="text-[11px] text-slate-600 flex flex-wrap gap-x-4 gap-y-1">
+                        <span>Mode: <strong>{entry.previousMode || 'AUTO'} → {entry.newMode || 'AUTO'}</strong></span>
+                        <span>Actor: <strong>{entry.changedByName || 'System'}</strong>{entry.changedByRole ? ` (${entry.changedByRole})` : ''}</span>
+                      </div>
+                      {(entry.blockedReason || entry.reason) && (
+                        <p className="text-[11px] text-slate-600 italic">"{entry.blockedReason || entry.reason}"</p>
+                      )}
+                    </div>
+                  );
+                })
+              )}
+            </div>
+
+            <div className="pt-3 border-t border-slate-100 flex justify-end shrink-0">
+              <button
+                type="button"
+                onClick={() => setIsStatusHistoryModalOpen(false)}
+                className="px-4 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold cursor-pointer"
+              >
+                Close
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* 10. MODAL: ARCHIVE BOOKING CONFIRMATION */}
+      {isArchiveModalOpen && (
+        <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4">
+          <form
+            onSubmit={handleConfirmArchiveBooking}
+            className="bg-white rounded-3xl max-w-md w-full p-6 shadow-2xl space-y-4"
+          >
+            <div className="flex items-center justify-between pb-3 border-b border-slate-100">
+              <h3 className="text-sm font-black text-slate-900 flex items-center gap-2">
+                <Archive className="w-4 h-4 text-slate-700" />
+                Archive Booking
+              </h3>
+              <button
+                type="button"
+                onClick={() => setIsArchiveModalOpen(false)}
+                className="p-1 rounded-lg text-slate-400 hover:text-slate-600 hover:bg-slate-100"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <p className="text-xs text-slate-700 leading-relaxed">
+              Are you sure you want to archive booking <strong>{booking.bookingReference}</strong>?
+              The booking will be removed from the active booking list, but all records, service items, supplier allocations, payments, manifests, invoices, vouchers, and financial/audit history will be preserved. You can restore it later.
+            </p>
+
+            <div>
+              <label className="text-[10px] font-bold uppercase text-slate-500 block mb-1">
+                Archive Reason (Optional)
+              </label>
+              <input
+                type="text"
+                value={archiveReasonInput}
+                onChange={(e) => setArchiveReasonInput(e.target.value)}
+                placeholder="e.g. Post-trip archival / season closeout..."
+                className="w-full px-3 py-2 rounded-xl bg-slate-50 border border-slate-200 text-xs focus:outline-none focus:border-[#008f77]"
+              />
+            </div>
+
+            <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-100">
+              <button
+                type="button"
+                disabled={isLifecycleBusy}
+                onClick={() => setIsArchiveModalOpen(false)}
+                className="px-4 py-2 rounded-xl text-xs font-bold text-slate-600 hover:bg-slate-100 cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                id="btn-confirm-archive-booking"
+                disabled={isLifecycleBusy}
+                className="px-4 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold cursor-pointer disabled:opacity-50"
+              >
+                {isLifecycleBusy ? 'Archiving...' : 'Archive Booking'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* 11. MODAL: RESTORE ARCHIVED / DELETED BOOKING */}
+      {isRestoreArchiveModalOpen && (
+        <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white rounded-3xl max-w-md w-full p-6 shadow-2xl space-y-4">
+            <h3 className="text-sm font-black text-slate-900 flex items-center gap-2">
+              <RotateCcw className="w-4 h-4 text-[#008f77]" />
+              Restore Archived Booking
+            </h3>
+            <p className="text-xs text-slate-700 leading-relaxed">
+              Restore <strong>{booking.bookingReference}</strong> back to the active booking list? Existing booking status (<strong>{booking.status}</strong>), manual override state, supplier allocations, and financial records remain intact.
+            </p>
+            <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-100">
+              <button
+                type="button"
+                onClick={() => setIsRestoreArchiveModalOpen(false)}
+                className="px-4 py-2 rounded-xl text-xs font-bold text-slate-600 hover:bg-slate-100 cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={isLifecycleBusy}
+                onClick={handleConfirmRestoreArchive}
+                className="px-4 py-2 rounded-xl bg-[#008f77] hover:bg-[#00705d] text-white text-xs font-bold cursor-pointer disabled:opacity-50"
+              >
+                {isLifecycleBusy ? 'Restoring...' : 'Restore to Active'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {isRestoreDeletedModalOpen && (
+        <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white rounded-3xl max-w-md w-full p-6 shadow-2xl space-y-4">
+            <h3 className="text-sm font-black text-slate-900 flex items-center gap-2">
+              <RotateCcw className="w-4 h-4 text-emerald-700" />
+              Restore Soft-Deleted Booking
+            </h3>
+            <p className="text-xs text-slate-700 leading-relaxed">
+              Restore soft-deleted booking <strong>{booking.bookingReference}</strong>? All preserved records remain intact.
+            </p>
+            <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-100">
+              <button
+                type="button"
+                onClick={() => setIsRestoreDeletedModalOpen(false)}
+                className="px-4 py-2 rounded-xl text-xs font-bold text-slate-600 hover:bg-slate-100 cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={isLifecycleBusy}
+                onClick={handleConfirmRestoreDeleted}
+                className="px-4 py-2 rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-bold cursor-pointer disabled:opacity-50"
+              >
+                {isLifecycleBusy ? 'Restoring...' : 'Restore Booking'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* 12. MODAL: TWO-STEP CONTROLLED BOOKING DELETION */}
+      {isDeleteModalOpen && (
+        <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white rounded-3xl max-w-lg w-full p-6 shadow-2xl space-y-4 max-h-[90vh] overflow-y-auto">
+            <div className="flex items-center justify-between pb-3 border-b border-slate-100">
+              <h3 className="text-sm font-black text-rose-900 flex items-center gap-2">
+                <ShieldAlert className="w-4 h-4 text-rose-600" />
+                Controlled Booking Deletion (Step {deleteStep} of 2)
+              </h3>
+              <button
+                type="button"
+                onClick={() => setIsDeleteModalOpen(false)}
+                className="p-1 rounded-lg text-slate-400 hover:text-slate-600 hover:bg-slate-100"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            {/* Booking Summary */}
+            <div className="p-3.5 rounded-2xl bg-slate-50 border border-slate-200 text-xs grid grid-cols-2 gap-2">
+              <div>
+                <span className="text-[10px] font-bold uppercase text-slate-400 block">Booking Reference</span>
+                <span className="font-mono font-bold text-slate-900">{booking.bookingReference}</span>
+              </div>
+              <div>
+                <span className="text-[10px] font-bold uppercase text-slate-400 block">Lead Traveler</span>
+                <span className="font-bold text-slate-900">{booking.customer?.leadTravelerName || 'Guest'}</span>
+              </div>
+              <div>
+                <span className="text-[10px] font-bold uppercase text-slate-400 block">Current Status</span>
+                <span className="font-mono font-bold text-slate-800">{booking.status}</span>
+              </div>
+              <div>
+                <span className="text-[10px] font-bold uppercase text-slate-400 block">Selling Total</span>
+                <span className="font-mono font-bold text-slate-900">
+                  {formatCurrency(authoritativeFinancials.revisedBookingAmount, authoritativeFinancials.currency)}
+                </span>
+              </div>
+            </div>
+
+            {/* Dependency Inspection */}
+            <div className="p-3.5 rounded-2xl bg-amber-50/70 border border-amber-200 text-xs space-y-2">
+              <div className="font-bold text-amber-950">Protected Linked Dependencies Check</div>
+              {isLoadingDeleteDeps ? (
+                <p className="text-amber-800">Inspecting linked payments, invoices, vouchers, and supplier allocations...</p>
+              ) : deleteDepsReport ? (
+                <div className="space-y-1.5 text-[11px] text-amber-900">
+                  <div className="grid grid-cols-2 gap-1.5">
+                    <span>Verified Payments: <strong>{deleteDepsReport.verifiedPaymentsCount}</strong></span>
+                    <span>Invoices: <strong>{deleteDepsReport.invoicesCount}</strong></span>
+                    <span>Vouchers: <strong>{deleteDepsReport.vouchersCount}</strong></span>
+                    <span>Supplier Allocations: <strong>{deleteDepsReport.supplierAllocationsCount}</strong></span>
+                    <span>Compliance Docs: <strong>{deleteDepsReport.passengerDocumentsCount}</strong></span>
+                    <span>Supplier Requests: <strong>{deleteDepsReport.supplierRequestsCount}</strong></span>
+                  </div>
+                  {deleteDepsReport.hasProtectedDependencies && (
+                    <p className="text-rose-800 font-semibold pt-1 border-t border-amber-200">
+                      Protected financial or operational records exist. Permanent hard deletion is blocked; use Soft Delete so audit, payment, and ledger history remain preserved.
+                    </p>
+                  )}
+                </div>
+              ) : null}
+            </div>
+
+            {deleteStep === 1 ? (
+              <div className="space-y-4">
+                <div>
+                  <label className="text-[10px] font-bold uppercase text-slate-500 block mb-1.5">
+                    Deletion Mode
+                  </label>
+                  <div className="space-y-2">
+                    {!booking.isDeleted && lifecyclePerms.canSoftDeleteBooking && (
+                      <label className="flex items-start gap-2.5 p-3 rounded-2xl border border-slate-200 cursor-pointer hover:bg-slate-50">
+                        <input
+                          type="radio"
+                          name="deletionMode"
+                          checked={deleteTypeChoice === 'SOFT'}
+                          onChange={() => setDeleteTypeChoice('SOFT')}
+                          className="mt-0.5"
+                        />
+                        <div className="text-xs">
+                          <span className="font-bold text-slate-900 block">Soft Delete (Recommended)</span>
+                          <span className="text-[11px] text-slate-500">
+                            Removes booking from active lists, search, and dashboards while preserving linked payments, invoices, vouchers, supplier allocations, and audit logs. Restorable by authorized Admins.
+                          </span>
+                        </div>
+                      </label>
+                    )}
+
+                    {lifecyclePerms.canHardDeleteBooking && (
+                      <label
+                        className={`flex items-start gap-2.5 p-3 rounded-2xl border ${
+                          deleteDepsReport?.hasProtectedDependencies
+                            ? 'border-slate-200 bg-slate-50 opacity-60 cursor-not-allowed'
+                            : 'border-rose-200 bg-rose-50/40 cursor-pointer hover:bg-rose-50/70'
+                        }`}
+                      >
+                        <input
+                          type="radio"
+                          name="deletionMode"
+                          disabled={Boolean(deleteDepsReport?.hasProtectedDependencies)}
+                          checked={deleteTypeChoice === 'HARD'}
+                          onChange={() => setDeleteTypeChoice('HARD')}
+                          className="mt-0.5"
+                        />
+                        <div className="text-xs">
+                          <span className="font-bold text-rose-900 block">Permanent Hard Delete (Master / Super Admin Only)</span>
+                          <span className="text-[11px] text-rose-700">
+                            {deleteDepsReport?.hasProtectedDependencies
+                              ? 'Blocked because linked payments, invoices, vouchers, allocations, or compliance records exist.'
+                              : 'Irreversibly deletes the booking record while preserving audit trail.'}
+                          </span>
+                        </div>
+                      </label>
+                    )}
+                  </div>
+                </div>
+
+                <div>
+                  <label className="text-[10px] font-bold uppercase text-slate-500 block mb-1">
+                    Deletion Reason *
+                  </label>
+                  <textarea
+                    id="input-booking-deletion-reason"
+                    rows={2}
+                    required
+                    value={deletionReasonInput}
+                    onChange={(e) => setDeletionReasonInput(e.target.value)}
+                    placeholder="Enter mandatory operational / compliance reason for deleting this booking..."
+                    className="w-full px-3 py-2 rounded-xl bg-slate-50 border border-slate-200 text-xs focus:outline-none focus:border-rose-500"
+                  />
+                </div>
+
+                <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-100">
+                  <button
+                    type="button"
+                    onClick={() => setIsDeleteModalOpen(false)}
+                    className="px-4 py-2 rounded-xl text-xs font-bold text-slate-600 hover:bg-slate-100 cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    id="btn-delete-step-next"
+                    disabled={!deletionReasonInput.trim() || (deleteTypeChoice === 'HARD' && Boolean(deleteDepsReport?.hasProtectedDependencies))}
+                    onClick={() => setDeleteStep(2)}
+                    className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold cursor-pointer disabled:opacity-50"
+                  >
+                    Continue to Confirmation
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <div className="space-y-4">
+                <div className="p-3.5 rounded-2xl bg-rose-50 border border-rose-200 text-xs text-rose-900 space-y-1">
+                  <p className="font-bold">
+                    {deleteTypeChoice === 'HARD'
+                      ? 'Confirm Permanent Hard Deletion'
+                      : 'Confirm Soft Deletion'}
+                  </p>
+                  <p>
+                    Reason: <em>"{deletionReasonInput}"</em>
+                  </p>
+                  <p>
+                    {deleteTypeChoice === 'HARD'
+                      ? 'This will permanently erase the booking document and cannot be undone.'
+                      : 'This will move the booking out of active views into the restricted Deleted Bookings list while retaining all financial and audit records.'}
+                  </p>
+                </div>
+
+                {deleteTypeChoice === 'HARD' && (
+                  <div>
+                    <label className="text-[10px] font-bold uppercase text-rose-700 block mb-1">
+                      Type DELETE to confirm permanent removal *
+                    </label>
+                    <input
+                      type="text"
+                      value={hardDeleteConfirmText}
+                      onChange={(e) => setHardDeleteConfirmText(e.target.value)}
+                      placeholder="Type DELETE"
+                      className="w-full px-3 py-2 rounded-xl bg-white border border-rose-300 text-xs font-mono focus:outline-none focus:border-rose-600"
+                    />
+                  </div>
+                )}
+
+                <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-100">
+                  <button
+                    type="button"
+                    disabled={isLifecycleBusy}
+                    onClick={() => setDeleteStep(1)}
+                    className="px-4 py-2 rounded-xl text-xs font-bold text-slate-600 hover:bg-slate-100 cursor-pointer"
+                  >
+                    Back
+                  </button>
+                  <button
+                    type="button"
+                    id="btn-confirm-execute-delete"
+                    disabled={
+                      isLifecycleBusy ||
+                      (deleteTypeChoice === 'HARD' && hardDeleteConfirmText.trim().toUpperCase() !== 'DELETE')
+                    }
+                    onClick={handleExecuteDelete}
+                    className="px-4 py-2 rounded-xl bg-rose-700 hover:bg-rose-800 text-white text-xs font-bold cursor-pointer disabled:opacity-50"
+                  >
+                    {isLifecycleBusy
+                      ? 'Processing...'
+                      : deleteTypeChoice === 'HARD'
+                      ? 'Permanently Delete Booking'
+                      : 'Confirm Soft Delete'}
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* 13. MODALS: IN-APP UNASSIGN CONFIRMATIONS */}
+      {confirmUnassignAgentOpen && (
+        <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white rounded-3xl max-w-md w-full p-6 shadow-2xl space-y-4">
+            <h3 className="text-sm font-black text-slate-900">Unassign B2B Partner Agent</h3>
+            <p className="text-xs text-slate-600">
+              Are you sure you want to unassign this B2B Agent from this booking? The booking will no longer be visible to them in their portal.
+            </p>
+            <div className="flex justify-end gap-2 pt-2 border-t border-slate-100">
+              <button
+                type="button"
+                onClick={() => setConfirmUnassignAgentOpen(false)}
+                className="px-4 py-2 rounded-xl text-xs font-bold text-slate-600 hover:bg-slate-100 cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={handleConfirmUnassignBookingAgent}
+                className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold cursor-pointer"
+              >
+                Unassign Agent
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {confirmUnassignTeamMemberOpen && (
+        <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white rounded-3xl max-w-md w-full p-6 shadow-2xl space-y-4">
+            <h3 className="text-sm font-black text-slate-900">Unassign Operational Owner</h3>
+            <p className="text-xs text-slate-600">
+              Are you sure you want to unassign the operational owner? The booking will be marked as Pending Internal Assignment.
+            </p>
+            <div className="flex justify-end gap-2 pt-2 border-t border-slate-100">
+              <button
+                type="button"
+                onClick={() => setConfirmUnassignTeamMemberOpen(false)}
+                className="px-4 py-2 rounded-xl text-xs font-bold text-slate-600 hover:bg-slate-100 cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={handleConfirmUnassignTeamMember}
+                className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold cursor-pointer"
+              >
+                Unassign Owner
               </button>
             </div>
           </div>

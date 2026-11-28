@@ -16,6 +16,8 @@ import {
   Quotation, 
   Booking,
   BookingStatus,
+  BookingStatusHistoryItem,
+  BookingStatusUpdateSource,
   BookingAssignmentStatus,
   BookingAssignmentHistoryItem,
   BookingPricingSnapshot,
@@ -273,6 +275,17 @@ import {
   roundMoney,
   validateAndBuildVersionedPaymentSchedule
 } from './bookingManualDiscountEngine';
+import {
+  BookingDeletionDependencyReport,
+  buildArchiveBookingState,
+  buildRestoreArchivedBookingState,
+  buildRestoreDeletedBookingState,
+  buildSoftDeleteBookingState,
+  evaluateAndApplyBookingStatusUpdate,
+  inspectBookingDeletionDependencies as inspectBookingDependenciesPure,
+  mergeAuthoritativeLifecycleProtection,
+  resolveBookingLifecyclePermissions
+} from './bookingStatusEngine';
 
 let currentAuthUser: User | null = null;
 import { 
@@ -1965,8 +1978,12 @@ export class AppDatabase {
       if (!snapshot.empty) {
         snapshot.forEach(docSnap => {
           const raw = docSnap.data();
-          if (raw.isDeleted === true || raw.status === 'DELETED') return;
-          if (deletedSet.has(docSnap.id) || (raw.id && deletedSet.has(raw.id))) {
+          const isSoftDeletedBooking =
+            collectionName === 'bookings' &&
+            raw.isDeleted === true &&
+            raw.deletionType !== 'HARD';
+          if ((raw.isDeleted === true && !isSoftDeletedBooking) || raw.status === 'DELETED') return;
+          if (!isSoftDeletedBooking && (deletedSet.has(docSnap.id) || (raw.id && deletedSet.has(raw.id)))) {
             const isExplicitlyActive = raw.isDeleted === false || raw.status === 'ACTIVE' || raw.status === 'DRAFT' || raw.status === 'PUBLISHED';
             if (isExplicitlyActive) {
               deletedSet.delete(docSnap.id);
@@ -1980,8 +1997,12 @@ export class AppDatabase {
 
           const item = transformDoc ? transformDoc(raw, docSnap.id) : (raw as T);
           if (item) {
-            if ((item as any).isDeleted === true || (item as any).status === 'DELETED') return;
-            if ((item as any).id && deletedSet.has((item as any).id)) return;
+            const itemIsSoftDeletedBooking =
+              collectionName === 'bookings' &&
+              (item as any).isDeleted === true &&
+              (item as any).deletionType !== 'HARD';
+            if (((item as any).isDeleted === true && !itemIsSoftDeletedBooking) || (item as any).status === 'DELETED') return;
+            if (!itemIsSoftDeletedBooking && (item as any).id && deletedSet.has((item as any).id)) return;
             if (storageKey === 'saved_quotes') {
               list.push(normalizeHydratedMasterQuotation({ ...(item as any), id: (item as any).id || docSnap.id }) as unknown as T);
             } else {
@@ -5404,13 +5425,46 @@ export class AppDatabase {
       }
 
       case 'Booking': {
-        const bookings = this.getAllBookings();
+        const bookings = this.getAllBookingsRaw();
         const target = bookings.find(b => b.id === recordId || b.bookingReference === recordId);
         const bId = target?.id || recordId;
-        this.setItem('bookings', bookings.filter(b => b.id !== bId && b.bookingReference !== bId));
-        this.deleteFirestoreDoc('bookings', bId);
-        this.logAudit(user, 'BOOKING_DELETED', 'Booking', bId, `Permanently deleted booking record: ${target?.bookingReference || bId}`);
-        break;
+        if (options?.forceHardDelete && resolveBookingLifecyclePermissions(user).canHardDeleteBooking) {
+          const hardRes = this.hardDeleteBooking(
+            bId,
+            user,
+            'Permanent deletion confirmed by authorised Super Admin.',
+            true
+          );
+          if (hardRes.ok === false) {
+            return {
+              success: false,
+              action: 'BLOCKED',
+              message: hardRes.error
+            };
+          }
+          return {
+            success: true,
+            action: 'DELETED',
+            message: hardRes.message
+          };
+        }
+        const softRes = this.softDeleteBooking(
+          bId,
+          user,
+          'Soft-deleted via Admin CMS Booking Management.'
+        );
+        if (softRes.ok === false) {
+          return {
+            success: false,
+            action: 'BLOCKED',
+            message: softRes.error
+          };
+        }
+        return {
+          success: true,
+          action: 'ARCHIVED',
+          message: softRes.message
+        };
       }
 
       case 'TransferRoute': {
@@ -5717,7 +5771,7 @@ export class AppDatabase {
       default: col = entityType.toLowerCase() + 's'; break;
     }
 
-    if (col) {
+    if (col && !(entityType === 'Booking' && res.action !== 'DELETED')) {
       await this.deleteFirestoreDocAsync(col, recordId, {
         entityType,
         recordId,
@@ -13550,14 +13604,102 @@ export class AppDatabase {
   // ==========================================
   // BOOKINGS & RESERVATIONS SYSTEM
   // ==========================================
-  public getAllBookings(): Booking[] {
+  public getAllBookingsRaw(): Booking[] {
     return this.getItem<Booking[]>('bookings', []);
+  }
+
+  public getAllBookings(options?: { includeArchived?: boolean; includeDeleted?: boolean }): Booking[] {
+    const raw = this.getAllBookingsRaw();
+    const includeArchived = Boolean(options?.includeArchived);
+    const includeDeleted = Boolean(options?.includeDeleted);
+    return raw.filter(b => {
+      if (!includeDeleted && b.isDeleted === true) return false;
+      if (!includeArchived && b.isArchived === true) return false;
+      return true;
+    });
+  }
+
+  public getArchivedBookings(user: User | null): Booking[] {
+    const perms = resolveBookingLifecyclePermissions(user);
+    if (!perms.canViewArchivedBookings) return [];
+    return this.getAllBookingsRaw().filter(b => b.isArchived === true && b.isDeleted !== true);
+  }
+
+  public getDeletedBookings(user: User | null): Booking[] {
+    const perms = resolveBookingLifecyclePermissions(user);
+    if (!perms.canViewDeletedBookings) return [];
+    return this.getAllBookingsRaw().filter(b => b.isDeleted === true);
+  }
+
+  public getBookingStatusHistory(bookingId: string): BookingStatusHistoryItem[] {
+    const booking = this.findBookingInternal(bookingId);
+    const embedded = booking?.statusHistory || [];
+    const ledger = this.getItem<BookingStatusHistoryItem[]>('booking_status_history', []).filter(
+      h => h.bookingId === (booking?.id || bookingId)
+    );
+    const byId = new Map<string, BookingStatusHistoryItem>();
+    for (const h of embedded) {
+      if (h?.id) byId.set(h.id, h);
+    }
+    for (const h of ledger) {
+      if (h?.id) byId.set(h.id, h);
+    }
+    return Array.from(byId.values()).sort((a, b) =>
+      String(b.timestamp || '').localeCompare(String(a.timestamp || ''))
+    );
+  }
+
+  public commitServerBookingLifecycleState(
+    serverBooking: Booking,
+    historyEntry?: BookingStatusHistoryItem,
+    user?: User | null
+  ): Booking {
+    const all = this.getAllBookingsRaw();
+    const idx = all.findIndex(b => b.id === serverBooking.id || b.bookingReference === serverBooking.bookingReference);
+    if (idx >= 0) {
+      all[idx] = serverBooking;
+    } else {
+      all.unshift(serverBooking);
+    }
+    this.setItem('bookings', all);
+
+    if (historyEntry?.id) {
+      const ledger = this.getItem<BookingStatusHistoryItem[]>('booking_status_history', []);
+      if (!ledger.some(h => h.id === historyEntry.id)) {
+        ledger.unshift(historyEntry);
+        this.setItem('booking_status_history', ledger);
+      }
+    }
+
+    if (this.actionCenterHooks?.onBookingStatusChanged) {
+      try {
+        this.actionCenterHooks.onBookingStatusChanged(
+          serverBooking.id,
+          serverBooking.bookingReference,
+          serverBooking.status,
+          user || null
+        );
+      } catch {}
+    }
+
+    this.notify();
+    return serverBooking;
+  }
+
+  public removeHardDeletedBookingFromLocalCache(bookingId: string): void {
+    const all = this.getAllBookingsRaw();
+    const filtered = all.filter(b => b.id !== bookingId && b.bookingReference !== bookingId);
+    if (filtered.length !== all.length) {
+      this.setItem('bookings', filtered);
+      this.notify();
+    }
   }
 
   /**
    * Granular Booking Operations Permission Check
-   * - Admin: always true
-   * - Team Members: true if not explicitly disabled in user.permissions.bookingOperations
+   * - Super Admin: always true
+   * - Admin: true except explicit lifecycle overrides configured in user.permissions
+   * - Team Members: defaults enforced by resolveBookingLifecyclePermissions & bookingOperations
    * - External users (BUYER, B2B_AGENT, GUEST, etc.): STRICTLY FALSE
    */
   public hasBookingOperationPermission(
@@ -13570,6 +13712,7 @@ export class AppDatabase {
     // Delegate sensitive financial, margin, manual-discount, and payment-schedule permissions
     // to the central financial RBAC resolver so revoked Admins & non-financial Team Members are enforced.
     const finPerms = resolveAdminManualDiscountPermissions(user);
+    const lifecyclePerms = resolveBookingLifecyclePermissions(user);
     switch (permission) {
       case 'view_internal_margin':
       case 'view_internal_financials':
@@ -13588,6 +13731,18 @@ export class AppDatabase {
         return finPerms.canViewDiscountReports;
       case 'manage_payment_schedule':
         return Boolean(finPerms.canManagePaymentSchedule);
+      case 'manage_booking_status':
+        return lifecyclePerms.canManageBookingStatus;
+      case 'override_booking_status':
+        return lifecyclePerms.canReleaseStatusOverride;
+      case 'archive_booking':
+        return lifecyclePerms.canArchiveBooking;
+      case 'restore_booking':
+        return lifecyclePerms.canRestoreArchivedBooking;
+      case 'delete_booking':
+        return lifecyclePerms.canSoftDeleteBooking;
+      case 'hard_delete_booking':
+        return lifecyclePerms.canHardDeleteBooking;
       default:
         break;
     }
@@ -14257,21 +14412,22 @@ export class AppDatabase {
    *   with all supplier costs and internal financials strictly excluded from the returned records.
    */
   public getBookingsForUser(user: User | null): Booking[] {
-    const all = this.getAllBookings();
     if (!user) return [];
-    // Internal operational staff retain complete visibility
+    // Internal operational staff retain complete visibility across active (non-archived, non-deleted) bookings
     if (
       (user.role as string) === 'SUPER_ADMIN' ||
       user.role === 'ADMIN' ||
       user.role === 'TEAM_MEMBER' ||
       user.role === 'DMC_STAFF'
     ) {
-      return all;
+      return this.getAllBookings();
     }
+    // External users never see soft-deleted bookings; archived internal state is stripped from DTO
+    const externalPool = this.getAllBookings({ includeArchived: true, includeDeleted: false });
     // B2B Agent visibility: submitted by this agent OR assigned to this agent
     if (user.role === 'B2B_AGENT') {
       const userEmail = (user.email || '').toLowerCase().trim();
-      const matching = all.filter(b => 
+      const matching = externalPool.filter(b => 
         b.submittedByUserId === user.id ||
         b.submittingAgentId === user.id ||
         b.assignedAgentId === user.id ||
@@ -14282,7 +14438,7 @@ export class AppDatabase {
       );
       return matching.map(b => this.sanitizeBookingForExternalUser(b));
     }
-    const matching = all.filter(b => 
+    const matching = externalPool.filter(b => 
       b.userId === user.id || 
       (user.email && b.customer?.email && b.customer.email.toLowerCase() === user.email.toLowerCase()) ||
       (user.name && b.customer?.bookerName && b.customer.bookerName.toLowerCase().includes(user.name.toLowerCase()))
@@ -14291,23 +14447,41 @@ export class AppDatabase {
   }
 
   private findBookingInternal(bookingId: string): Booking | null {
-    const all = this.getAllBookings();
+    const all = this.getAllBookingsRaw();
     return all.find(b => b.id === bookingId || b.bookingReference === bookingId) || null;
   }
 
-  public getBookingById(bookingId: string, user?: User | null): Booking | null {
+  public getBookingById(
+    bookingId: string,
+    user?: User | null,
+    options?: { includeArchived?: boolean; includeDeleted?: boolean }
+  ): Booking | null {
     const found = this.findBookingInternal(bookingId);
     if (!found) return null;
     if (!user) return null; // Logged-out users cannot access bookings
     
-    // Internal operational staff retain full visibility
+    const perms = resolveBookingLifecyclePermissions(user);
+    // Internal operational staff retain full visibility (with strict RBAC for deleted bookings)
     if (
       (user.role as string) === 'SUPER_ADMIN' ||
       user.role === 'ADMIN' ||
       user.role === 'TEAM_MEMBER' ||
       user.role === 'DMC_STAFF'
     ) {
+      if (found.isDeleted === true) {
+        if (!perms.canViewDeletedBookings || options?.includeDeleted === false) {
+          return null;
+        }
+      }
+      if (found.isArchived === true && options?.includeArchived === false) {
+        return null;
+      }
       return found;
+    }
+
+    // External users NEVER see soft-deleted bookings
+    if (found.isDeleted === true) {
+      return null;
     }
 
     // B2B Agent authorization check
@@ -14954,105 +15128,516 @@ export class AppDatabase {
       : newBookingDraft;
   }
 
-  public updateBookingStatus(bookingId: string, status: BookingStatus, user: User | null, reason?: string): Booking | null {
-    if (user && isExternalUser(user)) {
-      throw new Error('Unauthorized: Booking status updates are restricted to internal operations staff.');
+  public updateBookingStatusWithResult(
+    bookingId: string,
+    status: BookingStatus,
+    user: User | null,
+    reason?: string,
+    options?: {
+      modeAction?: 'MANUAL_UPDATE' | 'AUTOMATED_EVENT';
+      source?: BookingStatusUpdateSource;
+      relatedReference?: string;
+      idempotencyKey?: string;
+      expectedStatusVersion?: number;
+    }
+  ):
+    | {
+        ok: true;
+        idempotentReplay: boolean;
+        applied: boolean;
+        blockedByManualOverride: boolean;
+        booking: Booking;
+        historyEntry: BookingStatusHistoryItem;
+      }
+    | { ok: false; error: string } {
+    const modeAction = options?.modeAction || 'MANUAL_UPDATE';
+    if (modeAction === 'MANUAL_UPDATE') {
+      if (user && isExternalUser(user)) {
+        return { ok: false, error: 'Unauthorized: Booking status updates are restricted to internal operations staff.' };
+      }
+      if (user && !resolveBookingLifecyclePermissions(user).canManageBookingStatus) {
+        return { ok: false, error: 'Forbidden: You do not have permission to update booking status.' };
+      }
     }
 
-    const all = this.getAllBookings();
+    const all = this.getAllBookingsRaw();
     const index = all.findIndex(b => b.id === bookingId || b.bookingReference === bookingId);
-    if (index === -1) return null;
-
-    const b = all[index];
-    const previousStatus = b.status;
-    const timestamp = new Date().toISOString();
-
-    b.status = status;
-    b.updatedAt = timestamp;
-
-    // Map customer facing status
-    switch (status) {
-      case 'NEW':
-      case 'PENDING_CONFIRMATION':
-        b.customerFacingStatus = 'Booking Received';
-        break;
-      case 'TO_BE_PROCESSED':
-      case 'PROCESSING':
-      case 'IN_PROGRESS':
-        b.customerFacingStatus = 'Processing';
-        break;
-      case 'WAITING_FOR_UPDATE':
-        b.customerFacingStatus = 'Awaiting Confirmation';
-        break;
-      case 'CONFIRMED':
-        b.customerFacingStatus = 'Confirmed';
-        break;
-      case 'COMPLETED':
-        b.customerFacingStatus = 'Completed';
-        break;
-      case 'CANCELLED':
-        b.customerFacingStatus = 'Cancelled';
-        break;
+    if (index === -1) {
+      return { ok: false, error: `Booking "${bookingId}" not found.` };
     }
 
-    if (!b.statusHistory) b.statusHistory = [];
-    b.statusHistory.unshift({
-      id: `sh-${Date.now()}-${Math.floor(Math.random()*1000)}`,
-      previousStatus,
-      newStatus: status,
-      changedBy: user?.id || 'system',
-      changedByName: user?.name || 'Operations Lead',
-      timestamp,
-      reason: reason || `Status transitioned from ${previousStatus} to ${status}`
+    const existing = all[index];
+    const evalRes = evaluateAndApplyBookingStatusUpdate(existing, {
+      targetStatus: status,
+      modeAction,
+      source: options?.source || (modeAction === 'MANUAL_UPDATE' ? 'ADMIN' : 'SYSTEM_AUTOMATION'),
+      actor: {
+        uid: user?.id || 'system',
+        name: user?.name || user?.displayName || (modeAction === 'MANUAL_UPDATE' ? 'Operations Lead' : 'System Automation'),
+        role: user?.role || 'SYSTEM'
+      },
+      reason,
+      relatedReference: options?.relatedReference,
+      idempotencyKey: options?.idempotencyKey,
+      expectedStatusVersion: options?.expectedStatusVersion
     });
 
-    if (!b.timeline) b.timeline = [];
-    b.timeline.unshift({
-      id: `tl-${Date.now()}-${Math.floor(Math.random()*1000)}`,
-      title: `Booking Status → ${status}`,
-      description: reason || `Booking status changed to ${status}.`,
-      timestamp,
-      type: 'STATUS_CHANGE',
-      actorName: user?.name || 'Operations Team',
-      actorRole: user?.role || 'TEAM_MEMBER'
-    });
+    if (evalRes.ok === false) {
+      return { ok: false, error: evalRes.error };
+    }
 
+    if (evalRes.idempotentReplay) {
+      return {
+        ok: true,
+        idempotentReplay: true,
+        applied: evalRes.applied,
+        blockedByManualOverride: evalRes.blockedByManualOverride,
+        booking: evalRes.booking,
+        historyEntry: evalRes.historyEntry
+      };
+    }
+
+    all[index] = evalRes.booking;
     this.setItem('bookings', all);
-    this.syncFirestoreDoc('bookings', b.id, b);
+    this.syncFirestoreDoc('bookings', evalRes.booking.id, evalRes.booking);
+
+    const ledger = this.getItem<BookingStatusHistoryItem[]>('booking_status_history', []);
+    if (!ledger.some(h => h.id === evalRes.historyEntry.id)) {
+      ledger.unshift(evalRes.historyEntry);
+      this.setItem('booking_status_history', ledger);
+      this.syncFirestoreDoc('booking_status_history', evalRes.historyEntry.id, evalRes.historyEntry);
+    }
+
+    if (evalRes.blockedByManualOverride) {
+      this.logAudit(
+        user,
+        'BOOKING_STATUS_AUTOMATION_BLOCKED',
+        'Booking',
+        evalRes.booking.id,
+        `Blocked automated status transition (${existing.status} → ${status}) on ${evalRes.booking.bookingReference} because Admin manual status override is active. Source: ${evalRes.historyEntry.source}.`
+      );
+      return {
+        ok: true,
+        idempotentReplay: false,
+        applied: false,
+        blockedByManualOverride: true,
+        booking: evalRes.booking,
+        historyEntry: evalRes.historyEntry
+      };
+    }
 
     this.logAudit(
       user,
-      'BOOKING_UPDATED',
+      modeAction === 'MANUAL_UPDATE' ? 'BOOKING_MANUAL_STATUS_OVERRIDE_SET' : 'BOOKING_UPDATED',
       'Booking',
-      b.id,
-      `Updated booking ${b.bookingReference} status: ${previousStatus} → ${status}. Reason: ${reason || 'Operational update'}`
+      evalRes.booking.id,
+      `Updated booking ${evalRes.booking.bookingReference} status: ${existing.status} → ${evalRes.booking.status} (mode=${evalRes.booking.statusManagementMode}). Reason: ${reason || 'Operational update'}`
     );
 
     if (this.actionCenterHooks?.onBookingStatusChanged) {
       try {
-        this.actionCenterHooks.onBookingStatusChanged(b.id, b.bookingReference, status, user);
+        this.actionCenterHooks.onBookingStatusChanged(
+          evalRes.booking.id,
+          evalRes.booking.bookingReference,
+          evalRes.booking.status,
+          user
+        );
       } catch (err) {
         console.warn('Action center hook error:', err);
       }
     }
 
-    // Notify booking save listeners so SLA & marketing automation schedulers can react to status transitions
     this.bookingSaveListeners.forEach(listener => {
       try {
-        listener(b, user, false);
+        listener(evalRes.booking, user, false);
       } catch (err) {
         console.error('Error in bookingSaveListener during updateBookingStatus:', err);
       }
     });
 
     this.dispatchCashbackHook(
-      b,
-      status === 'CANCELLED' ? 'BOOKING_CANCELLED' : 'BOOKING_STATUS_CHANGED',
+      evalRes.booking,
+      evalRes.booking.status === 'CANCELLED' ? 'BOOKING_CANCELLED' : 'BOOKING_STATUS_CHANGED',
       user,
       { reason }
     );
 
-    return b;
+    return {
+      ok: true,
+      idempotentReplay: false,
+      applied: true,
+      blockedByManualOverride: false,
+      booking: evalRes.booking,
+      historyEntry: evalRes.historyEntry
+    };
+  }
+
+  public updateBookingStatus(
+    bookingId: string,
+    status: BookingStatus,
+    user: User | null,
+    reason?: string,
+    options?: {
+      modeAction?: 'MANUAL_UPDATE' | 'AUTOMATED_EVENT';
+      source?: BookingStatusUpdateSource;
+      relatedReference?: string;
+      idempotencyKey?: string;
+      expectedStatusVersion?: number;
+    }
+  ): Booking | null {
+    if (user && isExternalUser(user) && (options?.modeAction || 'MANUAL_UPDATE') === 'MANUAL_UPDATE') {
+      throw new Error('Unauthorized: Booking status updates are restricted to internal operations staff.');
+    }
+    const res = this.updateBookingStatusWithResult(bookingId, status, user, reason, options);
+    if (res.ok === false) return null;
+    return res.booking;
+  }
+
+  public releaseBookingStatusOverride(
+    bookingId: string,
+    user: User | null,
+    reason?: string,
+    options?: { idempotencyKey?: string; expectedStatusVersion?: number }
+  ):
+    | { ok: true; booking: Booking; historyEntry: BookingStatusHistoryItem }
+    | { ok: false; error: string } {
+    if (!user || isExternalUser(user) || !resolveBookingLifecyclePermissions(user).canReleaseStatusOverride) {
+      return { ok: false, error: 'Forbidden: Missing permission to release Admin manual status override.' };
+    }
+    const all = this.getAllBookingsRaw();
+    const index = all.findIndex(b => b.id === bookingId || b.bookingReference === bookingId);
+    if (index === -1) return { ok: false, error: `Booking "${bookingId}" not found.` };
+
+    const existing = all[index];
+    const evalRes = evaluateAndApplyBookingStatusUpdate(existing, {
+      modeAction: 'RELEASE_OVERRIDE',
+      source: 'ADMIN',
+      actor: {
+        uid: user.id,
+        name: user.name || user.displayName || user.email || 'Admin',
+        role: user.role
+      },
+      reason: reason || 'Released Admin manual status override; automatic workflow updates resumed while preserving current status.',
+      idempotencyKey: options?.idempotencyKey,
+      expectedStatusVersion: options?.expectedStatusVersion
+    });
+
+    if (evalRes.ok === false) {
+      return { ok: false, error: evalRes.error };
+    }
+
+    if (!evalRes.idempotentReplay) {
+      all[index] = evalRes.booking;
+      this.setItem('bookings', all);
+      this.syncFirestoreDoc('bookings', evalRes.booking.id, evalRes.booking);
+
+      const ledger = this.getItem<BookingStatusHistoryItem[]>('booking_status_history', []);
+      if (!ledger.some(h => h.id === evalRes.historyEntry.id)) {
+        ledger.unshift(evalRes.historyEntry);
+        this.setItem('booking_status_history', ledger);
+        this.syncFirestoreDoc('booking_status_history', evalRes.historyEntry.id, evalRes.historyEntry);
+      }
+
+      this.logAudit(
+        user,
+        'BOOKING_MANUAL_STATUS_OVERRIDE_RELEASED',
+        'Booking',
+        evalRes.booking.id,
+        `Released manual status override on ${evalRes.booking.bookingReference}; current status "${evalRes.booking.status}" preserved until next automatic event.`
+      );
+    }
+
+    return { ok: true, booking: evalRes.booking, historyEntry: evalRes.historyEntry };
+  }
+
+  public applyAutomatedBookingStatusEvent(
+    bookingId: string,
+    targetStatus: BookingStatus,
+    source: BookingStatusUpdateSource,
+    options?: {
+      actor?: User | null;
+      reason?: string;
+      relatedReference?: string;
+      idempotencyKey?: string;
+    }
+  ): {
+    ok: boolean;
+    applied: boolean;
+    blockedByManualOverride: boolean;
+    booking?: Booking;
+    historyEntry?: BookingStatusHistoryItem;
+    error?: string;
+  } {
+    const res = this.updateBookingStatusWithResult(
+      bookingId,
+      targetStatus,
+      options?.actor || null,
+      options?.reason,
+      {
+        modeAction: 'AUTOMATED_EVENT',
+        source,
+        relatedReference: options?.relatedReference,
+        idempotencyKey: options?.idempotencyKey
+      }
+    );
+    if (res.ok === false) {
+      return { ok: false, applied: false, blockedByManualOverride: false, error: res.error };
+    }
+    return {
+      ok: true,
+      applied: res.applied,
+      blockedByManualOverride: res.blockedByManualOverride,
+      booking: res.booking,
+      historyEntry: res.historyEntry
+    };
+  }
+
+  public archiveBooking(
+    bookingId: string,
+    user: User | null,
+    reason?: string
+  ): { ok: true; booking: Booking } | { ok: false; error: string } {
+    if (!user || isExternalUser(user) || !resolveBookingLifecyclePermissions(user).canArchiveBooking) {
+      return { ok: false, error: 'Forbidden: Missing permission to archive bookings.' };
+    }
+    const all = this.getAllBookingsRaw();
+    const index = all.findIndex(b => b.id === bookingId || b.bookingReference === bookingId);
+    if (index === -1) return { ok: false, error: `Booking "${bookingId}" not found.` };
+
+    const existing = all[index];
+    if (existing.isDeleted) {
+      return { ok: false, error: 'Cannot archive a deleted booking. Restore it from Deleted Bookings first.' };
+    }
+    if (existing.isArchived) {
+      return { ok: true, booking: existing };
+    }
+
+    const updated = buildArchiveBookingState(
+      existing,
+      { uid: user.id, name: user.name || user.displayName || 'Admin', role: user.role },
+      reason
+    );
+    all[index] = updated;
+    this.setItem('bookings', all);
+    this.syncFirestoreDoc('bookings', updated.id, updated);
+    this.logAudit(
+      user,
+      'BOOKING_ARCHIVED',
+      'Booking',
+      updated.id,
+      `Archived booking ${updated.bookingReference} (status preserved: ${updated.status}, mode: ${updated.statusManagementMode}). Reason: ${reason || 'Admin archived'}`
+    );
+    return { ok: true, booking: updated };
+  }
+
+  public restoreArchivedBooking(
+    bookingId: string,
+    user: User | null,
+    reason?: string
+  ): { ok: true; booking: Booking } | { ok: false; error: string } {
+    if (!user || isExternalUser(user) || !resolveBookingLifecyclePermissions(user).canRestoreArchivedBooking) {
+      return { ok: false, error: 'Forbidden: Missing permission to restore archived bookings.' };
+    }
+    const all = this.getAllBookingsRaw();
+    const index = all.findIndex(b => b.id === bookingId || b.bookingReference === bookingId);
+    if (index === -1) return { ok: false, error: `Booking "${bookingId}" not found.` };
+
+    const existing = all[index];
+    if (!existing.isArchived) {
+      return { ok: true, booking: existing };
+    }
+
+    const updated = buildRestoreArchivedBookingState(
+      existing,
+      { uid: user.id, name: user.name || user.displayName || 'Admin', role: user.role },
+      reason
+    );
+    all[index] = updated;
+    this.setItem('bookings', all);
+    this.syncFirestoreDoc('bookings', updated.id, updated);
+    this.logAudit(
+      user,
+      'BOOKING_RESTORED_FROM_ARCHIVE',
+      'Booking',
+      updated.id,
+      `Restored archived booking ${updated.bookingReference} (status preserved: ${updated.status}, mode: ${updated.statusManagementMode}).`
+    );
+    return { ok: true, booking: updated };
+  }
+
+  public inspectBookingDeletionDependencies(
+    bookingId: string
+  ): { ok: true; report: BookingDeletionDependencyReport } | { ok: false; error: string } {
+    const existing = this.findBookingInternal(bookingId);
+    if (!existing) {
+      return { ok: false, error: `Booking "${bookingId}" not found.` };
+    }
+    const invoices = this.getBookingInvoices(existing.id);
+    const vouchers = this.getBookingVouchers(existing.id);
+    const allocations = this.getItem<SupplierAllocationRecord[]>('supplier_allocations', []).filter(
+      a => a.bookingId === existing.id
+    );
+    const passengerDocs = this.getPassengerComplianceDocuments(existing.id);
+    const supplierRequests = this.getItem<SupplierRequest[]>('supplier_requests', []).filter(
+      r => r.bookingId === existing.id
+    );
+
+    const report = inspectBookingDependenciesPure(existing, {
+      invoices,
+      vouchers,
+      allocations,
+      passengerDocs,
+      supplierRequests
+    });
+    return { ok: true, report };
+  }
+
+  public softDeleteBooking(
+    bookingId: string,
+    user: User | null,
+    reason: string
+  ):
+    | {
+        ok: true;
+        deletionType: 'SOFT';
+        booking: Booking;
+        dependencyReport: BookingDeletionDependencyReport;
+        message: string;
+      }
+    | { ok: false; error: string } {
+    if (!user || isExternalUser(user) || !resolveBookingLifecyclePermissions(user).canSoftDeleteBooking) {
+      return { ok: false, error: 'Forbidden: Missing permission to delete bookings.' };
+    }
+    const cleanReason = String(reason || '').trim();
+    if (!cleanReason) {
+      return { ok: false, error: 'A mandatory deletion reason is required.' };
+    }
+    const all = this.getAllBookingsRaw();
+    const index = all.findIndex(b => b.id === bookingId || b.bookingReference === bookingId);
+    if (index === -1) return { ok: false, error: `Booking "${bookingId}" not found.` };
+
+    const existing = all[index];
+    const depCheck = this.inspectBookingDeletionDependencies(existing.id);
+    const dependencyReport = depCheck.ok
+      ? depCheck.report
+      : inspectBookingDependenciesPure(existing);
+
+    const updated = buildSoftDeleteBookingState(
+      existing,
+      { uid: user.id, name: user.name || user.displayName || 'Admin', role: user.role },
+      cleanReason
+    );
+    all[index] = updated;
+    this.setItem('bookings', all);
+    this.syncFirestoreDoc('bookings', updated.id, updated);
+    this.logAudit(
+      user,
+      'BOOKING_SOFT_DELETED',
+      'Booking',
+      updated.id,
+      `Soft-deleted booking ${updated.bookingReference} (linked financial, invoice, voucher & audit records preserved). Reason: ${cleanReason}`
+    );
+    return {
+      ok: true,
+      deletionType: 'SOFT',
+      booking: updated,
+      dependencyReport,
+      message: `Booking ${updated.bookingReference} soft-deleted. Linked financial and audit records remain preserved.`
+    };
+  }
+
+  public restoreDeletedBooking(
+    bookingId: string,
+    user: User | null,
+    reason?: string
+  ): { ok: true; booking: Booking } | { ok: false; error: string } {
+    if (!user || isExternalUser(user) || !resolveBookingLifecyclePermissions(user).canRestoreDeletedBooking) {
+      return { ok: false, error: 'Forbidden: Missing permission to restore deleted bookings.' };
+    }
+    const all = this.getAllBookingsRaw();
+    const index = all.findIndex(b => b.id === bookingId || b.bookingReference === bookingId);
+    if (index === -1) return { ok: false, error: `Booking "${bookingId}" not found.` };
+
+    const existing = all[index];
+    if (!existing.isDeleted) {
+      return { ok: true, booking: existing };
+    }
+    const updated = buildRestoreDeletedBookingState(
+      existing,
+      { uid: user.id, name: user.name || user.displayName || 'Admin', role: user.role },
+      reason
+    );
+    all[index] = updated;
+    this.setItem('bookings', all);
+    this.syncFirestoreDoc('bookings', updated.id, updated);
+    this.logAudit(
+      user,
+      'BOOKING_RESTORED_FROM_DELETE',
+      'Booking',
+      updated.id,
+      `Restored soft-deleted booking ${updated.bookingReference} (status preserved: ${updated.status}).`
+    );
+    return { ok: true, booking: updated };
+  }
+
+  public hardDeleteBooking(
+    bookingId: string,
+    user: User | null,
+    reason: string,
+    confirmPermanentDelete: boolean
+  ):
+    | {
+        ok: true;
+        deletionType: 'HARD';
+        dependencyReport: BookingDeletionDependencyReport;
+        message: string;
+      }
+    | { ok: false; error: string; dependencyReport?: BookingDeletionDependencyReport } {
+    if (!user || isExternalUser(user) || !resolveBookingLifecyclePermissions(user).canHardDeleteBooking) {
+      return { ok: false, error: 'Forbidden: Permanent hard deletion requires Super Admin permission.' };
+    }
+    if (!confirmPermanentDelete) {
+      return { ok: false, error: 'Explicit confirmation is required before permanently deleting a booking.' };
+    }
+    const cleanReason = String(reason || '').trim();
+    if (!cleanReason) {
+      return { ok: false, error: 'A mandatory deletion reason is required.' };
+    }
+    const all = this.getAllBookingsRaw();
+    const index = all.findIndex(b => b.id === bookingId || b.bookingReference === bookingId);
+    if (index === -1) return { ok: false, error: `Booking "${bookingId}" not found.` };
+
+    const existing = all[index];
+    const depCheck = this.inspectBookingDeletionDependencies(existing.id);
+    const dependencyReport = depCheck.ok
+      ? depCheck.report
+      : inspectBookingDependenciesPure(existing);
+
+    if (dependencyReport.hasProtectedDependencies) {
+      return {
+        ok: false,
+        error:
+          'Permanent hard deletion blocked: booking has protected financial, supplier, voucher, or compliance dependencies. Use soft deletion instead.',
+        dependencyReport
+      };
+    }
+
+    const remaining = all.filter(b => b.id !== existing.id);
+    this.setItem('bookings', remaining);
+    this.deleteFirestoreDoc('bookings', existing.id);
+    this.logAudit(
+      user,
+      'BOOKING_HARD_DELETED',
+      'Booking',
+      existing.id,
+      `Permanently deleted zero-dependency booking ${existing.bookingReference}. Reason: ${cleanReason}`
+    );
+    return {
+      ok: true,
+      deletionType: 'HARD',
+      dependencyReport,
+      message: `Booking ${existing.bookingReference} permanently deleted.`
+    };
   }
 
   public recordBookingRefund(
@@ -15108,8 +15693,8 @@ export class AppDatabase {
     return b;
   }
 
-  public saveBooking(booking: Booking, user: User | null, options?: { isDocumentUpdate?: boolean }): void {
-    const all = this.getAllBookings();
+  public saveBooking(booking: Booking, user: User | null, options?: { isDocumentUpdate?: boolean; allowLifecycleWrite?: boolean }): void {
+    const all = this.getAllBookingsRaw();
     const index = all.findIndex(b => b.id === booking.id || b.bookingReference === booking.bookingReference);
     
     // Check submission lock for B2B Agents & Buyers
@@ -15128,12 +15713,17 @@ export class AppDatabase {
     const paySummary = this.calculateBookingPaymentSummary(booking);
     booking.paymentStatus = paySummary.paymentStatus;
 
-    // Preserve immutable internal pricing snapshots, supplier nett cost, and manual discount ledger
-    // (critical when external B2B agents save passenger/document updates from a sanitized DTO)
+    // Preserve immutable internal pricing snapshots, supplier nett cost, manual discount ledger,
+    // AND authoritative Admin manual status override / archive / soft-delete metadata.
     const existingRecord = index >= 0 ? all[index] : undefined;
+    const lifecycleProtected = existingRecord
+      ? mergeAuthoritativeLifecycleProtection(booking, existingRecord, {
+          allowLifecycleFieldWrite: Boolean(options?.allowLifecycleWrite)
+        })
+      : booking;
     const bookingWithPreservedPricing: Booking = existingRecord
       ? {
-          ...booking,
+          ...lifecycleProtected,
           pricingSnapshotHistory:
             booking.pricingSnapshotHistory && booking.pricingSnapshotHistory.length > 0
               ? booking.pricingSnapshotHistory
@@ -15157,7 +15747,7 @@ export class AppDatabase {
           supplierCost: booking.supplierCost ?? existingRecord.supplierCost,
           supplierTotalCost: booking.supplierTotalCost ?? existingRecord.supplierTotalCost
         }
-      : booking;
+      : lifecycleProtected;
 
     const authFin = resolveAuthoritativeBookingFinancials(bookingWithPreservedPricing);
     const immutableOriginalPrice =
@@ -15587,11 +16177,25 @@ export class AppDatabase {
 
     this.saveBooking(b, user);
 
-    if (status === 'VERIFIED' && this.actionCenterHooks?.onPaymentVerified) {
-      try {
-        this.actionCenterHooks.onPaymentVerified(b.id, b.bookingReference, paymentId, user);
-      } catch (err) {
-        console.warn('Action center payment hook error:', err);
+    if (status === 'VERIFIED') {
+      if (this.actionCenterHooks?.onPaymentVerified) {
+        try {
+          this.actionCenterHooks.onPaymentVerified(b.id, b.bookingReference, paymentId, user);
+        } catch (err) {
+          console.warn('Action center payment hook error:', err);
+        }
+      }
+      if (b.status === 'NEW' || b.status === 'PENDING_CONFIRMATION' || b.status === 'TO_BE_PROCESSED') {
+        const autoTarget: BookingStatus =
+          finAfterVerify.paymentStatus === 'PAID' &&
+          b.supplierAllocationStatus === 'FULLY_CONFIRMED_BY_SUPPLIERS'
+            ? 'CONFIRMED'
+            : 'PROCESSING';
+        this.applyAutomatedBookingStatusEvent(b.id, autoTarget, 'PAYMENT_AUTOMATION', {
+          actor: user,
+          relatedReference: paymentId,
+          reason: `Payment verification approved (${b.paymentProofs[pIdx].trancheLabel})`
+        });
       }
     }
   }
@@ -16261,6 +16865,20 @@ export class AppDatabase {
     }, user);
 
     this.saveBooking(b, user);
+
+    if (
+      confirmedCount === allItems.length &&
+      b.status !== 'CONFIRMED' &&
+      b.status !== 'COMPLETED' &&
+      b.status !== 'CANCELLED'
+    ) {
+      this.applyAutomatedBookingStatusEvent(b.id, 'CONFIRMED', 'SUPPLIER_AUTOMATION', {
+        actor: user,
+        relatedReference: serviceItemId,
+        reason: 'All booking service items confirmed by allocated suppliers'
+      });
+    }
+
     return { success: true };
   }
 
@@ -17226,7 +17844,7 @@ export class AppDatabase {
       return { success: false, error: 'A mandatory override reason must be recorded.' };
     }
 
-    const all = this.getAllBookings();
+    const all = this.getAllBookingsRaw();
     const b = all.find(item => item.id === bookingId || item.bookingReference === bookingId);
     if (!b) return { success: false, error: 'Booking not found' };
 
@@ -17239,7 +17857,6 @@ export class AppDatabase {
       overriddenAt: now
     };
     b.operationalProcessingStatus = 'Confirmed';
-    b.status = 'CONFIRMED';
     b.updatedAt = now;
 
     this.recordBookingActivity({
@@ -17257,6 +17874,10 @@ export class AppDatabase {
     }, user);
 
     this.saveBooking(b, user);
+    this.applyAutomatedBookingStatusEvent(b.id, 'CONFIRMED', 'CONFIRMATION_OVERRIDE', {
+      actor: user,
+      reason: `Authorised operational confirmation override: ${reason.trim()}`
+    });
     return { success: true };
   }
 
@@ -28822,7 +29443,7 @@ export class AppDatabase {
     }, 
     user?: User | null
   ): void {
-    const bookings = this.getAllBookings();
+    const bookings = this.getAllBookingsRaw();
     const b = bookings.find(item => item.id === bookingId);
     if (b) {
       if (ops.paymentCutoffDate !== undefined) b.paymentCutoffDate = ops.paymentCutoffDate;
@@ -28830,9 +29451,15 @@ export class AppDatabase {
       if (ops.serviceTime !== undefined) b.serviceTime = ops.serviceTime;
       if (ops.supplierConfirmationRef !== undefined) b.supplierConfirmationRef = ops.supplierConfirmationRef;
       if (ops.internalNotes !== undefined) b.internalNotes = ops.internalNotes;
-      if (ops.status) b.status = ops.status;
       b.updatedAt = new Date().toISOString();
       this.saveBooking(b, user);
+      if (ops.status && ops.status !== b.status) {
+        this.applyAutomatedBookingStatusEvent(b.id, ops.status, 'SUPPLIER_AUTOMATION', {
+          actor: user,
+          relatedReference: ops.supplierConfirmationRef,
+          reason: 'Supplier operations update'
+        });
+      }
       this.logAudit(user || null, 'BOOKING_UPDATED', 'Booking', bookingId, `Updated supplier operations details for booking ${b.bookingReference}`);
     }
   }
