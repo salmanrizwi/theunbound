@@ -304,62 +304,64 @@ export class CurrencyEngine {
     }
 
     try {
-      const params = new URLSearchParams();
-      if (forceFresh) params.set('fresh', 'true');
-      if (sheetId) params.set('spreadsheetId', sheetId);
+      const { fetchWithTimeout } = await import('../utils/networkTimeout');
+      try {
+        const params = new URLSearchParams();
+        if (forceFresh) params.set('fresh', 'true');
+        if (sheetId) params.set('spreadsheetId', sheetId);
 
-      const headers: Record<string, string> = {};
-      if (token) headers['Authorization'] = `Bearer ${token}`;
+        const headers: Record<string, string> = {};
+        if (token) headers['Authorization'] = `Bearer ${token}`;
 
-      const res = await fetch(`/api/fx/rates?${params.toString()}`, { headers });
-      if (res.ok) {
-        const data = await res.json();
-        if (data && data.rates) {
-          this.usdRates = { ...BASELINE_USD_RATES, ...data.rates };
-          this.lastFetchedAt = data.fetchedAt || new Date().toISOString();
-          this.isLive = data.isLive ?? true;
-          this.isStale = data.isStale ?? false;
-          this.provider = data.provider || 'Google Sheets =GOOGLEFINANCE() Official Feed';
-          this.sourceType = data.sourceType || 'GOOGLE_SHEETS_API';
-          this.googleSheetId = data.googleSheetId || sheetId || undefined;
-          this.googleSheetTab = data.googleSheetTab || 'FX_RATES';
+        const res = await fetchWithTimeout(`/api/fx/rates?${params.toString()}`, { headers, timeoutMs: 8000 });
+        if (res.ok) {
+          const data = await res.json();
+          if (data && data.rates) {
+            this.usdRates = { ...BASELINE_USD_RATES, ...data.rates };
+            this.lastFetchedAt = data.fetchedAt || new Date().toISOString();
+            this.isLive = data.isLive ?? true;
+            this.isStale = data.isStale ?? false;
+            this.provider = data.provider || 'Google Sheets =GOOGLEFINANCE() Official Feed';
+            this.sourceType = data.sourceType || 'GOOGLE_SHEETS_API';
+            this.googleSheetId = data.googleSheetId || sheetId || undefined;
+            this.googleSheetTab = data.googleSheetTab || 'FX_RATES';
 
-          // Recompute all pair effective rates with current manual adjustments & formulas
-          this.recalculateAllPairs();
-          this.notify();
-          this.isFetching = false;
-          return true;
+            // Recompute all pair effective rates with current manual adjustments & formulas
+            this.recalculateAllPairs();
+            this.notify();
+            return true;
+          }
         }
+      } catch (err) {
+        console.warn('[CurrencyEngine] Failed to reach backend FX endpoint, trying direct live fallback:', err);
       }
-    } catch (err) {
-      console.warn('[CurrencyEngine] Failed to reach backend FX endpoint, trying direct live fallback:', err);
-    }
 
-    // Direct client fallback to open ER API if backend is temporarily unreachable
-    try {
-      const fallbackRes = await fetch('https://open.er-api.com/v6/latest/USD');
-      if (fallbackRes.ok) {
-        const fbData = await fallbackRes.json();
-        if (fbData && fbData.rates) {
-          this.usdRates = { ...BASELINE_USD_RATES, ...fbData.rates };
-          this.lastFetchedAt = new Date().toISOString();
-          this.isLive = true;
-          this.isStale = false;
-          this.provider = 'Google Finance Live Feed (Interbank Bridge)';
-          this.sourceType = 'INTERBANK_FEED';
-          this.recalculateAllPairs();
-          this.notify();
-          this.isFetching = false;
-          return true;
+      // Direct client fallback to open ER API if backend is temporarily unreachable
+      try {
+        const fallbackRes = await fetchWithTimeout('https://open.er-api.com/v6/latest/USD', { timeoutMs: 7000 });
+        if (fallbackRes.ok) {
+          const fbData = await fallbackRes.json();
+          if (fbData && fbData.rates) {
+            this.usdRates = { ...BASELINE_USD_RATES, ...fbData.rates };
+            this.lastFetchedAt = new Date().toISOString();
+            this.isLive = true;
+            this.isStale = false;
+            this.provider = 'Google Finance Live Feed (Interbank Bridge)';
+            this.sourceType = 'INTERBANK_FEED';
+            this.recalculateAllPairs();
+            this.notify();
+            return true;
+          }
         }
+      } catch (fbErr) {
+        console.warn('[CurrencyEngine] Direct fallback failed:', fbErr);
       }
-    } catch (fbErr) {
-      console.warn('[CurrencyEngine] Direct fallback failed:', fbErr);
-    }
 
-    this.isStale = true;
-    this.isFetching = false;
-    return false;
+      this.isStale = true;
+      return false;
+    } finally {
+      this.isFetching = false;
+    }
   }
 
   /**
@@ -378,10 +380,12 @@ export class CurrencyEngine {
     if (token) headers['Authorization'] = `Bearer ${token}`;
 
     try {
-      const res = await fetch('/api/fx/google-sheets/provision', {
+      const { fetchWithTimeout } = await import('../utils/networkTimeout');
+      const res = await fetchWithTimeout('/api/fx/google-sheets/provision', {
         method: 'POST',
         headers,
-        body: JSON.stringify({ spreadsheetId: targetSheetId })
+        body: JSON.stringify({ spreadsheetId: targetSheetId }),
+        timeoutMs: 12000
       });
 
       const data = await res.json();
@@ -417,7 +421,11 @@ export class CurrencyEngine {
     if (token) headers['Authorization'] = `Bearer ${token}`;
 
     try {
-      const res = await fetch(`/api/fx/google-sheets/status?${params.toString()}`, { headers });
+      const { fetchWithTimeout } = await import('../utils/networkTimeout');
+      const res = await fetchWithTimeout(`/api/fx/google-sheets/status?${params.toString()}`, {
+        headers,
+        timeoutMs: 8000
+      });
       if (res.ok) {
         return await res.json();
       }

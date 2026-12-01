@@ -1,10 +1,4 @@
 import {
-  ref,
-  uploadBytesResumable,
-  getBlob,
-  deleteObject
-} from 'firebase/storage';
-import {
   collection,
   deleteDoc,
   doc,
@@ -22,7 +16,7 @@ import {
   PassengerDocumentVersionEntry,
   User
 } from '../types';
-import { auth, db as firestoreDb, getFirebaseStorage } from './firebase';
+import { auth, db as firestoreDb, getFirebaseStorageAsync } from './firebase';
 import { AppDatabase } from './db';
 import { isExternalUser, isInternalStaff, isMasterAdmin } from './permissionEngine';
 
@@ -319,7 +313,10 @@ async function uploadToFirebaseStorageWithTimeout(params: {
   customMetadata: Record<string, string>;
   onProgress?: (percent: number) => void;
 }): Promise<{ storagePath: string; fileSizeBytes: number }> {
-  const storageInstance = getFirebaseStorage();
+  const [storageInstance, { ref, uploadBytesResumable }] = await Promise.all([
+    getFirebaseStorageAsync(),
+    import('firebase/storage')
+  ]);
   if (!storageInstance) {
     throw new Error('Firebase Storage is not initialized.');
   }
@@ -595,9 +592,10 @@ const defaultFirebaseBinaryAdapter: PassengerDocumentBinaryAdapter = {
       return await downloadFromFirestoreChunks(storagePath, docRecord);
     }
 
-    const storageInstance = getFirebaseStorage();
+    const storageInstance = await getFirebaseStorageAsync();
     if (storageInstance) {
       try {
+        const { ref, getBlob } = await import('firebase/storage');
         const storageRef = ref(storageInstance, storagePath);
         return await runWithTimeout(getBlob(storageRef), FIRESTORE_OP_TIMEOUT_MS, 'Downloading document from Storage');
       } catch {
@@ -612,9 +610,10 @@ const defaultFirebaseBinaryAdapter: PassengerDocumentBinaryAdapter = {
       await deleteFirestoreChunks(storagePath, docRecord);
       return;
     }
-    const storageInstance = getFirebaseStorage();
+    const storageInstance = await getFirebaseStorageAsync();
     if (storageInstance) {
       try {
+        const { ref, deleteObject } = await import('firebase/storage');
         const storageRef = ref(storageInstance, storagePath);
         await runWithTimeout(deleteObject(storageRef), 10000, 'Deleting document from Storage');
       } catch {

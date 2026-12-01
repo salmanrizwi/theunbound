@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { Booking, User, BookingStatus } from '../../types';
 import { AppDatabase } from '../../services/db';
 import { formatCurrency } from '../../services/pricingEngine';
@@ -45,18 +45,22 @@ import {
   RotateCcw
 } from 'lucide-react';
 import { DeskOverviewSection } from './desk/DeskOverviewSection';
-import { DeskAssignmentSection } from './desk/DeskAssignmentSection';
-import { DeskServiceItemsSection } from './desk/DeskServiceItemsSection';
-import { DeskFinancialsSection } from './desk/DeskFinancialsSection';
-import { DeskActivityVouchersSection } from './desk/DeskActivityVouchersSection';
-import { DeskCompleteVoucherSection } from './desk/DeskCompleteVoucherSection';
-import { DeskProformaInvoiceSection } from './desk/DeskProformaInvoiceSection';
-import { DeskPaymentScheduleSection } from './desk/DeskPaymentScheduleSection';
-import { DeskTasksSection } from './desk/DeskTasksSection';
-import { DeskPassengersDocsSection } from './desk/DeskPassengersDocsSection';
-import { DeskNotesSection } from './desk/DeskNotesSection';
-import { DeskTimelineSection } from './desk/DeskTimelineSection';
 import { AdminWorkspaceLayout } from '../common/AdminWorkspaceLayout';
+import { lazyWithRetry } from '../../utils/lazyWithRetry';
+import { GlobalErrorBoundary } from '../common/GlobalErrorBoundary';
+import { InlineBrandedModuleLoader } from '../common/BrandedLoader';
+
+const DeskAssignmentSection = lazyWithRetry(() => import('./desk/DeskAssignmentSection').then(m => ({ default: m.DeskAssignmentSection })));
+const DeskServiceItemsSection = lazyWithRetry(() => import('./desk/DeskServiceItemsSection').then(m => ({ default: m.DeskServiceItemsSection })));
+const DeskFinancialsSection = lazyWithRetry(() => import('./desk/DeskFinancialsSection').then(m => ({ default: m.DeskFinancialsSection })));
+const DeskActivityVouchersSection = lazyWithRetry(() => import('./desk/DeskActivityVouchersSection').then(m => ({ default: m.DeskActivityVouchersSection })));
+const DeskCompleteVoucherSection = lazyWithRetry(() => import('./desk/DeskCompleteVoucherSection').then(m => ({ default: m.DeskCompleteVoucherSection })));
+const DeskProformaInvoiceSection = lazyWithRetry(() => import('./desk/DeskProformaInvoiceSection').then(m => ({ default: m.DeskProformaInvoiceSection })));
+const DeskPaymentScheduleSection = lazyWithRetry(() => import('./desk/DeskPaymentScheduleSection').then(m => ({ default: m.DeskPaymentScheduleSection })));
+const DeskTasksSection = lazyWithRetry(() => import('./desk/DeskTasksSection').then(m => ({ default: m.DeskTasksSection })));
+const DeskPassengersDocsSection = lazyWithRetry(() => import('./desk/DeskPassengersDocsSection').then(m => ({ default: m.DeskPassengersDocsSection })));
+const DeskNotesSection = lazyWithRetry(() => import('./desk/DeskNotesSection').then(m => ({ default: m.DeskNotesSection })));
+const DeskTimelineSection = lazyWithRetry(() => import('./desk/DeskTimelineSection').then(m => ({ default: m.DeskTimelineSection })));
 
 export type DeskSection = 
   | 'OVERVIEW'
@@ -128,13 +132,35 @@ export const BookingOperationsDesk: React.FC<BookingOperationsDeskProps> = ({
       'supplier_allocations',
       'supplier_requests',
       'booking_manual_discounts',
-      'booking_pricing_snapshots'
+      'booking_pricing_snapshots',
+      'booking_orders'
     ], () => {
       setAllBookings(getAccessibleBookings());
       setRefreshKey(prev => prev + 1);
     });
     return () => unsub();
   }, [db, currentUser, lifecyclePerms.canViewArchivedBookings, lifecyclePerms.canViewDeletedBookings]);
+
+  // Non-destructively backfill missing Quotation Narrative & Overview and service details once per opened booking
+  const backfilledBookingIdsRef = useRef<Set<string>>(new Set());
+  useEffect(() => {
+    if (!isInternal || !activeBookingId || backfilledBookingIdsRef.current.has(activeBookingId)) {
+      return;
+    }
+    const existing = db.getBookingById(activeBookingId, currentUser, {
+      includeArchived: true,
+      includeDeleted: false
+    });
+    if (!existing) return;
+    backfilledBookingIdsRef.current.add(activeBookingId);
+    if (existing.sourceQuoteId || existing.quoteId || existing.linkedQuoteId) {
+      const res = db.backfillBookingFromQuotation(existing.id, currentUser);
+      if (res.updated) {
+        setAllBookings(getAccessibleBookings());
+        setRefreshKey(prev => prev + 1);
+      }
+    }
+  }, [db, currentUser, isInternal, activeBookingId]);
 
   // Active Booking (respects soft-delete / archive permissions)
   const booking = useMemo(() => {
@@ -608,106 +634,110 @@ export const BookingOperationsDesk: React.FC<BookingOperationsDeskProps> = ({
         }
         content={
           <div id="desk-active-section-viewport" className="space-y-6">
-            {currentSection === 'OVERVIEW' && (
-              <DeskOverviewSection
-                booking={booking}
-                currentUser={currentUser}
-                onNavigateToSection={handleNavigateSection}
-                onRefresh={() => {
-                  setAllBookings(getAccessibleBookings());
-                  handleRefresh();
-                }}
-                onBookingDeleted={onBack}
-              />
-            )}
+            <GlobalErrorBoundary scoped fallbackTitle="Booking Desk Section Unavailable">
+              <React.Suspense fallback={<InlineBrandedModuleLoader label="Loading Desk Section..." />}>
+                {currentSection === 'OVERVIEW' && (
+                  <DeskOverviewSection
+                    booking={booking}
+                    currentUser={currentUser}
+                    onNavigateToSection={handleNavigateSection}
+                    onRefresh={() => {
+                      setAllBookings(getAccessibleBookings());
+                      handleRefresh();
+                    }}
+                    onBookingDeleted={onBack}
+                  />
+                )}
 
-            {isInternal && currentSection === 'ASSIGNMENT' && (
-              <DeskAssignmentSection
-                booking={booking}
-                currentUser={currentUser}
-                onRefresh={handleRefresh}
-              />
-            )}
+                {isInternal && currentSection === 'ASSIGNMENT' && (
+                  <DeskAssignmentSection
+                    booking={booking}
+                    currentUser={currentUser}
+                    onRefresh={handleRefresh}
+                  />
+                )}
 
-            {isInternal && currentSection === 'SERVICES' && (
-              <DeskServiceItemsSection
-                booking={booking}
-                currentUser={currentUser}
-                onRefresh={handleRefresh}
-              />
-            )}
+                {isInternal && currentSection === 'SERVICES' && (
+                  <DeskServiceItemsSection
+                    booking={booking}
+                    currentUser={currentUser}
+                    onRefresh={handleRefresh}
+                  />
+                )}
 
-            {isInternal && currentSection === 'FINANCIALS' && (
-              <DeskFinancialsSection
-                booking={booking}
-                currentUser={currentUser}
-                onNavigateToSection={handleNavigateSection}
-                onRefresh={handleRefresh}
-              />
-            )}
+                {isInternal && currentSection === 'FINANCIALS' && (
+                  <DeskFinancialsSection
+                    booking={booking}
+                    currentUser={currentUser}
+                    onNavigateToSection={handleNavigateSection}
+                    onRefresh={handleRefresh}
+                  />
+                )}
 
-            {isInternal && currentSection === 'PAYMENTS' && (
-              <DeskPaymentScheduleSection
-                booking={booking}
-                currentUser={currentUser}
-                onRefresh={handleRefresh}
-              />
-            )}
+                {isInternal && currentSection === 'PAYMENTS' && (
+                  <DeskPaymentScheduleSection
+                    booking={booking}
+                    currentUser={currentUser}
+                    onRefresh={handleRefresh}
+                  />
+                )}
 
-            {isInternal && currentSection === 'ACTIVITY_VOUCHERS' && (
-              <DeskActivityVouchersSection
-                booking={booking}
-                currentUser={currentUser}
-                onRefresh={handleRefresh}
-              />
-            )}
+                {isInternal && currentSection === 'ACTIVITY_VOUCHERS' && (
+                  <DeskActivityVouchersSection
+                    booking={booking}
+                    currentUser={currentUser}
+                    onRefresh={handleRefresh}
+                  />
+                )}
 
-            {isInternal && currentSection === 'COMPLETE_VOUCHER' && (
-              <DeskCompleteVoucherSection
-                booking={booking}
-                currentUser={currentUser}
-                onRefresh={handleRefresh}
-              />
-            )}
+                {isInternal && currentSection === 'COMPLETE_VOUCHER' && (
+                  <DeskCompleteVoucherSection
+                    booking={booking}
+                    currentUser={currentUser}
+                    onRefresh={handleRefresh}
+                  />
+                )}
 
-            {isInternal && currentSection === 'PROFORMA_INVOICE' && (
-              <DeskProformaInvoiceSection
-                booking={booking}
-                currentUser={currentUser}
-                onRefresh={handleRefresh}
-              />
-            )}
+                {isInternal && currentSection === 'PROFORMA_INVOICE' && (
+                  <DeskProformaInvoiceSection
+                    booking={booking}
+                    currentUser={currentUser}
+                    onRefresh={handleRefresh}
+                  />
+                )}
 
-            {currentSection === 'PASSENGERS' && (
-              <DeskPassengersDocsSection
-                booking={booking}
-                currentUser={currentUser}
-                onRefresh={handleRefresh}
-              />
-            )}
+                {currentSection === 'PASSENGERS' && (
+                  <DeskPassengersDocsSection
+                    booking={booking}
+                    currentUser={currentUser}
+                    onRefresh={handleRefresh}
+                  />
+                )}
 
-            {isInternal && currentSection === 'TASKS' && (
-              <DeskTasksSection
-                booking={booking}
-                currentUser={currentUser}
-                onRefresh={handleRefresh}
-              />
-            )}
+                {isInternal && currentSection === 'TASKS' && (
+                  <DeskTasksSection
+                    booking={booking}
+                    currentUser={currentUser}
+                    onRefresh={handleRefresh}
+                  />
+                )}
 
-            {isInternal && currentSection === 'NOTES' && (
-              <DeskNotesSection
-                booking={booking}
-                currentUser={currentUser}
-                onRefresh={handleRefresh}
-              />
-            )}
+                {isInternal && currentSection === 'NOTES' && (
+                  <DeskNotesSection
+                    booking={booking}
+                    currentUser={currentUser}
+                    onRefresh={handleRefresh}
+                  />
+                )}
 
-            {isInternal && currentSection === 'TIMELINE' && (
-              <DeskTimelineSection
-                booking={booking}
-                currentUser={currentUser}
-              />
-            )}
+                {isInternal && currentSection === 'TIMELINE' && (
+                  <DeskTimelineSection
+                    booking={booking}
+                    currentUser={currentUser}
+                  />
+                )}
+              </React.Suspense>
+            </GlobalErrorBoundary>
           </div>
         }
       />

@@ -1,26 +1,33 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import { AuthProvider, useAuth } from './context/AuthContext';
 import { DisplayCurrencyProvider } from './context/DisplayCurrencyContext';
-import { QuotationProvider, useQuotationActions } from './context/QuotationContext';
+import { QuotationProvider, useQuotation, useQuotationActions } from './context/QuotationContext';
 import { RosterProvider } from './context/RosterContext';
 import { AppDatabase } from './services/db';
 import { Product, Destination, Quotation, Booking, Hotel, FooterConfig } from './types';
 import { Navbar, MainNavTab } from './components/Navbar';
-import { CookieConsentBanner } from './components/CookieConsentBanner';
 import { GlobalToastContainer } from './components/common/GlobalToastContainer';
-import { BrowserCompatibilityBanner } from './components/common/BrowserCompatibilityBanner';
-import { isRailProduct } from './services/rail/JapanRailJourneyDataService';
-import { PublicPromotionsBanner } from './components/PublicPromotionsBanner';
-import { BuyerFooter } from './components/BuyerPortal/BuyerFooter';
 import { GlobalErrorBoundary } from './components/common/GlobalErrorBoundary';
+import {
+  BrandedLoadingScreen,
+  BrandedErrorScreen,
+  InlineBrandedModuleLoader
+} from './components/common/BrandedLoader';
 import { performanceMonitor } from './services/performanceMonitor';
 import { lazyWithRetry } from './utils/lazyWithRetry';
+
+const isRailProductLite = (product?: Product | null): boolean =>
+  Boolean(product && (product.category === 'JAPAN_RAIL' || (product as any).isJapanRail === true || (product as any).railRouteId));
 
 // Code-split landing, destination, restricted & auth views so portal routes don't pay landing bundle cost and vice versa
 const LoggedOutBuyerHomepage = lazyWithRetry(() => import('./pages/LoggedOutBuyerHomepage').then(m => ({ default: m.LoggedOutBuyerHomepage })));
 const DestinationPage = lazyWithRetry(() => import('./pages/DestinationPage').then(m => ({ default: m.DestinationPage })));
 const PortalAccessRestrictedView = lazyWithRetry(() => import('./components/PortalAccessRestrictedView').then(m => ({ default: m.PortalAccessRestrictedView })));
 const AuthModal = lazyWithRetry(() => import('./components/AuthModal').then(m => ({ default: m.AuthModal })));
+const CookieConsentBanner = lazyWithRetry(() => import('./components/CookieConsentBanner').then(m => ({ default: m.CookieConsentBanner })));
+const BrowserCompatibilityBanner = lazyWithRetry(() => import('./components/common/BrowserCompatibilityBanner').then(m => ({ default: m.BrowserCompatibilityBanner })));
+const PublicPromotionsBanner = lazyWithRetry(() => import('./components/PublicPromotionsBanner').then(m => ({ default: m.PublicPromotionsBanner })));
+const BuyerFooter = lazyWithRetry(() => import('./components/BuyerPortal/BuyerFooter').then(m => ({ default: m.BuyerFooter })));
 
 // Code-split secondary pages and heavy portal applications for high performance
 const B2BQuotationBuilderPage = lazyWithRetry(() => import('./pages/B2BQuotationBuilderPage').then(m => ({ default: m.B2BQuotationBuilderPage })));
@@ -71,19 +78,61 @@ import {
   RotateCcw,
   Sparkles,
   ArrowRight,
-  ExternalLink,
-  Loader2
+  ExternalLink
 } from 'lucide-react';
 
 const ModuleLoadingFallback: React.FC<{ label?: string }> = ({ label = 'Loading...' }) => (
-  <div className="w-full min-h-[350px] flex flex-col items-center justify-center p-8 text-slate-400 space-y-3">
-    <Loader2 className="w-8 h-8 text-[#00C6A6] animate-spin" />
-    <span className="text-xs font-bold uppercase tracking-wider text-slate-500">{label}</span>
-  </div>
+  <InlineBrandedModuleLoader label={label} />
 );
 
+const LazyAuthModalMount: React.FC = () => {
+  const { isAuthModalOpen } = useAuth();
+  if (!isAuthModalOpen) return null;
+  return (
+    <GlobalErrorBoundary scoped fallbackTitle="Authentication Dialog Error">
+      <React.Suspense fallback={null}>
+        <AuthModal />
+      </React.Suspense>
+    </GlobalErrorBoundary>
+  );
+};
+
+const LazyQuoteDrawerMount: React.FC<{ onBookQuote: (booking: Booking) => void }> = ({ onBookQuote }) => {
+  const { isQuoteDrawerOpen } = useQuotation();
+  const [drawerEverOpened, setDrawerEverOpened] = React.useState(false);
+
+  React.useEffect(() => {
+    if (isQuoteDrawerOpen) {
+      setDrawerEverOpened(true);
+    }
+  }, [isQuoteDrawerOpen]);
+
+  if (!isQuoteDrawerOpen && !drawerEverOpened) {
+    return null;
+  }
+
+  return (
+    <GlobalErrorBoundary scoped fallbackTitle="Quote Drawer Error">
+      <React.Suspense fallback={null}>
+        <QuoteBuilderDrawer onBookQuote={onBookQuote} />
+      </React.Suspense>
+    </GlobalErrorBoundary>
+  );
+};
+
 const MainAppContent: React.FC = () => {
-  const { isAuthenticated, role, user, isInitializing, openAuthModal } = useAuth();
+  const {
+    isAuthenticated,
+    role,
+    user,
+    authState,
+    isInitializing,
+    isProfileLoading,
+    authError,
+    openAuthModal,
+    logout,
+    retrySessionRestore
+  } = useAuth();
   const { setIsQuoteDrawerOpen, loadSavedQuote, loadPackageIntoQuote } = useQuotationActions();
   const db = AppDatabase.getInstance();
 
@@ -136,6 +185,16 @@ const MainAppContent: React.FC = () => {
   }, [currentRoute.pathname]);
 
   useEffect(() => {
+    const initialRoute = parseRoute(getCurrentPath());
+    if (
+      initialRoute.namespace === 'ADMIN' ||
+      initialRoute.subTab === 'blogs' ||
+      initialRoute.subTab === 'page' ||
+      initialRoute.subTab === 'visas'
+    ) {
+      void db.ensureSecondaryCollectionsHydrated();
+    }
+
     const handleLocationChange = () => {
       const navStart = typeof performance !== 'undefined' ? performance.now() : Date.now();
       const parsed = parseRoute(getCurrentPath());
@@ -374,20 +433,44 @@ const MainAppContent: React.FC = () => {
     setConfirmedBooking(booking);
   };
 
-  // Prevent authentication flash or premature access rejection during session restoration
-  if (isInitializing) {
+  const isProtectedNamespace =
+    currentRoute.namespace === 'ADMIN' ||
+    currentRoute.namespace === 'B2B' ||
+    currentRoute.pathname === '/account' ||
+    currentRoute.pathname === '/dashboard';
+
+  // Prevent authentication flash, premature access rejection, or endless loops during session/permission restoration
+  if (isInitializing || (isProfileLoading && isProtectedNamespace)) {
     return (
-      <div className="min-h-screen bg-slate-950 flex flex-col items-center justify-center p-6 text-white selection:bg-[#00C6A6] selection:text-white">
-        <div className="flex flex-col items-center space-y-4 animate-in fade-in duration-300">
-          <div className="w-14 h-14 rounded-2xl bg-[#00C6A6]/10 border border-[#00C6A6]/30 flex items-center justify-center text-[#00E5C0]">
-            <Loader2 className="w-7 h-7 animate-spin" />
-          </div>
-          <div className="text-center space-y-1">
-            <p className="text-xs font-bold tracking-widest uppercase text-[#00E5C0]">TheUnbound DMC</p>
-            <p className="text-xs text-slate-400 font-medium">Restoring secure session...</p>
-          </div>
-        </div>
-      </div>
+      <BrandedLoadingScreen
+        stageLabel={isProfileLoading ? 'Verifying permissions...' : 'Restoring secure session...'}
+        secondaryHint="Preparing your TheUnbound workspace"
+        onRetry={() => {
+          void retrySessionRestore();
+        }}
+        onReturnToLogin={() => {
+          void logout();
+        }}
+      />
+    );
+  }
+
+  if (authState === 'AUTH_ERROR' && isProtectedNamespace) {
+    return (
+      <BrandedErrorScreen
+        title="We couldn't load your workspace."
+        subtitle="Something interrupted the connection. Please try again."
+        detailMessage={authError || undefined}
+        onRetry={() => {
+          void retrySessionRestore();
+        }}
+        onReturnToLogin={() => {
+          void logout().then(() => {
+            openAuthModal('Sign in to access your TheUnbound portal.');
+          });
+        }}
+        onContactSupport={() => navigateTo('/contact')}
+      />
     );
   }
 
@@ -399,14 +482,16 @@ const MainAppContent: React.FC = () => {
   if (currentRoute.namespace === 'ADMIN') {
     if (!hasCMSAccess) {
       return (
-        <React.Suspense fallback={<ModuleLoadingFallback label="Checking access..." />}>
-          <PortalAccessRestrictedView
-            targetNamespace="ADMIN"
-            reason={!isAuthenticated ? 'AUTH_REQUIRED' : 'ACCESS_RESTRICTED'}
-            message="Administrative access is restricted to verified TheUnbound DMC operations personnel."
-            onRedirect={() => navigateTo(isB2BAuthorized ? '/b2b' : '/')}
-          />
-        </React.Suspense>
+        <GlobalErrorBoundary scoped fallbackTitle="Portal Access View Error">
+          <React.Suspense fallback={<BrandedLoadingScreen stageLabel="Verifying permissions..." />}>
+            <PortalAccessRestrictedView
+              targetNamespace="ADMIN"
+              reason={!isAuthenticated ? 'AUTH_REQUIRED' : 'ACCESS_RESTRICTED'}
+              message="Administrative access is restricted to verified TheUnbound DMC operations personnel."
+              onRedirect={() => navigateTo(isB2BAuthorized ? '/b2b' : '/')}
+            />
+          </React.Suspense>
+        </GlobalErrorBoundary>
       );
     }
 
@@ -439,14 +524,16 @@ const MainAppContent: React.FC = () => {
         // Allow QuoteBuilderAuthRequiredModal on Buyer background
       } else {
         return (
-          <React.Suspense fallback={<ModuleLoadingFallback label="Checking access..." />}>
-            <PortalAccessRestrictedView
-              targetNamespace="B2B"
-              reason={!isAuthenticated ? 'AUTH_REQUIRED' : 'ACCESS_RESTRICTED'}
-              message="Wholesale B2B Agent portal access is restricted to verified travel agency partners."
-              onRedirect={() => navigateTo('/')}
-            />
-          </React.Suspense>
+          <GlobalErrorBoundary scoped fallbackTitle="Portal Access View Error">
+            <React.Suspense fallback={<BrandedLoadingScreen stageLabel="Verifying permissions..." />}>
+              <PortalAccessRestrictedView
+                targetNamespace="B2B"
+                reason={!isAuthenticated ? 'AUTH_REQUIRED' : 'ACCESS_RESTRICTED'}
+                message="Wholesale B2B Agent portal access is restricted to verified travel agency partners."
+                onRedirect={() => navigateTo('/')}
+              />
+            </React.Suspense>
+          </GlobalErrorBoundary>
         );
       }
     } else {
@@ -483,20 +570,24 @@ const MainAppContent: React.FC = () => {
   // 3. Fallback check for any other unpermitted route
   if (!accessCheck.allowed && currentRoute.namespace !== 'PUBLIC' && currentRoute.namespace !== 'BUYER') {
     return (
-      <React.Suspense fallback={<ModuleLoadingFallback label="Checking access..." />}>
-        <PortalAccessRestrictedView
-          targetNamespace={currentRoute.namespace}
-          reason={accessCheck.reason || 'ACCESS_RESTRICTED'}
-          message={accessCheck.message}
-          onRedirect={() => navigateTo('/')}
-        />
-      </React.Suspense>
+      <GlobalErrorBoundary scoped fallbackTitle="Portal Access View Error">
+        <React.Suspense fallback={<BrandedLoadingScreen stageLabel="Verifying permissions..." />}>
+          <PortalAccessRestrictedView
+            targetNamespace={currentRoute.namespace}
+            reason={accessCheck.reason || 'ACCESS_RESTRICTED'}
+            message={accessCheck.message}
+            onRedirect={() => navigateTo('/')}
+          />
+        </React.Suspense>
+      </GlobalErrorBoundary>
     );
   }
 
   return (
     <div className="min-h-screen w-full max-w-full overflow-x-hidden min-w-0 bg-[#F8FAFC] text-slate-900 flex flex-col font-sans selection:bg-[#00C6A6] selection:text-white">
-      <BrowserCompatibilityBanner />
+      <React.Suspense fallback={null}>
+        <BrowserCompatibilityBanner />
+      </React.Suspense>
       {/* Authenticated Staff & Partner Quick Navigation Bar */}
       {isAuthenticated && (hasCMSAccess || isB2BAuthorized) && (
         <div className="bg-slate-900 text-slate-300 px-4 py-2 text-xs flex flex-wrap items-center justify-between border-b border-slate-800 gap-2">
@@ -528,7 +619,9 @@ const MainAppContent: React.FC = () => {
       )}
 
       {/* Dynamic Promotions Banner & Modals */}
-      <PublicPromotionsBanner onNavigateDestination={handleSelectDestination} />
+      <React.Suspense fallback={null}>
+        <PublicPromotionsBanner onNavigateDestination={handleSelectDestination} />
+      </React.Suspense>
 
       {/* Top Main Navigation */}
       <Navbar
@@ -727,142 +820,153 @@ const MainAppContent: React.FC = () => {
       </main>
 
       {/* Buyer Experience Footer */}
-      <BuyerFooter
-        onSelectDestination={handleSelectDestination}
-        onSelectTab={(tab) => {
-          setActiveTab(tab as any);
-          const pathMap: Record<string, string> = {
-            DESTINATIONS: '/destinations',
-            VISAS: '/visas',
-            CONTACT: '/contact',
-            ABOUT: '/about',
-            BLOGS: '/blogs',
-            TERMS: '/terms',
-            PRIVACY: '/privacy',
-            REFUND: '/refund',
-            COOKIES: '/cookies',
-            DASHBOARD: '/dashboard',
-            ACCOUNT: '/account',
-          };
-          if (pathMap[tab]) {
-            navigateTo(pathMap[tab]);
-          }
-        }}
-        onSelectCustomPage={handleSelectCustomPage}
-      />
-
-      {/* Global Overlays & Modals - Lazy-loaded on demand */}
-      <React.Suspense fallback={null}>
-        {inspectingProduct && isRailProduct(inspectingProduct) && (
-          <RailJourneyModal
-            product={inspectingProduct}
-            portalOrigin="BUYER"
-            onClose={() => setInspectingProduct(null)}
-            onAddToQuote={() => {
-              setInspectingProduct(null);
-              setIsQuoteDrawerOpen(true);
-            }}
-            onInstantBook={(p) => {
-              setInspectingProduct(null);
-              if (isB2BAuthorized) {
-                handleOpenProductBooking(p);
-              } else {
-                setIsQuoteDrawerOpen(true);
+      <GlobalErrorBoundary scoped fallbackTitle="Footer Error">
+        <React.Suspense fallback={<div className="h-24 bg-slate-950" aria-hidden="true" />}>
+          <BuyerFooter
+            onSelectDestination={handleSelectDestination}
+            onSelectTab={(tab) => {
+              setActiveTab(tab as any);
+              const pathMap: Record<string, string> = {
+                DESTINATIONS: '/destinations',
+                VISAS: '/visas',
+                CONTACT: '/contact',
+                ABOUT: '/about',
+                BLOGS: '/blogs',
+                TERMS: '/terms',
+                PRIVACY: '/privacy',
+                REFUND: '/refund',
+                COOKIES: '/cookies',
+                DASHBOARD: '/dashboard',
+                ACCOUNT: '/account',
+              };
+              if (pathMap[tab]) {
+                navigateTo(pathMap[tab]);
               }
             }}
+            onSelectCustomPage={handleSelectCustomPage}
           />
-        )}
+        </React.Suspense>
+      </GlobalErrorBoundary>
 
-        {inspectingProduct && isB2BAuthorized && !isRailProduct(inspectingProduct) && (
-          <ProductDetailModal
-            product={inspectingProduct}
-            hidePrice={inspectingProductHidePrice}
-            onClose={() => setInspectingProduct(null)}
-            onOpenCalculator={(p) => {
-              setInspectingProduct(null);
-              setCalculatorProduct(p);
-            }}
-            onBookProduct={(p) => handleOpenProductBooking(p)}
-          />
-        )}
+      {/* Global Overlays & Modals - Strictly lazy-loaded on demand when opened */}
+      <GlobalErrorBoundary scoped fallbackTitle="Dialog Error">
+        <React.Suspense fallback={null}>
+          {inspectingProduct && isRailProductLite(inspectingProduct) && (
+            <RailJourneyModal
+              product={inspectingProduct}
+              portalOrigin="BUYER"
+              onClose={() => setInspectingProduct(null)}
+              onAddToQuote={() => {
+                setInspectingProduct(null);
+                setIsQuoteDrawerOpen(true);
+              }}
+              onInstantBook={(p) => {
+                setInspectingProduct(null);
+                if (isB2BAuthorized) {
+                  handleOpenProductBooking(p);
+                } else {
+                  setIsQuoteDrawerOpen(true);
+                }
+              }}
+            />
+          )}
 
-        {calculatorProduct && isB2BAuthorized && (
-          <PricingCalculatorModal
-            product={calculatorProduct}
-            onClose={() => setCalculatorProduct(null)}
-            onAddedToQuote={() => {
-              setIsQuoteDrawerOpen(true);
-            }}
-          />
-        )}
+          {inspectingProduct && isB2BAuthorized && !isRailProductLite(inspectingProduct) && (
+            <ProductDetailModal
+              product={inspectingProduct}
+              hidePrice={inspectingProductHidePrice}
+              onClose={() => setInspectingProduct(null)}
+              onOpenCalculator={(p) => {
+                setInspectingProduct(null);
+                setCalculatorProduct(p);
+              }}
+              onBookProduct={(p) => handleOpenProductBooking(p)}
+            />
+          )}
 
-        {(bookingProduct || bookingQuotation) && isB2BAuthorized && (
-          <BookingModal
-            product={bookingProduct || undefined}
-            quotation={bookingQuotation || undefined}
-            onClose={() => {
-              setBookingProduct(null);
-              setBookingQuotation(null);
-            }}
-            onBookingComplete={handleBookingCompleted}
-          />
-        )}
+          {calculatorProduct && isB2BAuthorized && (
+            <PricingCalculatorModal
+              product={calculatorProduct}
+              onClose={() => setCalculatorProduct(null)}
+              onAddedToQuote={() => {
+                setIsQuoteDrawerOpen(true);
+              }}
+            />
+          )}
 
-        {confirmedBooking && (
-          <BookingConfirmationModal
-            booking={confirmedBooking}
-            onClose={() => setConfirmedBooking(null)}
-            onViewAllBookings={() => {
-              setConfirmedBooking(null);
-              setIsBookingsHistoryOpen(true);
-            }}
-          />
-        )}
+          {(bookingProduct || bookingQuotation) && isB2BAuthorized && (
+            <BookingModal
+              product={bookingProduct || undefined}
+              quotation={bookingQuotation || undefined}
+              onClose={() => {
+                setBookingProduct(null);
+                setBookingQuotation(null);
+              }}
+              onBookingComplete={handleBookingCompleted}
+            />
+          )}
 
-        <BookingsManagementModal
-          isOpen={isBookingsHistoryOpen}
-          onClose={() => setIsBookingsHistoryOpen(false)}
-        />
+          {confirmedBooking && (
+            <BookingConfirmationModal
+              booking={confirmedBooking}
+              onClose={() => setConfirmedBooking(null)}
+              onViewAllBookings={() => {
+                setConfirmedBooking(null);
+                setIsBookingsHistoryOpen(true);
+              }}
+            />
+          )}
 
-        <QuoteBuilderDrawer onBookQuote={(booking: Booking) => setConfirmedBooking(booking)} />
+          {isBookingsHistoryOpen && (
+            <BookingsManagementModal
+              isOpen={isBookingsHistoryOpen}
+              currentUser={user}
+              onClose={() => setIsBookingsHistoryOpen(false)}
+            />
+          )}
 
-        <QuoteBuilderAuthRequiredModal
-          isOpen={isQuoteAuthModalOpen}
-          onClose={() => {
-            setIsQuoteAuthModalOpen(false);
-            if (currentRoute.pathname.startsWith('/b2b')) {
-              navigateTo('/');
-            }
-          }}
-          onOpenLogin={() => {
-            setIsQuoteAuthModalOpen(false);
-            setIntendedPath('/b2b/quote-builder');
-            openAuthModal('Please log in to access the B2B Wholesale Quotation Builder.');
-          }}
-          onOpenRegister={() => {
-            setIsQuoteAuthModalOpen(false);
-            setIntendedPath('/b2b/quote-builder');
-            openAuthModal('Create an account to apply for B2B Wholesale Quotation Builder access.');
-          }}
-        />
+          {isQuoteAuthModalOpen && (
+            <QuoteBuilderAuthRequiredModal
+              isOpen={isQuoteAuthModalOpen}
+              onClose={() => {
+                setIsQuoteAuthModalOpen(false);
+                if (currentRoute.pathname.startsWith('/b2b')) {
+                  navigateTo('/');
+                }
+              }}
+              onOpenLogin={() => {
+                setIsQuoteAuthModalOpen(false);
+                setIntendedPath('/b2b/quote-builder');
+                openAuthModal('Please log in to access the B2B Wholesale Quotation Builder.');
+              }}
+              onOpenRegister={() => {
+                setIsQuoteAuthModalOpen(false);
+                setIntendedPath('/b2b/quote-builder');
+                openAuthModal('Create an account to apply for B2B Wholesale Quotation Builder access.');
+              }}
+            />
+          )}
 
-        {isSpecsModalOpen && (
-          <SpecificationModal onClose={() => setIsSpecsModalOpen(false)} />
-        )}
-      </React.Suspense>
+          {isSpecsModalOpen && (
+            <SpecificationModal onClose={() => setIsSpecsModalOpen(false)} />
+          )}
+        </React.Suspense>
+      </GlobalErrorBoundary>
 
-      <React.Suspense fallback={null}>
-        <AuthModal />
-      </React.Suspense>
+      <LazyQuoteDrawerMount onBookQuote={(booking: Booking) => setConfirmedBooking(booking)} />
+
+      <LazyAuthModalMount />
 
       {/* Global GDPR & DPDP Cookie Consent Banner */}
-      <CookieConsentBanner
-        onNavigateToCookiePolicy={() => {
-          setActiveTab('COOKIES');
-          navigateTo('/cookies');
-          window.scrollTo({ top: 0, behavior: 'smooth' });
-        }}
-      />
+      <React.Suspense fallback={null}>
+        <CookieConsentBanner
+          onNavigateToCookiePolicy={() => {
+            setActiveTab('COOKIES');
+            navigateTo('/cookies');
+            window.scrollTo({ top: 0, behavior: 'smooth' });
+          }}
+        />
+      </React.Suspense>
 
       {/* Standard Light TheUnbound Global Toast Notifications */}
       <GlobalToastContainer />

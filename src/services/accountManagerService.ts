@@ -61,6 +61,66 @@ export function isExternalPartnerAccount(user: User | null | undefined): boolean
 }
 
 /**
+ * Authoritative active B2B Agent predicate calculated from Firestore-backed user records.
+ * Strictly excludes Direct Buyers, Public accounts, internal staff, pending/rejected,
+ * and deleted/disabled/deactivated/suspended users.
+ */
+export function isActiveB2BAgentAccount(user: User | null | undefined): boolean {
+  if (!user || !user.id) return false;
+
+  const statusUpper = String((user as any).status || '').trim().toUpperCase();
+  const approvalUpper = String(user.approvalStatus || '').trim().toUpperCase();
+
+  if (
+    statusUpper === 'DELETED' ||
+    statusUpper === 'DISABLED' ||
+    statusUpper === 'INACTIVE' ||
+    statusUpper === 'SUSPENDED' ||
+    (user as any).isDeleted === true ||
+    (user as any).isDeactivated === true ||
+    (user as any).isActive === false ||
+    (user as any).disabled === true
+  ) {
+    return false;
+  }
+
+  // Strictly exclude Buyers, Public, and Internal Staff
+  const roleUpper = String(user.role || '').trim().toUpperCase();
+  if (
+    roleUpper === 'BUYER' ||
+    roleUpper === 'PUBLIC' ||
+    roleUpper === 'ADMIN' ||
+    roleUpper === 'SUPER_ADMIN' ||
+    roleUpper === 'TEAM_MEMBER' ||
+    roleUpper === 'DMC_STAFF' ||
+    roleUpper === 'FINANCE'
+  ) {
+    return false;
+  }
+
+  const isAgentRole =
+    roleUpper === 'B2B_AGENT' ||
+    roleUpper === 'AGENT' ||
+    roleUpper === 'AGENCY_OWNER' ||
+    user.userType === 'B2B_AGENT' ||
+    user.permissions?.b2bQuoteBuilderAccess === true;
+
+  if (!isAgentRole) return false;
+
+  // Match existing active-agent approval rule (APPROVED or legacy undefined; exclude PENDING/REJECTED/SUSPENDED/DISABLED)
+  if (approvalUpper && approvalUpper !== 'APPROVED') {
+    return false;
+  }
+
+  return true;
+}
+
+export function countActiveB2BAgents(users: User[] | null | undefined): number {
+  if (!Array.isArray(users) || users.length === 0) return 0;
+  return users.filter(isActiveB2BAgentAccount).length;
+}
+
+/**
  * Resolves the assigned Account Manager strictly at USER LEVEL for an individual B2B Agent.
  * NEVER falls back to agency-level or sibling user assignments.
  */

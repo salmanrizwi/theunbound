@@ -15,13 +15,21 @@ export interface IntegrationHealth {
   details?: Record<string, any>;
 }
 
+export interface EmailAttachmentPayload {
+  filename: string;
+  mimeType: string;
+  contentBase64: string;
+}
+
 export interface GmailSendJob {
   to: string;
   subject: string;
   htmlBody: string;
+  attachments?: EmailAttachmentPayload[];
   meta?: {
     quoteId?: string;
     bookingId?: string;
+    bookingOrderId?: string;
     leadId?: string;
     recipientType?: 'BUYER' | 'B2B_AGENT' | 'DMC_OPS' | 'ADMIN' | 'SUPPLIER';
     eventType?: string;
@@ -130,6 +138,93 @@ function base64UrlEncode(str: string): string {
     .replace(/\+/g, '-')
     .replace(/\//g, '_')
     .replace(/=+$/, '');
+}
+
+function wrapBase64Lines(b64: string): string {
+  return (b64 || '').replace(/\s+/g, '').replace(/.{1,76}/g, '$&\r\n').trimEnd();
+}
+
+export function buildRfc2822MimeMessage(opts: {
+  to: string;
+  ccList?: string[];
+  sender: string;
+  subject: string;
+  htmlBody: string;
+  textBody?: string;
+  attachments?: EmailAttachmentPayload[];
+}): string {
+  const ccList = opts.ccList || [];
+  const ccHeader = ccList.length > 0 ? [`Cc: ${ccList.join(', ')}`] : [];
+  const validAttachments = (opts.attachments || []).filter(
+    a => a && typeof a.filename === 'string' && a.filename.trim() && typeof a.contentBase64 === 'string' && a.contentBase64.trim()
+  );
+
+  const hasText = Boolean(opts.textBody && typeof opts.textBody === 'string' && opts.textBody.trim());
+  const altBoundary = `----=_Alt_${Date.now()}_${Math.random().toString(36).substring(2, 8)}`;
+
+  const bodyLines: string[] = hasText
+    ? [
+        `Content-Type: multipart/alternative; boundary="${altBoundary}"`,
+        '',
+        `--${altBoundary}`,
+        'Content-Type: text/plain; charset=utf-8',
+        'Content-Transfer-Encoding: base64',
+        '',
+        wrapBase64Lines(Buffer.from(opts.textBody!, 'utf-8').toString('base64')),
+        '',
+        `--${altBoundary}`,
+        'Content-Type: text/html; charset=utf-8',
+        'Content-Transfer-Encoding: base64',
+        '',
+        wrapBase64Lines(Buffer.from(opts.htmlBody, 'utf-8').toString('base64')),
+        '',
+        `--${altBoundary}--`
+      ]
+    : [
+        'Content-Type: text/html; charset=utf-8',
+        'Content-Transfer-Encoding: base64',
+        '',
+        wrapBase64Lines(Buffer.from(opts.htmlBody, 'utf-8').toString('base64'))
+      ];
+
+  const baseHeaders = [
+    `To: ${opts.to}`,
+    ...ccHeader,
+    `From: ${opts.sender}`,
+    `Subject: =?utf-8?B?${Buffer.from(opts.subject, 'utf-8').toString('base64')}?=`,
+    'MIME-Version: 1.0'
+  ];
+
+  if (validAttachments.length === 0) {
+    return [...baseHeaders, ...bodyLines].join('\r\n');
+  }
+
+  const mixedBoundary = `----=_Mixed_${Date.now()}_${Math.random().toString(36).substring(2, 8)}`;
+  const lines: string[] = [
+    ...baseHeaders,
+    `Content-Type: multipart/mixed; boundary="${mixedBoundary}"`,
+    '',
+    `--${mixedBoundary}`,
+    ...bodyLines
+  ];
+
+  for (const att of validAttachments) {
+    const safeFilename = att.filename.replace(/["\r\n]/g, '_');
+    const safeMime = (att.mimeType || 'application/octet-stream').replace(/[\r\n]/g, '');
+    const cleanB64 = att.contentBase64.replace(/^data:[^;]+;base64,/, '');
+    lines.push(
+      '',
+      `--${mixedBoundary}`,
+      `Content-Type: ${safeMime}; name="${safeFilename}"`,
+      'Content-Transfer-Encoding: base64',
+      `Content-Disposition: attachment; filename="${safeFilename}"`,
+      '',
+      wrapBase64Lines(cleanB64)
+    );
+  }
+
+  lines.push('', `--${mixedBoundary}--`);
+  return lines.join('\r\n');
 }
 
 async function serverFetchWithTimeout(
@@ -401,6 +496,9 @@ export function createIntegrationsRouter(): Router {
     const subject = bodyData.subject;
     const htmlBody = bodyData.htmlBody || bodyData.html || bodyData.bodyHtml || bodyData.body;
     const textBody = bodyData.textBody;
+    const attachments: EmailAttachmentPayload[] = Array.isArray(bodyData.attachments)
+      ? bodyData.attachments.filter((a: any) => a && a.filename && a.contentBase64)
+      : [];
     const meta = bodyData.meta;
     const rawCc = bodyData.cc || meta?.cc || meta?.internalCopyRecipients;
     const ccList: string[] = Array.isArray(rawCc)
@@ -503,6 +601,8 @@ export function createIntegrationsRouter(): Router {
         recipient: to,
         cc: ccList,
         sender: resolvedSender,
+        attachmentCount: attachments.length,
+        attachedFilenames: attachments.map(a => a.filename),
         details: 'Email accepted via Transactional Relay (Google Workspace OAuth not actively linked; recipient inbox delivery is not independently confirmed).'
       });
     }
@@ -542,7 +642,7 @@ export function createIntegrationsRouter(): Router {
       });
     }
 
-    // 3. Construct RFC 2822 MIME message
+    // 3. Construct RFC 2822 MIME message (with optional PDF / XLSX attachments)
     const defaultSender = 'Travel Operations <business@theunbound.in>';
     let sender = customSenderEmail
       ? (customSenderName ? `${customSenderName} <${customSenderEmail}>` : customSenderEmail)
@@ -550,48 +650,17 @@ export function createIntegrationsRouter(): Router {
     if (!customSenderName && /the\s*unbound/i.test(sender)) {
       sender = sender.replace(/the\s*unbound\s*(dmc)?/gi, 'Travel Operations').trim();
     }
-    let emailHeaders: string[];
-    const ccHeader = ccList.length > 0 ? [`Cc: ${ccList.join(', ')}`] : [];
 
-    if (textBody && typeof textBody === 'string' && textBody.trim()) {
-      const boundary = `----=_Part_${Date.now()}_${Math.random().toString(36).substring(2, 8)}`;
-      emailHeaders = [
-        `To: ${to}`,
-        ...ccHeader,
-        `From: ${sender}`,
-        `Subject: =?utf-8?B?${Buffer.from(subject, 'utf-8').toString('base64')}?=`,
-        'MIME-Version: 1.0',
-        `Content-Type: multipart/alternative; boundary="${boundary}"`,
-        '',
-        `--${boundary}`,
-        'Content-Type: text/plain; charset=utf-8',
-        'Content-Transfer-Encoding: base64',
-        '',
-        Buffer.from(textBody, 'utf-8').toString('base64'),
-        '',
-        `--${boundary}`,
-        'Content-Type: text/html; charset=utf-8',
-        'Content-Transfer-Encoding: base64',
-        '',
-        Buffer.from(htmlBody, 'utf-8').toString('base64'),
-        '',
-        `--${boundary}--`
-      ];
-    } else {
-      emailHeaders = [
-        `To: ${to}`,
-        ...ccHeader,
-        `From: ${sender}`,
-        `Subject: =?utf-8?B?${Buffer.from(subject, 'utf-8').toString('base64')}?=`,
-        'MIME-Version: 1.0',
-        'Content-Type: text/html; charset=utf-8',
-        'Content-Transfer-Encoding: base64',
-        '',
-        Buffer.from(htmlBody, 'utf-8').toString('base64')
-      ];
-    }
-
-    const rawMessage = base64UrlEncode(emailHeaders.join('\r\n'));
+    const mimeStr = buildRfc2822MimeMessage({
+      to,
+      ccList,
+      sender,
+      subject,
+      htmlBody,
+      textBody,
+      attachments
+    });
+    const rawMessage = base64UrlEncode(mimeStr);
 
     // 4. Dispatch with Exponential Backoff Retry Loop (up to 3 attempts for transient errors)
     let attempts = 0;
@@ -665,6 +734,8 @@ export function createIntegrationsRouter(): Router {
             messageId: sendData.id,
             threadId: sendData.threadId,
             sentAt,
+            attachmentCount: attachments.length,
+            attachedFilenames: attachments.map(a => a.filename),
             retryCount: attempts - 1,
             durationMs: Date.now() - startTime
           });

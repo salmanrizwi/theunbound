@@ -36,7 +36,8 @@ import {
 import { Destination, Hotel, Product, B2BPackage, CityHub, Quotation } from '../../types';
 import { canonicalImageService } from '../../services/imageService';
 import { useQuotation } from '../../context/QuotationContext';
-import { formatCurrency, calculatePackagePrice } from '../../services/pricingEngine';
+import { formatCurrency, calculatePackagePrice, calculateDeliveredPriceForUser, calculateVisaPriceForAgent } from '../../services/pricingEngine';
+import { calculateHotelStayPrice, hotelToProduct } from '../../utils/hotelHelpers';
 import { AppDatabase } from '../../services/db';
 import { useAuth } from '../../context/AuthContext';
 import { VisaProduct } from './B2BVisaView';
@@ -92,12 +93,17 @@ export const B2BHomeDiscoveryView: React.FC<B2BHomeDiscoveryViewProps> = ({
       'city_hubs',
       'products',
       'hotels',
+      'hotel_rates',
       'b2b_packages',
       'visas',
       'travel_protection_plans',
       'vip_ground_services',
       'connectivity_plans',
       'product_margin_configs',
+      'companies',
+      'system_users',
+      'currency_pairs',
+      'surcharge_masters',
       'inventory_tombstones'
     ], () => setImageTick(t => t + 1));
     const unsubImg = canonicalImageService.subscribe(() => setImageTick(t => t + 1));
@@ -356,53 +362,12 @@ export const B2BHomeDiscoveryView: React.FC<B2BHomeDiscoveryViewProps> = ({
       void removeFromCart(existing.id);
     } else {
       const room = hotel.roomTypes?.[0];
-      const rateUSD = room?.rates?.[0]?.adultNettCost || room?.rates?.[0]?.doubleNetRate || 380;
+      const baseProd = hotelToProduct(hotel, room, room?.rates?.[0], 1, 1);
       const hotelProd: Product = {
+        ...baseProd,
         id: hotel.id,
         sku: `HTL-${hotel.id}`,
-        destinationId: hotel.destinationId || 'dest-japan',
-        destinationName: 'Contracted Property',
-        country: hotel.cityName || 'Japan',
-        city: hotel.cityName || 'Tokyo',
-        productType: 'Hotel',
-        name: `${hotel.name} (${room?.roomName || 'Deluxe Room'})`,
-        shortDescription: hotel.shortDescription || '5-Star Luxury Accommodation',
-        longDescription: hotel.shortDescription || '',
-        supplierId: 'sup-hotel',
-        supplierName: hotel.name,
-        supplierProductCode: `SUP-HTL-${hotel.id}`,
-        category: 'Travel Services',
-        subcategory: 'Luxury Stay',
-        duration: 'Per Night',
-        operatingDays: ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'],
-        operatingHours: '24/7 Concierge',
-        adultNetPrice: rateUSD,
-        childNetPrice: 0,
-        infantNetPrice: 0,
-        currency: 'USD',
-        defaultMarkupPercent: 15,
-        taxPercent: 10,
-        commissionPercent: 10,
-        serviceFeeFixed: 0,
-        sellingPriceStartingFrom: rateUSD * 1.2,
-        season: 'All Year',
-        validityFrom: hotel.validity?.validFrom || hotel.validityFrom || '2026-01-01',
-        validityTo: hotel.validity?.validTo || hotel.validityTo || '2026-12-31',
-        validity: hotel.validity || {
-          validFrom: hotel.validityFrom || '2026-01-01',
-          validTo: hotel.validityTo || '2026-12-31'
-        },
-        surcharges: hotel.surcharges || [],
-        minPax: 1,
-        maxPax: 4,
-        availability: 'INSTANT',
-        bookingRequiredDays: 1,
-        cancellationPolicy: 'Free cancellation up to 7 days prior.',
-        inclusions: ['Daily Gourmet Breakfast', 'Complimentary High-Speed WiFi', 'Access to Health Club & Onsen'],
-        exclusions: ['City Stay Taxes (payable on departure)', 'Personal Incidental Expenses'],
-        importantInformation: ['Valid Passport Required at Check-in', 'Standard Check-in 15:00'],
-        heroImage: canonicalImageService.resolveHotelImage(hotel),
-        galleryImages: canonicalImageService.resolveHotelGallery(hotel)
+        supplierProductCode: `SUP-HTL-${hotel.id}`
       };
       addProductToQuote(hotelProd, { adults: 2, children: 0, infants: 0 });
       if (onItemAddedToQuote) onItemAddedToQuote(hotel.name);
@@ -674,6 +639,8 @@ export const B2BHomeDiscoveryView: React.FC<B2BHomeDiscoveryViewProps> = ({
                         <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-3">
                           {searchResults.products.slice(0, 6).map(p => {
                             const inQuote = isProductInQuote(p.id);
+                            const priceInfo = calculateDeliveredPriceForUser(p, user, currency);
+                            const hasSellingPrice = priceInfo.isPriceAvailable !== false && priceInfo.deliveredPrice > 0;
                             return (
                               <div key={p.id} className="p-3 rounded-2xl bg-slate-50 border border-slate-200 hover:border-emerald-500 transition-all flex flex-col justify-between space-y-2">
                                 <div>
@@ -682,9 +649,20 @@ export const B2BHomeDiscoveryView: React.FC<B2BHomeDiscoveryViewProps> = ({
                                     <span>{p.city}, {p.country}</span>
                                   </div>
                                   <h5 className="font-bold text-slate-900 text-xs leading-snug line-clamp-1">{p.name}</h5>
-                                  <span className="text-xs font-mono font-extrabold text-slate-900 block mt-1">
-                                    Net {formatCurrency(p.adultNetPrice, currency)}
-                                  </span>
+                                  {hasSellingPrice ? (
+                                    <div className="mt-1 flex items-baseline space-x-1">
+                                      <span className="text-xs font-mono font-extrabold text-slate-900">
+                                        {formatCurrency(priceInfo.deliveredPrice, currency)}
+                                      </span>
+                                      <span className="text-[10px] text-slate-500">
+                                        {priceInfo.isCapacityBased ? '/ group' : '/ person'}
+                                      </span>
+                                    </div>
+                                  ) : (
+                                    <span className="text-[11px] font-bold text-amber-700 block mt-1">
+                                      Price unavailable — contact DMC Desk
+                                    </span>
+                                  )}
                                 </div>
                                 <div className="flex items-center space-x-1.5 pt-1">
                                   <button
@@ -721,6 +699,20 @@ export const B2BHomeDiscoveryView: React.FC<B2BHomeDiscoveryViewProps> = ({
                         <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-3">
                           {searchResults.hotels.slice(0, 6).map(h => {
                             const inQuote = isHotelInQuote(h.id);
+                            const room = h.roomTypes?.[0];
+                            const hotelCalc = calculateHotelStayPrice({
+                              hotel: h,
+                              roomType: room,
+                              rate: room?.rates?.[0],
+                              nights: 1,
+                              roomsCount: 1,
+                              adults: 2,
+                              children: 0,
+                              extraBeds: 0,
+                              targetCurrency: currency,
+                              user
+                            });
+                            const hasHotelPrice = hotelCalc.isPriceAvailable && hotelCalc.pricePerNightSelling > 0;
                             return (
                               <div key={h.id} className="p-3 rounded-2xl bg-slate-50 border border-slate-200 hover:border-amber-500 transition-all flex flex-col justify-between space-y-2">
                                 <div>
@@ -729,7 +721,19 @@ export const B2BHomeDiscoveryView: React.FC<B2BHomeDiscoveryViewProps> = ({
                                     <span>{h.cityName || h.city}</span>
                                   </div>
                                   <h5 className="font-bold text-slate-900 text-xs line-clamp-1">{h.name}</h5>
-                                  <span className="text-[11px] text-slate-500 block">{h.shortDescription || 'Wholesale allotment available'}</span>
+                                  <span className="text-[11px] text-slate-500 block line-clamp-1">{h.shortDescription || 'Wholesale allotment available'}</span>
+                                  {hasHotelPrice ? (
+                                    <div className="mt-1 flex items-baseline space-x-1">
+                                      <span className="text-xs font-mono font-extrabold text-slate-900">
+                                        {formatCurrency(hotelCalc.pricePerNightSelling, currency)}
+                                      </span>
+                                      <span className="text-[10px] text-slate-500">/ night</span>
+                                    </div>
+                                  ) : (
+                                    <span className="text-[11px] font-bold text-amber-700 block mt-1">
+                                      Price unavailable — contact DMC Desk
+                                    </span>
+                                  )}
                                 </div>
                                 <div className="flex items-center space-x-1.5 pt-1">
                                   <button
@@ -765,15 +769,31 @@ export const B2BHomeDiscoveryView: React.FC<B2BHomeDiscoveryViewProps> = ({
                         <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-3">
                           {searchResults.visas.slice(0, 3).map(v => {
                             const inQuote = cartItems.some(it => it.product.id === v.id || it.product.id.includes(v.id));
+                            const visaCalc = calculateVisaPriceForAgent(v, user, currency);
+                            const hasVisaPrice = visaCalc.isPriceAvailable && visaCalc.unitSellingPrice > 0;
                             return (
                               <div key={v.id} className="p-3 rounded-2xl bg-slate-50 border border-slate-200 hover:border-teal-500 transition-all flex flex-col justify-between space-y-2">
                                 <div>
                                   <div className="flex items-center justify-between text-[10px] text-slate-500 mb-1">
                                     <span className="font-bold text-teal-800 bg-teal-100 px-2 py-0.5 rounded">{v.country}</span>
-                                    <span>{v.embassySubmissionType}</span>
+                                    <span>{v.embassySubmissionType || v.entryType}</span>
                                   </div>
                                   <h5 className="font-bold text-slate-900 text-xs line-clamp-1">{v.visaType}</h5>
-                                  <span className="text-[11px] text-slate-500 block">{v.processingTimeDays}</span>
+                                  <span className="text-[11px] text-slate-500 block">
+                                    {typeof v.processingTimeDays === 'number' ? `${v.processingTimeDays} Days` : v.processingTimeDays}
+                                  </span>
+                                  {hasVisaPrice ? (
+                                    <div className="mt-1 flex items-baseline space-x-1">
+                                      <span className="text-xs font-mono font-extrabold text-slate-900">
+                                        {formatCurrency(visaCalc.unitSellingPrice, currency)}
+                                      </span>
+                                      <span className="text-[10px] text-slate-500">/ pax</span>
+                                    </div>
+                                  ) : (
+                                    <span className="text-[11px] font-bold text-amber-700 block mt-1">
+                                      Price unavailable — contact DMC Desk
+                                    </span>
+                                  )}
                                 </div>
                                 <div className="flex items-center space-x-1.5 pt-1">
                                   <button
@@ -807,7 +827,15 @@ export const B2BHomeDiscoveryView: React.FC<B2BHomeDiscoveryViewProps> = ({
                           <span>Ready-Made Packages ({searchResults.packages.length})</span>
                         </div>
                         <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-3">
-                          {searchResults.packages.slice(0, 3).map(pkg => (
+                          {searchResults.packages.slice(0, 3).map(pkg => {
+                            const pkgCalc = calculatePackagePrice({
+                              packageItem: pkg,
+                              user,
+                              userRole: user?.role || 'B2B_AGENT',
+                              targetCurrency: currency
+                            });
+                            const hasPkgPrice = pkgCalc.success && pkgCalc.pricePerPerson > 0;
+                            return (
                             <div key={pkg.id} className="p-3.5 rounded-2xl bg-slate-50 border border-slate-200 hover:border-purple-500 transition-all flex flex-col justify-between space-y-2">
                               <div>
                                 <span className="text-[10px] font-bold text-purple-700 bg-purple-100 px-2 py-0.5 rounded">
@@ -815,6 +843,18 @@ export const B2BHomeDiscoveryView: React.FC<B2BHomeDiscoveryViewProps> = ({
                                 </span>
                                 <h5 className="font-bold text-slate-900 text-xs mt-1.5 line-clamp-1">{pkg.title}</h5>
                                 <p className="text-[11px] text-slate-500 line-clamp-1">{pkg.tagline}</p>
+                                {hasPkgPrice ? (
+                                  <div className="mt-1 flex items-baseline space-x-1">
+                                    <span className="text-xs font-mono font-extrabold text-slate-900">
+                                      {formatCurrency(pkgCalc.pricePerPerson, currency)}
+                                    </span>
+                                    <span className="text-[10px] text-slate-500">/ person</span>
+                                  </div>
+                                ) : (
+                                  <span className="text-[11px] font-bold text-amber-700 block mt-1">
+                                    Price unavailable — contact DMC Desk
+                                  </span>
+                                )}
                               </div>
                               <div className="flex flex-wrap items-center gap-2 pt-1">
                                 <button
@@ -834,7 +874,8 @@ export const B2BHomeDiscoveryView: React.FC<B2BHomeDiscoveryViewProps> = ({
                                 </button>
                               </div>
                             </div>
-                          ))}
+                            );
+                          })}
                         </div>
                       </div>
                     )}
@@ -1023,7 +1064,19 @@ export const B2BHomeDiscoveryView: React.FC<B2BHomeDiscoveryViewProps> = ({
             {hotels.slice(0, 4).map(hotel => {
               const inQuote = isHotelInQuote(hotel.id);
               const room = hotel.roomTypes?.[0];
-              const hotelSellingRateUSD = hotel.startingSellingPrice || Math.round((room?.rates?.[0]?.adultNettCost || room?.rates?.[0]?.doubleNetRate || hotel.startingNetPrice || 380) * 1.25);
+              const stayCalc = calculateHotelStayPrice({
+                hotel,
+                roomType: room,
+                rate: room?.rates?.[0],
+                nights: 1,
+                roomsCount: 1,
+                adults: 2,
+                children: 0,
+                extraBeds: 0,
+                targetCurrency: currency,
+                user
+              });
+              const hasHotelPrice = stayCalc.isPriceAvailable && stayCalc.pricePerNightSelling > 0;
               return (
                 <div
                   key={hotel.id}
@@ -1063,12 +1116,16 @@ export const B2BHomeDiscoveryView: React.FC<B2BHomeDiscoveryViewProps> = ({
                     <div className="pt-2 border-t border-slate-100 flex items-baseline justify-between">
                       <div>
                         <span className="text-[10px] text-slate-400 block font-bold uppercase tracking-wider">Final Selling Price</span>
-                        <div className="flex items-baseline space-x-1">
-                          <span className="text-sm font-extrabold text-slate-900 font-mono">
-                            {formatCurrency(hotelSellingRateUSD, currency)}
-                          </span>
-                          <span className="text-[10px] text-slate-400">/ night</span>
-                        </div>
+                        {hasHotelPrice ? (
+                          <div className="flex items-baseline space-x-1">
+                            <span className="text-sm font-extrabold text-slate-900 font-mono">
+                              {formatCurrency(stayCalc.pricePerNightSelling, currency)}
+                            </span>
+                            <span className="text-[10px] text-slate-400">/ night</span>
+                          </div>
+                        ) : (
+                          <span className="text-xs font-bold text-amber-700">Price unavailable</span>
+                        )}
                       </div>
                       <span className="text-[10px] font-bold text-emerald-600 bg-emerald-50 px-2 py-0.5 rounded">
                         Instant SLA
@@ -1178,12 +1235,25 @@ export const B2BHomeDiscoveryView: React.FC<B2BHomeDiscoveryViewProps> = ({
                   <div className="pt-3 border-t border-slate-100 flex items-baseline justify-between">
                     <div>
                       <span className="text-[10px] text-slate-400 block font-bold uppercase tracking-wider">Final Selling Price</span>
-                      <div className="flex items-baseline space-x-1">
-                        <span className="text-base font-extrabold text-slate-900 font-mono">
-                          {formatCurrency(calculatePackagePrice({ packageItem: pkg, targetCurrency: currency }).pricePerPerson, currency)}
-                        </span>
-                        <span className="text-[11px] text-slate-500 font-medium">/ person</span>
-                      </div>
+                      {(() => {
+                        const pkgCalc = calculatePackagePrice({
+                          packageItem: pkg,
+                          user,
+                          userRole: user?.role || 'B2B_AGENT',
+                          targetCurrency: currency
+                        });
+                        if (!pkgCalc.success || pkgCalc.pricePerPerson <= 0) {
+                          return <span className="text-xs font-bold text-amber-700">Price unavailable</span>;
+                        }
+                        return (
+                          <div className="flex items-baseline space-x-1">
+                            <span className="text-base font-extrabold text-slate-900 font-mono">
+                              {formatCurrency(pkgCalc.pricePerPerson, currency)}
+                            </span>
+                            <span className="text-[11px] text-slate-500 font-medium">/ person</span>
+                          </div>
+                        );
+                      })()}
                     </div>
                     <span className="text-[10px] font-bold text-emerald-700 bg-emerald-50 border border-emerald-200/60 px-2 py-0.5 rounded-md">
                       Authoritative

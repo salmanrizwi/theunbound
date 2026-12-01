@@ -17,7 +17,8 @@ import {
   UserCheck, 
   Activity, 
   LogOut,
-  Sparkles
+  Sparkles,
+  ShoppingCart
 } from 'lucide-react';
 import { User } from '../../../types';
 import { CMSNotificationsDropdown } from '../CMSNotificationsDropdown';
@@ -32,9 +33,11 @@ interface AdminHeaderProps {
   onLogout: () => void;
   activePortalStats: {
     b2b: number;
-    buyer: number;
-    total: number;
   };
+  canManageAgentCarts?: boolean;
+  selectedAgentForCart?: User | null;
+  selectedAgentCartCount?: number;
+  onOpenCartManager?: () => void;
 }
 
 export const AdminHeader: React.FC<AdminHeaderProps> = ({
@@ -43,7 +46,11 @@ export const AdminHeader: React.FC<AdminHeaderProps> = ({
   onToggleMobileMenu,
   onNavigate,
   onLogout,
-  activePortalStats
+  activePortalStats,
+  canManageAgentCarts = false,
+  selectedAgentForCart = null,
+  selectedAgentCartCount = 0,
+  onOpenCartManager
 }) => {
   const [isCreateOpen, setIsCreateOpen] = useState(false);
   const [isUserMenuOpen, setIsUserMenuOpen] = useState(false);
@@ -141,27 +148,54 @@ export const AdminHeader: React.FC<AdminHeaderProps> = ({
                 ⌘K
               </kbd>
             </div>
+
+            {/* Admin CMS Cart Icon (Placed immediately to the right of Search section) */}
+            {canManageAgentCarts && onOpenCartManager && (
+              <button
+                id="admin-cms-header-cart-btn"
+                type="button"
+                onClick={onOpenCartManager}
+                className="relative flex items-center justify-center w-10 h-10 bg-white hover:bg-[#00C6A6]/10 border border-slate-200/90 hover:border-[#00C6A6]/60 rounded-xl shadow-2xs transition-all cursor-pointer shrink-0 group focus:outline-none focus:ring-2 focus:ring-[#00C6A6]/50"
+                title={
+                  selectedAgentForCart
+                    ? `Manage B2B Agent Cart: ${selectedAgentForCart.name} (${selectedAgentCartCount} item${selectedAgentCartCount === 1 ? '' : 's'})`
+                    : 'Manage B2B Agent Carts (Select an agent)'
+                }
+                aria-label={
+                  selectedAgentForCart
+                    ? `Manage B2B Agent Cart for ${selectedAgentForCart.name}, ${selectedAgentCartCount} items`
+                    : 'Manage B2B Agent Carts'
+                }
+              >
+                <ShoppingCart className="w-4 h-4 text-[#00C6A6] group-hover:scale-105 transition-transform" />
+                {selectedAgentForCart && selectedAgentCartCount > 0 && (
+                  <span
+                    id="admin-cms-header-cart-badge"
+                    className="absolute -top-1.5 -right-1.5 min-w-[18px] h-[18px] px-1 rounded-full bg-[#00C6A6] text-slate-950 text-[10px] font-black flex items-center justify-center shadow-xs border-2 border-white leading-none"
+                  >
+                    {selectedAgentCartCount > 99 ? '99+' : selectedAgentCartCount}
+                  </span>
+                )}
+              </button>
+            )}
           </div>
 
           {/* RIGHT: Tools, Quick Create, Notifications, Active Users, User Profile */}
           <div className="flex items-center space-x-2 sm:space-x-3 shrink-0">
             
-            {/* Active Users Indicator */}
+            {/* Active B2B Agents Indicator */}
             <div
+              id="admin-header-active-b2b-agents"
               onClick={() => onNavigate('ACCOUNT_MANAGEMENT', 'USERS_ACCESS')}
               className="hidden md:flex items-center space-x-2 px-3 py-1.5 bg-slate-50 hover:bg-slate-100 border border-slate-200/80 rounded-xl text-xs font-semibold text-slate-700 transition-all cursor-pointer select-none"
-              title={`Active Users: B2B: ${activePortalStats.b2b} · Buyer: ${activePortalStats.buyer}`}
+              title={`Active B2B Agents: ${activePortalStats.b2b}`}
             >
               <span className="relative flex h-2 w-2">
                 <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75"></span>
                 <span className="relative inline-flex rounded-full h-2 w-2 bg-emerald-500"></span>
               </span>
               <span className="text-emerald-700 font-bold whitespace-nowrap text-xs">
-                B2B: {activePortalStats.b2b}
-              </span>
-              <span className="text-slate-400">·</span>
-              <span className="text-slate-600 font-bold whitespace-nowrap text-xs">
-                Buyer: {activePortalStats.buyer}
+                Active B2B Agents: {activePortalStats.b2b}
               </span>
             </div>
 

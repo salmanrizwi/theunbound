@@ -652,8 +652,21 @@ export class JapanRailJourneyService {
   /**
    * Converts journey to QuoteItem
    */
-  public convertToQuoteItem(journey: JapanRailJourney, dayNumber: number = 1): QuoteItem {
-    return japanRailJourneyMapper.toQuoteItem(journey, dayNumber);
+  public convertToQuoteItem(
+    journey: JapanRailJourney,
+    dayNumber: number = 1,
+    options?: {
+      existingId?: string;
+      quotationItemId?: string;
+      dayId?: string;
+      itineraryDayId?: string;
+      travelDate?: string;
+      daySequence?: number;
+      dayItemSequence?: number;
+      quotationSequence?: number;
+    }
+  ): QuoteItem {
+    return japanRailJourneyMapper.toQuoteItem(journey, dayNumber, options);
   }
 }
 

@@ -1,15 +1,35 @@
 import React, { useState, useEffect, useRef, useMemo, Suspense } from 'react';
-import { Product, Destination, Quotation, BlogArticle, User, ActionTarget, CalendarTask, TravelLead } from '../../types';
+import { Product, Destination, Quotation, BlogArticle, User, ActionTarget, CalendarTask, TravelLead, QuoteItem } from '../../types';
 import { AppDatabase } from '../../services/db';
 import { countingEngine } from '../../services/countingEngine';
 import { useAuth } from '../../context/AuthContext';
+import { useQuotation } from '../../context/QuotationContext';
 import { lazyWithRetry } from '../../utils/lazyWithRetry';
+import { GlobalErrorBoundary } from '../common/GlobalErrorBoundary';
+import { InlineBrandedModuleLoader } from '../common/BrandedLoader';
 
 // Always-needed lightweight layout shell
 import { AdminSidebar } from './layout/AdminSidebar';
 import { AdminHeader } from './layout/AdminHeader';
 import { GlobalRemindersBar } from '../GlobalRemindersBar';
 import { resolveAndValidateQuoteForBuilder } from '../../services/quotationRouting';
+import { countActiveB2BAgents } from '../../services/accountManagerService';
+
+const LazyAdminQuoteDrawerMount: React.FC = () => {
+  const { isQuoteDrawerOpen } = useQuotation();
+  const [everOpened, setEverOpened] = useState(false);
+  useEffect(() => {
+    if (isQuoteDrawerOpen) setEverOpened(true);
+  }, [isQuoteDrawerOpen]);
+  if (!isQuoteDrawerOpen && !everOpened) return null;
+  return (
+    <GlobalErrorBoundary scoped fallbackTitle="Quote Drawer Error">
+      <Suspense fallback={null}>
+        <QuoteBuilderDrawer />
+      </Suspense>
+    </GlobalErrorBoundary>
+  );
+};
 
 // Code-split Sub-Module Managers (loaded on-demand when admin visits module)
 const CMSDashboardHome = lazyWithRetry(() => import('./CMSDashboardHome').then(m => ({ default: m.CMSDashboardHome })));
@@ -60,11 +80,14 @@ const OperationalAssetsManager = lazyWithRetry(() => import('./OperationalAssets
 const ActionCenterDrawer = lazyWithRetry(() => import('../ActionCenter/ActionCenterDrawer').then(m => ({ default: m.ActionCenterDrawer })));
 const UnifiedB2BQuotationBuilder = lazyWithRetry(() => import('../B2BAgentPortal/UnifiedB2BQuotationBuilder').then(m => ({ default: m.UnifiedB2BQuotationBuilder })));
 const QuoteBuilderDrawer = lazyWithRetry(() => import('../QuoteBuilderDrawer').then(m => ({ default: m.QuoteBuilderDrawer })));
+const AdminAgentCartModal = lazyWithRetry(() => import('./AdminAgentCartModal').then(m => ({ default: m.AdminAgentCartModal })));
 import { 
   canUserAccessCMS, 
   canUserAccessTopSection, 
   canUserAccessCMSModule, 
-  canUserAccessCMSSubTab 
+  canUserAccessCMSSubTab,
+  canUserManageAgentCarts,
+  canUserAccessQuoteBuilder
 } from '../../services/permissionEngine';
 import { navigateTo } from '../../services/portalRouter';
 
@@ -220,7 +243,24 @@ const SECTION_SLUG_MAP: Record<CMSSection, string> = {
 function resolveSectionFromSlug(slug?: string): CMSSection {
   if (!slug) return 'DASHBOARD';
   const clean = slug.trim().toUpperCase().replace(/[-_]/g, '');
-  if (clean === 'PRODUCTS' || clean === 'PRODUCT' || clean === 'PRODUCTMANAGEMENT') return 'PRODUCT_MANAGEMENT';
+  if (
+    clean === 'PRODUCTS' ||
+    clean === 'PRODUCT' ||
+    clean === 'PRODUCTMANAGEMENT' ||
+    clean === 'OPERATIONALASSETS' ||
+    clean === 'OPERATIONALMASTERINVENTORY' ||
+    clean === 'VEHICLES' ||
+    clean === 'VEHICLE' ||
+    clean === 'MASTERVEHICLES' ||
+    clean === 'YACHTS' ||
+    clean === 'YACHT' ||
+    clean === 'MASTERYACHTS' ||
+    clean === 'FERRIES' ||
+    clean === 'FERRY' ||
+    clean === 'MASTERFERRIES'
+  ) {
+    return 'PRODUCT_MANAGEMENT';
+  }
   if (clean === 'VISA' || clean === 'VISAS' || clean === 'VISAANCILLARYSERVICES' || clean === 'ANCILLARY' || clean === 'ANCILLARIES' || clean === 'VISASERVICES' || clean === 'TRAVELPROTECTION' || clean === 'VISASANCILLARY' || clean === 'GROUNDCONNECTIVITY' || clean === 'VIP' || clean === 'CONNECTIVITY' || clean === 'ESIM' || clean === 'MASTERSCHEMAMATRIX' || clean === 'FIELDPARITY' || clean === 'SCHEMAMATRIX' || clean === 'MATRIX' || clean === 'PROTECTION' || clean === 'INSURANCE') return 'VISA_ANCILLARY_SERVICES';
   if (clean === 'RAIL' || clean === 'JAPANRAIL' || clean === 'RAILMANAGEMENT' || clean === 'SHINKANSEN') return 'RAIL_MANAGEMENT';
   if (clean === 'HOTELS' || clean === 'HOTEL' || clean === 'HOTELMANAGEMENT') return 'HOTEL_MANAGEMENT';
@@ -245,6 +285,29 @@ function resolveSectionFromSlug(slug?: string): CMSSection {
   return 'DASHBOARD';
 }
 
+function resolveOperationalAssetTab(rawSubTab?: string, rawTab?: string): 'VEHICLES' | 'YACHTS' | 'FERRIES' | null {
+  const target = (rawSubTab || rawTab || '').trim();
+  if (!target) return null;
+  const clean = target.toUpperCase().replace(/[-_]/g, '');
+  if (clean === 'OPERATIONALASSETSYACHTS' || clean === 'YACHTS' || clean === 'YACHT' || clean === 'MASTERYACHTS') {
+    return 'YACHTS';
+  }
+  if (clean === 'OPERATIONALASSETSFERRIES' || clean === 'FERRIES' || clean === 'FERRY' || clean === 'VESSELS' || clean === 'FERRIESVESSELS' || clean === 'MASTERFERRIES') {
+    return 'FERRIES';
+  }
+  if (
+    clean === 'OPERATIONALASSETSVEHICLES' ||
+    clean === 'VEHICLES' ||
+    clean === 'VEHICLE' ||
+    clean === 'MASTERVEHICLES' ||
+    clean === 'OPERATIONALASSETS' ||
+    clean === 'OPERATIONALMASTERINVENTORY'
+  ) {
+    return 'VEHICLES';
+  }
+  return null;
+}
+
 function resolveSubTabFromRoute(tab?: string, subTab?: string): string {
   const target = (subTab || tab || '').trim();
   const clean = target.toUpperCase().replace(/[-_]/g, '');
@@ -263,6 +326,9 @@ function resolveSubTabFromRoute(tab?: string, subTab?: string): string {
   }
   if (clean === 'PARTNERS' || clean === 'ASSOCIATEDPARTNERS' || clean === 'PARTNER' || clean === 'OURPARTNERS') {
     return 'PARTNERS';
+  }
+  if (resolveOperationalAssetTab(subTab, tab) !== null) {
+    return 'OPERATIONAL_ASSETS';
   }
 
   if (subTab) {
@@ -292,13 +358,22 @@ export const AdminCMSHub: React.FC<AdminCMSHubProps> = ({
   // Active navigation states
   const [activeSection, setActiveSection] = useState<CMSSection>(() => resolveSectionFromSlug(initialTab));
 
+  const [operationalAssetTab, setOperationalAssetTab] = useState<'VEHICLES' | 'YACHTS' | 'FERRIES'>(
+    () => resolveOperationalAssetTab(initialSubTab, initialTab) || 'VEHICLES'
+  );
+
   const [activeSubTab, setActiveSubTab] = useState<string>(() => {
     const sec = resolveSectionFromSlug(initialTab);
     if (sec === 'VISA_ANCILLARY_SERVICES') {
       return resolveSubTabFromRoute(initialTab, initialSubTab);
     }
-    if (sec === 'PRODUCT_MANAGEMENT' && !initialSubTab) {
-      return 'PRODUCTS';
+    if (sec === 'PRODUCT_MANAGEMENT') {
+      if (resolveOperationalAssetTab(initialSubTab, initialTab) !== null) {
+        return 'OPERATIONAL_ASSETS';
+      }
+      if (!initialSubTab) {
+        return 'PRODUCTS';
+      }
     }
     if (initialSubTab) {
       const subUpper = initialSubTab.toUpperCase();
@@ -311,6 +386,10 @@ export const AdminCMSHub: React.FC<AdminCMSHubProps> = ({
 
   // React to browser Back/Forward or direct route navigation
   useEffect(() => {
+    const assetTabFromRoute = resolveOperationalAssetTab(initialSubTab, initialTab);
+    if (assetTabFromRoute) {
+      setOperationalAssetTab(assetTabFromRoute);
+    }
     if (initialTab) {
       const resolved = resolveSectionFromSlug(initialTab);
       setActiveSection(resolved);
@@ -319,24 +398,34 @@ export const AdminCMSHub: React.FC<AdminCMSHubProps> = ({
       }
       if (resolved === 'VISA_ANCILLARY_SERVICES') {
         setActiveSubTab(resolveSubTabFromRoute(initialTab, initialSubTab));
-      } else if (resolved === 'PRODUCT_MANAGEMENT' && !initialSubTab) {
-        setActiveSubTab('PRODUCTS');
+      } else if (resolved === 'PRODUCT_MANAGEMENT') {
+        if (assetTabFromRoute !== null) {
+          setActiveSubTab('OPERATIONAL_ASSETS');
+          void db.ensureSecondaryCollectionsHydrated();
+        } else if (!initialSubTab) {
+          setActiveSubTab('PRODUCTS');
+        }
       }
     }
     if (initialSubTab) {
       const resolved = resolveSectionFromSlug(initialTab);
       if (resolved !== 'VISA_ANCILLARY_SERVICES') {
-        const subUpper = initialSubTab.toUpperCase();
-        if (subUpper === 'MENU' || subUpper === 'NAVIGATION') {
-          setActiveSubTab('NAVIGATION_MENU');
-        } else if (subUpper === 'CUSTOM_PAGES' || subUpper === 'PAGES') {
-          setActiveSubTab('CUSTOM_PAGES');
+        if (assetTabFromRoute !== null) {
+          setActiveSubTab('OPERATIONAL_ASSETS');
+          void db.ensureSecondaryCollectionsHydrated();
         } else {
-          setActiveSubTab(subUpper);
+          const subUpper = initialSubTab.toUpperCase();
+          if (subUpper === 'MENU' || subUpper === 'NAVIGATION') {
+            setActiveSubTab('NAVIGATION_MENU');
+          } else if (subUpper === 'CUSTOM_PAGES' || subUpper === 'PAGES') {
+            setActiveSubTab('CUSTOM_PAGES');
+          } else {
+            setActiveSubTab(subUpper);
+          }
         }
       }
     }
-  }, [initialTab, initialSubTab]);
+  }, [initialTab, initialSubTab, db]);
   const [openDropdown, setOpenDropdown] = useState<TopSectionId | null>(null);
   const [isSearchOpen, setIsSearchOpen] = useState(false);
   const [isMobileMenuOpen, setIsMobileMenuOpen] = useState(false);
@@ -362,6 +451,11 @@ export const AdminCMSHub: React.FC<AdminCMSHubProps> = ({
   const [isUserMenuOpen, setIsUserMenuOpen] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [leadForNewQuote, setLeadForNewQuote] = useState<TravelLead | null>(null);
+  const [isAdminCartDrawerOpen, setIsAdminCartDrawerOpen] = useState(false);
+  const [selectedCartAgent, setSelectedCartAgent] = useState<User | null>(null);
+  const [selectedAgentCartCount, setSelectedAgentCartCount] = useState<number>(0);
+  const [prefillQuoteAgent, setPrefillQuoteAgent] = useState<User | null>(null);
+  const [prefillCartItems, setPrefillCartItems] = useState<QuoteItem[] | null>(null);
   const [surchargeFilterProductId, setSurchargeFilterProductId] = useState<string>('');
   const [surchargeDeepLink, setSurchargeDeepLink] = useState<{
     surchargeId?: string;
@@ -386,7 +480,7 @@ export const AdminCMSHub: React.FC<AdminCMSHubProps> = ({
     agencyName: 'TheUnbound DMC Global Headquarters'
   };
 
-  // Active users count (total count of active users using B2B + Buyer portal)
+  // Active B2B Agents count calculated from live Firestore-synced user records (Buyers excluded)
   const [dbTick, setDbTick] = useState(0);
   const lastFocusRefreshRef = useRef<number>(0);
 
@@ -400,35 +494,13 @@ export const AdminCMSHub: React.FC<AdminCMSHubProps> = ({
     };
   }, [db, dbTick]);
 
-  const [activePortalStats, setActivePortalStats] = useState(() => {
-    const users = db.getUsers();
-    const b2b = users.filter(u => 
-      (u.role === 'B2B_AGENT' || u.role === 'AGENT' || u.permissions?.b2bQuoteBuilderAccess) && 
-      (u.approvalStatus === 'APPROVED' || !u.approvalStatus) &&
-      u.role !== 'ADMIN' && u.role !== 'TEAM_MEMBER'
-    ).length;
-    const buyer = users.filter(u => 
-      (u.role === 'BUYER' || u.permissions?.buyerQuoteBuilderAccess) && 
-      (u.approvalStatus === 'APPROVED' || !u.approvalStatus) &&
-      u.role !== 'ADMIN' && u.role !== 'TEAM_MEMBER'
-    ).length;
-    return { b2b, buyer, total: b2b + buyer };
-  });
+  const [activePortalStats, setActivePortalStats] = useState(() => ({
+    b2b: countActiveB2BAgents(db.getUsers())
+  }));
 
   useEffect(() => {
     const updateStats = () => {
-      const users = db.getUsers();
-      const b2b = users.filter(u => 
-        (u.role === 'B2B_AGENT' || u.role === 'AGENT' || u.permissions?.b2bQuoteBuilderAccess) && 
-        (u.approvalStatus === 'APPROVED' || !u.approvalStatus) &&
-        u.role !== 'ADMIN' && u.role !== 'TEAM_MEMBER'
-      ).length;
-      const buyer = users.filter(u => 
-        (u.role === 'BUYER' || u.permissions?.buyerQuoteBuilderAccess) && 
-        (u.approvalStatus === 'APPROVED' || !u.approvalStatus) &&
-        u.role !== 'ADMIN' && u.role !== 'TEAM_MEMBER'
-      ).length;
-      setActivePortalStats({ b2b, buyer, total: b2b + buyer });
+      setActivePortalStats({ b2b: countActiveB2BAgents(db.getUsers()) });
       setDbTick(t => t + 1);
     };
 
@@ -922,6 +994,14 @@ export const AdminCMSHub: React.FC<AdminCMSHubProps> = ({
     quoteMode?: 'inspect' | 'edit' | 'readonly' | 'restore' | null;
   }>({});
 
+  const canManageAgentCarts = useMemo(() => canUserManageAgentCarts(currentUser), [currentUser]);
+  const canMoveCartToQuotation = useMemo(
+    () =>
+      canUserAccessCMSModule(currentUser, 'LEAD_MANAGEMENT') &&
+      canUserAccessQuoteBuilder(currentUser, 'B2B').allowed,
+    [currentUser]
+  );
+
   const handleOpenActionCenter = (task?: CalendarTask) => {
     setFocusedActionCenterTask(task || null);
     setIsActionCenterDrawerOpen(true);
@@ -929,8 +1009,13 @@ export const AdminCMSHub: React.FC<AdminCMSHubProps> = ({
 
   const handleOpenQuoteInBuilder = (
     quoteId: string, 
-    options?: { version?: number; mode?: 'inspect' | 'edit' | 'readonly' | 'restore'; leadId?: string }
+    options?: { version?: number; mode?: 'inspect' | 'edit' | 'readonly' | 'restore'; leadId?: string; preserveCartPrefill?: boolean }
   ) => {
+    if (!options?.preserveCartPrefill) {
+      setPrefillQuoteAgent(null);
+      setPrefillCartItems(null);
+    }
+
     if (quoteId === 'new') {
       setInitialRecordIds(prev => ({
         ...prev,
@@ -971,6 +1056,33 @@ export const AdminCMSHub: React.FC<AdminCMSHubProps> = ({
     setActiveSubTab('BUILDER');
   };
 
+  const handleMoveAgentCartItemsToQuotation = (agent: User, quoteItems: QuoteItem[]) => {
+    if (!canManageAgentCarts || !canMoveCartToQuotation || !agent || !quoteItems.length) {
+      return;
+    }
+    const targetUid = agent.firebaseUid || agent.id;
+    try {
+      db.logAudit(
+        {
+          id: currentUser.firebaseUid || currentUser.id,
+          name: currentUser.name || currentUser.email || 'Admin',
+          role: currentUser.role
+        },
+        'ADMIN_MOVED_AGENT_CART_TO_QUOTATION_DRAFT',
+        'B2B_CART',
+        targetUid,
+        `${currentUser.email || currentUser.id} loaded ${quoteItems.length} item(s) from agent ${agent.email || agent.name} (${targetUid}) into a new quotation draft.`
+      );
+    } catch {
+      // ignore non-fatal local audit write failure
+    }
+    setLeadForNewQuote(null);
+    setPrefillQuoteAgent(agent);
+    setPrefillCartItems(quoteItems);
+    setIsAdminCartDrawerOpen(false);
+    handleOpenQuoteInBuilder('new', { mode: 'edit', preserveCartPrefill: true });
+  };
+
   const handleNavigate = (
     section: string, 
     subTab?: string, 
@@ -982,7 +1094,13 @@ export const AdminCMSHub: React.FC<AdminCMSHubProps> = ({
     if (targetModule) {
       setActiveSection(targetModule.id);
       let chosenSubTab = subTab;
-      if (chosenSubTab) {
+      const assetTabTarget = targetModule.id === 'PRODUCT_MANAGEMENT' ? resolveOperationalAssetTab(subTab) : null;
+      if (assetTabTarget) {
+        chosenSubTab = 'OPERATIONAL_ASSETS';
+        setOperationalAssetTab(assetTabTarget);
+        setActiveSubTab('OPERATIONAL_ASSETS');
+        void db.ensureSecondaryCollectionsHydrated();
+      } else if (chosenSubTab) {
         setActiveSubTab(chosenSubTab);
       } else if (targetModule.subTabs && targetModule.subTabs.length > 0) {
         chosenSubTab = targetModule.subTabs[0].id;
@@ -993,6 +1111,8 @@ export const AdminCMSHub: React.FC<AdminCMSHubProps> = ({
       if (targetModule.id === 'VISA_ANCILLARY_SERVICES') {
         const cleanSub = (chosenSubTab || 'VISA_SERVICES').toLowerCase().replace(/_/g, '-');
         subSlug = `/${cleanSub === 'field-parity' ? 'visa-services' : cleanSub}`;
+      } else if (targetModule.id === 'PRODUCT_MANAGEMENT' && chosenSubTab === 'OPERATIONAL_ASSETS') {
+        subSlug = `/operational_assets/${(assetTabTarget || operationalAssetTab).toLowerCase()}`;
       } else if (chosenSubTab && chosenSubTab !== 'OVERVIEW') {
         subSlug = `/${chosenSubTab.toLowerCase()}`;
       }
@@ -1031,7 +1151,13 @@ export const AdminCMSHub: React.FC<AdminCMSHubProps> = ({
     setActiveSection(moduleId);
     const mod = allModules.find(m => m.id === moduleId);
     let chosenSubTab = defaultSubTab;
-    if (chosenSubTab) {
+    const assetTabTarget = moduleId === 'PRODUCT_MANAGEMENT' ? resolveOperationalAssetTab(defaultSubTab) : null;
+    if (assetTabTarget) {
+      chosenSubTab = 'OPERATIONAL_ASSETS';
+      setOperationalAssetTab(assetTabTarget);
+      setActiveSubTab('OPERATIONAL_ASSETS');
+      void db.ensureSecondaryCollectionsHydrated();
+    } else if (chosenSubTab) {
       setActiveSubTab(chosenSubTab);
     } else if (mod && mod.subTabs && mod.subTabs.length > 0) {
       chosenSubTab = mod.subTabs[0].id;
@@ -1041,7 +1167,12 @@ export const AdminCMSHub: React.FC<AdminCMSHubProps> = ({
     setIsMobileMenuOpen(false);
 
     const slug = SECTION_SLUG_MAP[moduleId] || moduleId.toLowerCase();
-    const subSlug = chosenSubTab && chosenSubTab !== 'OVERVIEW' ? `/${chosenSubTab.toLowerCase()}` : '';
+    const subSlug =
+      moduleId === 'PRODUCT_MANAGEMENT' && chosenSubTab === 'OPERATIONAL_ASSETS'
+        ? `/operational_assets/${(assetTabTarget || operationalAssetTab).toLowerCase()}`
+        : chosenSubTab && chosenSubTab !== 'OVERVIEW'
+        ? `/${chosenSubTab.toLowerCase()}`
+        : '';
     const targetUrl = `/admin/${slug}${subSlug}`;
     if (typeof window !== 'undefined' && window.location.pathname !== targetUrl) {
       navigateTo(targetUrl);
@@ -1075,6 +1206,7 @@ export const AdminCMSHub: React.FC<AdminCMSHubProps> = ({
       <AdminSidebar
         activeSection={activeSection}
         activeSubTab={activeSubTab}
+        activeOperationalAssetTab={operationalAssetTab}
         onNavigate={handleNavigate}
         isCollapsed={isSidebarCollapsed}
         onToggleCollapse={handleToggleSidebarCollapse}
@@ -1105,6 +1237,14 @@ export const AdminCMSHub: React.FC<AdminCMSHubProps> = ({
           onNavigate={handleNavigate}
           onLogout={authLogout}
           activePortalStats={activePortalStats}
+          canManageAgentCarts={canManageAgentCarts}
+          selectedAgentForCart={selectedCartAgent}
+          selectedAgentCartCount={selectedAgentCartCount}
+          onOpenCartManager={() => {
+            if (canManageAgentCarts) {
+              setIsAdminCartDrawerOpen(true);
+            }
+          }}
         />
 
         {/* Sub-Tabs Bar (for modules with multiple tabs) */}
@@ -1130,6 +1270,12 @@ export const AdminCMSHub: React.FC<AdminCMSHubProps> = ({
                       if (currentModuleConfig.id === 'VISA_ANCILLARY_SERVICES') {
                         const cleanSub = st.id.toLowerCase().replace(/_/g, '-');
                         const targetUrl = `/admin/visas-ancillary/${cleanSub}`;
+                        if (typeof window !== 'undefined' && window.location.pathname !== targetUrl) {
+                          window.history.replaceState(null, '', targetUrl);
+                        }
+                      } else if (currentModuleConfig.id === 'PRODUCT_MANAGEMENT' && st.id === 'OPERATIONAL_ASSETS') {
+                        void db.ensureSecondaryCollectionsHydrated();
+                        const targetUrl = `/admin/products/operational_assets/${operationalAssetTab.toLowerCase()}`;
                         if (typeof window !== 'undefined' && window.location.pathname !== targetUrl) {
                           window.history.replaceState(null, '', targetUrl);
                         }
@@ -1183,13 +1329,9 @@ export const AdminCMSHub: React.FC<AdminCMSHubProps> = ({
           </div>
         ) : (
         <div className="animate-in fade-in duration-200">
+          <GlobalErrorBoundary scoped fallbackTitle="CMS Module Error">
           <Suspense
-            fallback={
-              <div className="w-full min-h-[360px] flex flex-col items-center justify-center p-10 text-slate-400 gap-3">
-                <div className="w-8 h-8 rounded-full border-2 border-[#00C6A6] border-t-transparent animate-spin" />
-                <span className="text-xs font-bold uppercase tracking-wider text-slate-500">Loading CMS module...</span>
-              </div>
-            }
+            fallback={<InlineBrandedModuleLoader label="Loading CMS module..." />}
           >
           {/* SECTION 1: OVERVIEW -> COMMAND DASHBOARD */}
           {(currentModuleConfig.id === 'DASHBOARD') && (
@@ -1216,13 +1358,19 @@ export const AdminCMSHub: React.FC<AdminCMSHubProps> = ({
                 <ProductManager destinations={destinations} onViewProduct={onViewProduct} />
               )}
               {activeSubTab === 'OPERATIONAL_ASSETS' && (
-                <div className="bg-white rounded-2xl border border-slate-200 shadow-xs overflow-hidden">
-                  <OperationalAssetsManager
-                    destinations={destinations}
-                    cityHubs={db.getCityHubs()}
-                    suppliers={db.getSuppliers()}
-                  />
-                </div>
+                <OperationalAssetsManager
+                  destinations={destinations}
+                  cityHubs={db.getCityHubs()}
+                  suppliers={db.getSuppliers()}
+                  initialTab={operationalAssetTab}
+                  onTabChange={(tab) => {
+                    setOperationalAssetTab(tab);
+                    const targetUrl = `/admin/products/operational_assets/${tab.toLowerCase()}`;
+                    if (typeof window !== 'undefined' && window.location.pathname !== targetUrl) {
+                      window.history.replaceState(null, '', targetUrl);
+                    }
+                  }}
+                />
               )}
               {(activeSubTab === 'VISAS' || activeSubTab === 'VISA_SERVICES' || activeSubTab === 'TRAVEL_PROTECTION' || activeSubTab === 'GROUND_CONNECTIVITY' || activeSubTab === 'FIELD_PARITY') && (
                 <VisaCMSManager 
@@ -1377,10 +1525,14 @@ export const AdminCMSHub: React.FC<AdminCMSHubProps> = ({
                     initialMode={initialRecordIds.quoteMode || 'inspect'}
                     isNewQuoteMode={initialRecordIds.quoteId === 'new' || !initialRecordIds.quoteId}
                     prefillLead={leadForNewQuote}
+                    prefillAgent={prefillQuoteAgent}
+                    prefillItems={prefillCartItems}
                     onBackToDashboard={() => handleNavigate('DASHBOARD', 'OVERVIEW')}
                     onViewMyQuotes={() => setActiveSubTab('QUOTES')}
                     onNavigateToPackages={() => handleNavigate('PACKAGE_MANAGEMENT', 'PACKAGES')}
                     onQuoteSaved={(savedQuote) => {
+                      setPrefillQuoteAgent(null);
+                      setPrefillCartItems(null);
                       setInitialRecordIds(prev => ({
                         ...prev,
                         quoteId: savedQuote.id,
@@ -1553,45 +1705,76 @@ export const AdminCMSHub: React.FC<AdminCMSHubProps> = ({
             </>
           )}
           </Suspense>
+          </GlobalErrorBoundary>
         </div>
         )}
       </main>
       </div>
 
-      <Suspense fallback={null}>
-      {/* Global Action Center Drawer */}
-      <ActionCenterDrawer
-        isOpen={isActionCenterDrawerOpen}
-        onClose={() => {
-          setIsActionCenterDrawerOpen(false);
-          setFocusedActionCenterTask(null);
-        }}
-        currentUser={currentUser}
-        initialTask={focusedActionCenterTask}
-        onNavigateToRecord={(targetOrType: any, secondArg?: string, thirdArg?: string, fourthArg?: string) => {
-          setIsActionCenterDrawerOpen(false);
-          if (typeof targetOrType === 'object' && targetOrType !== null) {
-            const target = targetOrType as ActionTarget;
-            handleNavigate(target.section, target.subTab, target.recordId, target.targetElementId);
-          } else {
-            const entityType = targetOrType;
-            const entityId = secondArg;
-            if (entityType === 'BOOKING' || entityType === 'PAYMENT' || entityType === 'SERVICE' || entityType === 'SUPPLIER') {
-              handleNavigate('BOOKING_MANAGEMENT', 'BOOKINGS', entityId, fourthArg);
-            } else if (entityType === 'LEAD') {
-              handleNavigate('LEAD_MANAGEMENT', 'LEADS', entityId, fourthArg);
-            } else if (entityType === 'QUOTE') {
-              handleNavigate('LEAD_MANAGEMENT', 'QUOTES', entityId, fourthArg);
-            } else {
-              handleNavigate(entityType, secondArg, thirdArg, fourthArg);
-            }
-          }
-        }}
-      />
+      {isActionCenterDrawerOpen && (
+        <GlobalErrorBoundary scoped fallbackTitle="Action Center Error">
+          <Suspense fallback={null}>
+            {/* Global Action Center Drawer */}
+            <ActionCenterDrawer
+              isOpen={isActionCenterDrawerOpen}
+              onClose={() => {
+                setIsActionCenterDrawerOpen(false);
+                setFocusedActionCenterTask(null);
+              }}
+              currentUser={currentUser}
+              initialTask={focusedActionCenterTask}
+              onNavigateToRecord={(targetOrType: any, secondArg?: string, thirdArg?: string, fourthArg?: string) => {
+                setIsActionCenterDrawerOpen(false);
+                if (typeof targetOrType === 'object' && targetOrType !== null) {
+                  const target = targetOrType as ActionTarget;
+                  handleNavigate(target.section, target.subTab, target.recordId, target.targetElementId);
+                } else {
+                  const entityType = targetOrType;
+                  const entityId = secondArg;
+                  if (entityType === 'BOOKING' || entityType === 'PAYMENT' || entityType === 'SERVICE' || entityType === 'SUPPLIER') {
+                    handleNavigate('BOOKING_MANAGEMENT', 'BOOKINGS', entityId, fourthArg);
+                  } else if (entityType === 'LEAD') {
+                    handleNavigate('LEAD_MANAGEMENT', 'LEADS', entityId, fourthArg);
+                  } else if (entityType === 'QUOTE') {
+                    handleNavigate('LEAD_MANAGEMENT', 'QUOTES', entityId, fourthArg);
+                  } else {
+                    handleNavigate(entityType, secondArg, thirdArg, fourthArg);
+                  }
+                }
+              }}
+            />
+          </Suspense>
+        </GlobalErrorBoundary>
+      )}
+
+      {/* Admin CMS B2B Agent Cart Management Drawer (Strictly UID-isolated per selected agent) */}
+      {canManageAgentCarts && isAdminCartDrawerOpen && (
+        <GlobalErrorBoundary scoped fallbackTitle="Admin Agent Cart Drawer Error">
+          <Suspense fallback={null}>
+            <AdminAgentCartModal
+              isOpen={isAdminCartDrawerOpen}
+              onClose={() => setIsAdminCartDrawerOpen(false)}
+              currentUser={currentUser}
+              allUsers={db.getUsers()}
+              initialTargetAgent={selectedCartAgent}
+              canMoveToQuotation={canMoveCartToQuotation}
+              onTargetAgentChange={(agent, count) => {
+                setSelectedCartAgent(agent);
+                setSelectedAgentCartCount(count);
+              }}
+              onTargetCartCountChange={(targetUid, count) => {
+                if (selectedCartAgent && (selectedCartAgent.firebaseUid || selectedCartAgent.id) === targetUid) {
+                  setSelectedAgentCartCount(count);
+                }
+              }}
+              onMoveItemsToQuotation={handleMoveAgentCartItemsToQuotation}
+            />
+          </Suspense>
+        </GlobalErrorBoundary>
+      )}
 
       {/* Global B2B Cart Drawer (Controlled Manual Access in Quote Builder) */}
-      <QuoteBuilderDrawer />
-      </Suspense>
+      <LazyAdminQuoteDrawerMount />
     </div>
   );
 };

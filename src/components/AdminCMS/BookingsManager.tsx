@@ -15,9 +15,14 @@ import {
   restoreDeletedBookingViaApiAsync
 } from '../../services/bookingLifecycleApiService';
 import { BookingDashboardCards } from '../Bookings/BookingDashboardCards';
-import { BookingOperationsDesk, DeskSection } from '../Bookings/BookingOperationsDesk';
-import { ManualOperationalBookingModal } from '../Bookings/ManualOperationalBookingModal';
-import { OperationalHorizonDesk } from '../Bookings/OperationalHorizonDesk';
+import type { DeskSection } from '../Bookings/BookingOperationsDesk';
+import { lazyWithRetry } from '../../utils/lazyWithRetry';
+import { GlobalErrorBoundary } from '../common/GlobalErrorBoundary';
+import { InlineBrandedModuleLoader } from '../common/BrandedLoader';
+
+const BookingOperationsDesk = lazyWithRetry(() => import('../Bookings/BookingOperationsDesk').then(m => ({ default: m.BookingOperationsDesk })));
+const ManualOperationalBookingModal = lazyWithRetry(() => import('../Bookings/ManualOperationalBookingModal').then(m => ({ default: m.ManualOperationalBookingModal })));
+const OperationalHorizonDesk = lazyWithRetry(() => import('../Bookings/OperationalHorizonDesk').then(m => ({ default: m.OperationalHorizonDesk })));
 import { 
   Search, 
   Filter, 
@@ -309,17 +314,21 @@ export const BookingsManager: React.FC<BookingsManagerProps> = ({
   if (isHorizonSubTab && !selectedBookingId) {
     return (
       <div id="operational-horizon-management-view" className="space-y-6">
-        <OperationalHorizonDesk
-          currentUser={user}
-          onOpenBooking={(id) => {
-            onSubTabChange?.('BOOKINGS');
-            setInitialDeskSection('OVERVIEW');
-            setSelectedBookingId(id);
-          }}
-          onBackToAllocationDesk={() => {
-            onSubTabChange?.('BOOKINGS');
-          }}
-        />
+        <GlobalErrorBoundary scoped fallbackTitle="Operational Horizon Unavailable">
+          <React.Suspense fallback={<InlineBrandedModuleLoader label="Loading Operational Horizon Desk..." />}>
+            <OperationalHorizonDesk
+              currentUser={user}
+              onOpenBooking={(id) => {
+                onSubTabChange?.('BOOKINGS');
+                setInitialDeskSection('OVERVIEW');
+                setSelectedBookingId(id);
+              }}
+              onBackToAllocationDesk={() => {
+                onSubTabChange?.('BOOKINGS');
+              }}
+            />
+          </React.Suspense>
+        </GlobalErrorBoundary>
       </div>
     );
   }
@@ -328,12 +337,16 @@ export const BookingsManager: React.FC<BookingsManagerProps> = ({
   if (selectedBookingId) {
     return (
       <div id="booking-management-view" className="space-y-6">
-        <BookingOperationsDesk
-          bookingId={selectedBookingId}
-          currentUser={user}
-          onBack={() => setSelectedBookingId(null)}
-          initialSection={initialDeskSection}
-        />
+        <GlobalErrorBoundary scoped fallbackTitle="Booking Operations Desk Unavailable">
+          <React.Suspense fallback={<InlineBrandedModuleLoader label="Loading Booking Operations Desk..." />}>
+            <BookingOperationsDesk
+              bookingId={selectedBookingId}
+              currentUser={user}
+              onBack={() => setSelectedBookingId(null)}
+              initialSection={initialDeskSection}
+            />
+          </React.Suspense>
+        </GlobalErrorBoundary>
       </div>
     );
   }
@@ -956,16 +969,20 @@ export const BookingsManager: React.FC<BookingsManagerProps> = ({
 
       {/* Single Authoritative Booking Creation Modal */}
       {isManualModalOpen && (
-        <ManualOperationalBookingModal
-          isOpen={isManualModalOpen}
-          onClose={() => setIsManualModalOpen(false)}
-          currentUser={user}
-          onSuccess={(createdBookingId) => {
-            setIsManualModalOpen(false);
-            setInitialDeskSection('SERVICES');
-            setSelectedBookingId(createdBookingId);
-          }}
-        />
+        <GlobalErrorBoundary scoped fallbackTitle="Create Booking Modal Error">
+          <React.Suspense fallback={<InlineBrandedModuleLoader label="Opening Booking Wizard..." />}>
+            <ManualOperationalBookingModal
+              isOpen={isManualModalOpen}
+              onClose={() => setIsManualModalOpen(false)}
+              currentUser={user}
+              onSuccess={(createdBookingId) => {
+                setIsManualModalOpen(false);
+                setInitialDeskSection('SERVICES');
+                setSelectedBookingId(createdBookingId);
+              }}
+            />
+          </React.Suspense>
+        </GlobalErrorBoundary>
       )}
     </div>
   );

@@ -20,6 +20,8 @@ import { Destination, HomepageConfig, UserRole } from '../../types';
 import { useAuth } from '../../context/AuthContext';
 import { db } from '../../services/db';
 import { navigateTo } from '../../services/portalRouter';
+import { getDeviceCapabilities, isConstrainedNetwork, isLowSpecDevice } from '../../utils/deviceCapabilities';
+import { getOptimizedImageUrl } from '../../utils/imageUtils';
 
 interface BuyerHeroSectionProps {
   allDestinations: Destination[];
@@ -94,9 +96,14 @@ export const BuyerHeroSection: React.FC<BuyerHeroSectionProps> = ({
   const pillar3Subtitle = currentConfig.heroConfig?.pillar3Subtitle || currentConfig.pillar3Subtitle || 'Confidential tariffs, multi-currency conversions & markups.';
 
   const showGateways = currentConfig.showHeroGateways !== false;
-  const heroImage = currentConfig.heroConfig?.media?.desktopImageUrl || currentConfig.heroImage || 'https://images.unsplash.com/photo-1493976040374-85c8e12f0c0e?q=80&w=2000&auto=format&fit=crop';
-  const heroMobileImage = currentConfig.heroMobileImage || currentConfig.heroConfig?.media?.mobileImageUrl;
+  const rawHeroImage = currentConfig.heroConfig?.media?.desktopImageUrl || currentConfig.heroImage || 'https://images.unsplash.com/photo-1493976040374-85c8e12f0c0e?q=80&w=2000&auto=format&fit=crop';
+  const rawHeroMobileImage = currentConfig.heroMobileImage || currentConfig.heroConfig?.media?.mobileImageUrl;
   const heroVideoUrl = currentConfig.heroVideoUrl || currentConfig.heroConfig?.media?.videoUrl;
+  const capabilities = getDeviceCapabilities();
+  const avoidHeavyHeroMedia = isLowSpecDevice() || isConstrainedNetwork() || capabilities.prefersReducedMotion;
+  const heroImage = getOptimizedImageUrl(rawHeroImage, avoidHeavyHeroMedia ? 960 : 1600);
+  const heroMobileImage = rawHeroMobileImage ? getOptimizedImageUrl(rawHeroMobileImage, 720) : undefined;
+  const shouldPlayHeroVideo = Boolean(heroVideoUrl && !avoidHeavyHeroMedia);
   const heroImageAlt = currentConfig.heroConfig?.media?.altText || currentConfig.heroImageAlt || 'TheUnbound Premier Ground Operations & Wholesale DMC Network';
   const overlayOpacity = currentConfig.heroConfig?.media?.overlayOpacity ?? currentConfig.heroOverlayOpacity ?? 0.65;
   const dynamicGatewaysBadge = (allDestinations && allDestinations.length > 0)
@@ -203,9 +210,11 @@ export const BuyerHeroSection: React.FC<BuyerHeroSectionProps> = ({
     >
       {/* 1. Background Ambience & Photographic / Video Layer */}
       <div className="absolute inset-0 pointer-events-none z-0 overflow-hidden">
-        {heroVideoUrl ? (
+        {shouldPlayHeroVideo && heroVideoUrl ? (
           <video
             src={heroVideoUrl}
+            poster={heroImage}
+            preload="metadata"
             autoPlay
             loop
             muted
@@ -379,9 +388,11 @@ export const BuyerHeroSection: React.FC<BuyerHeroSectionProps> = ({
               }}
             >
               {/* Primary Visual Media */}
-              {heroVideoUrl ? (
+              {shouldPlayHeroVideo && heroVideoUrl ? (
                 <video
                   src={heroVideoUrl}
+                  poster={heroImage}
+                  preload="metadata"
                   autoPlay
                   loop
                   muted

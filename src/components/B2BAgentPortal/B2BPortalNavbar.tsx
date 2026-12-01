@@ -4,6 +4,7 @@ import {
   PlusCircle, 
   Layers, 
   ShoppingBag, 
+  ShoppingCart,
   Building2, 
   FileText, 
   BookmarkCheck, 
@@ -711,28 +712,45 @@ export const B2BPortalHeader: React.FC<B2BPortalHeaderProps> = ({
           </select>
         </div>
 
-        {/* Quotation Cart Drawer Trigger (Hidden inside B2B Quote Builder) */}
-        {activeTab !== 'create-quote' && (
-          <button
-            onClick={() => setIsQuoteDrawerOpen(true)}
-            className="flex items-center space-x-1.5 px-3 py-1.5 rounded-xl bg-slate-100 hover:bg-slate-200/80 text-slate-900 border border-slate-200 transition-all cursor-pointer relative"
-            title="Open Quotation Cart"
-          >
-            <div className="relative">
-              <ShoppingBag className="w-4 h-4 text-[#00C6A6]" />
-              {verifiedCartItems.length > 0 && (
-                <span className="absolute -top-1.5 -right-2 w-3.5 h-3.5 rounded-full bg-[#00C6A6] text-slate-950 text-[9px] font-black flex items-center justify-center">
-                  {verifiedCartItems.length}
-                </span>
-              )}
-            </div>
+        {/* Quotation Cart Drawer Trigger — Accessible across B2B Agent Portal */}
+        <button
+          id="b2b-portal-header-cart-btn"
+          type="button"
+          onClick={() =>
+            setIsQuoteDrawerOpen(
+              true,
+              activeTab === 'create-quote' ? { explicitFromQuoteBuilder: true } : undefined
+            )
+          }
+          aria-label={
+            verifiedCartItems.length > 0
+              ? `Open Cart (${verifiedCartItems.length} ${verifiedCartItems.length === 1 ? 'item' : 'items'})`
+              : 'Open Cart'
+          }
+          title={
+            verifiedCartItems.length > 0
+              ? `Open Cart (${verifiedCartItems.length} ${verifiedCartItems.length === 1 ? 'item' : 'items'})`
+              : 'Open Cart'
+          }
+          className="flex items-center space-x-1.5 px-2.5 sm:px-3 py-1.5 rounded-xl bg-[#FFFFFF] hover:bg-[#00C6A6]/10 text-slate-900 border border-slate-200 hover:border-[#00C6A6]/60 transition-all cursor-pointer relative shadow-2xs shrink-0"
+        >
+          <div className="relative flex items-center justify-center">
+            <ShoppingCart className="w-4 h-4 text-[#00C6A6]" />
             {verifiedCartItems.length > 0 && (
-              <span className="hidden md:inline text-xs font-bold text-slate-900 font-mono pl-1 border-l border-slate-300">
-                {formatCurrency(cartTotalSellingPrice, currency)}
+              <span
+                id="b2b-portal-header-cart-badge"
+                className="absolute -top-2 -right-2 min-w-[16px] h-4 px-1 rounded-full bg-[#00C6A6] text-slate-950 text-[9px] font-black flex items-center justify-center ring-2 ring-[#FFFFFF]"
+              >
+                {verifiedCartItems.length}
               </span>
             )}
-          </button>
-        )}
+          </div>
+          {verifiedCartItems.length > 0 && (
+            <span className="hidden md:inline text-xs font-bold text-slate-900 font-mono pl-1.5 border-l border-slate-200">
+              {formatCurrency(cartTotalSellingPrice, currency)}
+            </span>
+          )}
+        </button>
 
         {/* Action Centre Notifications (Bell 🔔) */}
         <div className="relative" ref={notificationsRef}>

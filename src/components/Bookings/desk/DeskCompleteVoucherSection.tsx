@@ -8,7 +8,6 @@ import {
   sortBookingItemsChronologically,
   validateCompleteVoucherReadiness
 } from '../../../services/bookingOperationsSyncService';
-import { generateCompleteVoucherPDF } from '../../../services/bookingDocumentPdfService';
 import { 
   FileCheck, 
   Plus, 
@@ -253,7 +252,8 @@ TheUnbound Operations Team`
         {completeVoucher ? (
           <div className="flex flex-wrap items-center gap-2">
             <button
-              onClick={() => {
+              onClick={async () => {
+                const { generateCompleteVoucherPDF } = await import('../../../services/bookingDocumentPdfService');
                 const pdfRes = generateCompleteVoucherPDF(completeVoucher, booking, db.getCentralCompanyProfile());
                 pdfRes.download();
               }}

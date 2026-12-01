@@ -1,6 +1,11 @@
 import React from 'react';
 import { User } from '../../types';
-import { BookingOperationsDesk, DeskSection } from './BookingOperationsDesk';
+import type { DeskSection } from './BookingOperationsDesk';
+import { lazyWithRetry } from '../../utils/lazyWithRetry';
+import { GlobalErrorBoundary } from '../common/GlobalErrorBoundary';
+import { InlineBrandedModuleLoader } from '../common/BrandedLoader';
+
+const BookingOperationsDesk = lazyWithRetry(() => import('./BookingOperationsDesk').then(m => ({ default: m.BookingOperationsDesk })));
 
 interface BookingWorkspaceProps {
   bookingId: string;
@@ -25,11 +30,15 @@ export const BookingWorkspace: React.FC<BookingWorkspaceProps> = ({
   else if (initialTab === 'TIMELINE') mappedSection = 'TIMELINE';
 
   return (
-    <BookingOperationsDesk
-      bookingId={bookingId}
-      currentUser={currentUser}
-      onBack={onBack}
-      initialSection={mappedSection}
-    />
+    <GlobalErrorBoundary scoped fallbackTitle="Booking Workspace Unavailable">
+      <React.Suspense fallback={<InlineBrandedModuleLoader label="Loading Booking Operations Desk..." />}>
+        <BookingOperationsDesk
+          bookingId={bookingId}
+          currentUser={currentUser}
+          onBack={onBack}
+          initialSection={mappedSection}
+        />
+      </React.Suspense>
+    </GlobalErrorBoundary>
   );
 };

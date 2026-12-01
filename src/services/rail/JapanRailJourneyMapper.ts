@@ -162,8 +162,26 @@ export class JapanRailJourneyMapper {
    */
   public toQuoteItem(
     journey: JapanRailJourney,
-    dayNumber: number = 1
+    dayNumber: number = 1,
+    options?: {
+      existingId?: string;
+      quotationItemId?: string;
+      dayId?: string;
+      itineraryDayId?: string;
+      travelDate?: string;
+      daySequence?: number;
+      dayItemSequence?: number;
+      quotationSequence?: number;
+    }
   ): QuoteItem {
+    const effectiveDayNumber =
+      typeof dayNumber === 'number' && Number.isInteger(dayNumber) && dayNumber >= 1
+        ? dayNumber
+        : 1;
+    const stableDayId =
+      options?.itineraryDayId || options?.dayId || `day-${effectiveDayNumber}`;
+    const resolvedTravelDate = options?.travelDate || journey.startDate;
+
     const snapshot = this.toSnapshot(journey);
     const shinkansenPayload = this.toShinkansenPayload(journey);
     const primarySegment = journey.segments[0];
@@ -220,7 +238,7 @@ export class JapanRailJourneyMapper {
       destinationStationId: journey.segments[journey.segments.length - 1]?.destination.stationId || 'JP-ST-KYOTO',
       destinationStationName: journey.segments[journey.segments.length - 1]?.destination.stationName || 'Kyoto',
       destinationStationCode: journey.segments[journey.segments.length - 1]?.destination.stationCode || 'KYO',
-      travelDate: journey.startDate,
+      travelDate: resolvedTravelDate,
       departureTime: primarySegment?.departureTime || '09:00',
       trainName: `Shinkansen (${journey.segments.length} Sectors: ${routeSummary})`,
       seatPreference: primarySegment?.seatPreference || 'MT_FUJI',
@@ -233,8 +251,11 @@ export class JapanRailJourneyMapper {
       qrVoucherCode: `SMARTEX-JOURNEY-${journey.journeyId.slice(-6).toUpperCase()}`
     };
 
+    const itemId = options?.existingId || `quote-rail-${Date.now()}-${Math.random().toString(36).substr(2, 4)}`;
+
     const quoteItem: QuoteItem = {
-      id: `quote-rail-${Date.now()}-${Math.random().toString(36).substr(2, 4)}`,
+      id: itemId,
+      ...(options?.quotationItemId ? { quotationItemId: options.quotationItemId } : {}),
       product: {
         ...primaryProd,
         name: canonicalListingName,
@@ -244,9 +265,15 @@ export class JapanRailJourneyMapper {
       customTitle: canonicalListingName,
       title: canonicalListingName,
       category: 'Rail',
-      travelDate: journey.startDate,
+      travelDate: resolvedTravelDate,
       serviceTime: primarySegment?.departureTime || '09:00',
-      notes: `Dynamic Multi-Sector Rail Journey (${journey.segments.length} Sectors: ${routeSummary}):\n${segmentNotes}\nDay ${dayNumber}. Currency: ${journey.currency}.${totalDistanceKm > 0 ? ` Total Distance: ${totalDistanceKm} km.` : ''}`,
+      dayNumber: effectiveDayNumber,
+      daySequence: options?.daySequence ?? effectiveDayNumber,
+      dayId: stableDayId,
+      itineraryDayId: stableDayId,
+      ...(options?.dayItemSequence !== undefined ? { dayItemSequence: options.dayItemSequence } : {}),
+      ...(options?.quotationSequence !== undefined ? { quotationSequence: options.quotationSequence } : {}),
+      notes: `Dynamic Multi-Sector Rail Journey (${journey.segments.length} Sectors: ${routeSummary}):\n${segmentNotes}\nDay ${effectiveDayNumber}. Currency: ${journey.currency}.${totalDistanceKm > 0 ? ` Total Distance: ${totalDistanceKm} km.` : ''}`,
       pax: {
         adults: journey.passengers.adults,
         children: journey.passengers.children,
@@ -254,12 +281,24 @@ export class JapanRailJourneyMapper {
       },
       selectedAddonIds: [],
       railJourneyDetails: bookingDetails,
-      japanRailJourneySnapshot: snapshot as any,
+      japanRailJourneySnapshot: {
+        ...snapshot,
+        dayNumber: effectiveDayNumber,
+        dayId: stableDayId,
+        itineraryDayId: stableDayId
+      } as any,
       shinkansenJourneyPayload: shinkansenPayload as any,
       metadata: {
-        journeySnapshot: snapshot,
+        journeySnapshot: {
+          ...snapshot,
+          dayNumber: effectiveDayNumber,
+          dayId: stableDayId,
+          itineraryDayId: stableDayId
+        },
         shinkansenJourneyPayload: shinkansenPayload,
-        dayNumber
+        dayNumber: effectiveDayNumber,
+        dayId: stableDayId,
+        itineraryDayId: stableDayId
       },
       calculation: {
         productId: primaryProd.id,
@@ -271,7 +310,7 @@ export class JapanRailJourneyMapper {
           infants: journey.passengers.infants,
           totalPax
         },
-        travelDate: journey.startDate,
+        travelDate: resolvedTravelDate,
         currency: journey.currency,
         adultsSubtotalNet: journey.pricing.totalSupplierCostJPY,
         childrenSubtotalNet: 0,

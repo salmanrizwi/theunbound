@@ -25,8 +25,8 @@ import { useAuth } from '../../context/AuthContext';
 import { useQuotation } from '../../context/QuotationContext';
 import { Product, Hotel, B2BPackage, B2BTabType } from '../../types';
 import { AppDatabase } from '../../services/db';
-import { formatCurrency, calculatePackagePrice } from '../../services/pricingEngine';
-import { hotelToProduct } from '../../utils/hotelHelpers';
+import { formatCurrency, calculatePackagePrice, calculateDeliveredPriceForUser, calculateVisaPriceForAgent } from '../../services/pricingEngine';
+import { hotelToProduct, calculateHotelStayPrice } from '../../utils/hotelHelpers';
 import { getInventoryDisplayName } from '../../utils/inventoryDisplayHelpers';
 import { canonicalImageService } from '../../services/imageService';
 import { inventoryVisibilityService } from '../../services/inventoryVisibilityService';
@@ -202,12 +202,13 @@ const WishlistManagerViewContent: React.FC<B2BWishlistManagerViewProps> = ({
           image = canonicalImageService.resolveProductImage(prod);
           isAvailable = inventoryVisibilityService.isEntityAccessibleInB2B('PRODUCT', prod);
 
-          // Pricing
-          if (prod.priceRules && prod.priceRules.length > 0) {
-            exactPrice = prod.priceRules[0].price;
-            basePriceLabel = formatCurrency(exactPrice, currency);
+          // Pricing via Central Engine
+          const delivered = calculateDeliveredPriceForUser(prod, user, currency);
+          if (delivered.isPriceAvailable !== false && delivered.deliveredPrice > 0) {
+            exactPrice = delivered.deliveredPrice;
+            basePriceLabel = `${formatCurrency(exactPrice, currency)}${delivered.isCapacityBased ? ' / group' : ' / person'}`;
           } else {
-            basePriceLabel = 'Configure to see Price';
+            basePriceLabel = 'Price unavailable';
           }
         } else {
           // Try hotel catalog
@@ -221,14 +222,24 @@ const WishlistManagerViewContent: React.FC<B2BWishlistManagerViewProps> = ({
             image = canonicalImageService.resolveHotelImage(hot);
             isAvailable = inventoryVisibilityService.isEntityAccessibleInB2B('HOTEL', hot);
 
-            // Resolve cheapest rate
             const cheapRoom = hot.roomTypes?.[0];
-            const cheapRate = cheapRoom?.rates?.[0];
-            if (cheapRate && cheapRate.amount) {
-              exactPrice = cheapRate.amount;
+            const hotelCalc = calculateHotelStayPrice({
+              hotel: hot,
+              roomType: cheapRoom,
+              rate: cheapRoom?.rates?.[0],
+              nights: 1,
+              roomsCount: 1,
+              adults: 2,
+              children: 0,
+              extraBeds: 0,
+              targetCurrency: currency,
+              user
+            });
+            if (hotelCalc.isPriceAvailable && hotelCalc.pricePerNightSelling > 0) {
+              exactPrice = hotelCalc.pricePerNightSelling;
               basePriceLabel = `${formatCurrency(exactPrice, currency)} / night`;
             } else {
-              basePriceLabel = 'Configure to see Price';
+              basePriceLabel = 'Price unavailable';
             }
           } else {
             // Try package catalog
@@ -243,11 +254,20 @@ const WishlistManagerViewContent: React.FC<B2BWishlistManagerViewProps> = ({
  
               // Calculate package price
               try {
-                const calculated = calculatePackagePrice({ packageItem: pkg, targetCurrency: currency });
-                exactPrice = calculated.pricePerPerson;
-                basePriceLabel = `${formatCurrency(exactPrice, currency)} / person`;
+                const calculated = calculatePackagePrice({
+                  packageItem: pkg,
+                  user,
+                  userRole: user?.role || 'B2B_AGENT',
+                  targetCurrency: currency
+                });
+                if (calculated.success && calculated.pricePerPerson > 0) {
+                  exactPrice = calculated.pricePerPerson;
+                  basePriceLabel = `${formatCurrency(exactPrice, currency)} / person`;
+                } else {
+                  basePriceLabel = 'Price unavailable';
+                }
               } catch {
-                basePriceLabel = 'Configure to see Price';
+                basePriceLabel = 'Price unavailable';
               }
             } else {
               // Try visa catalog
@@ -260,12 +280,12 @@ const WishlistManagerViewContent: React.FC<B2BWishlistManagerViewProps> = ({
                 image = canonicalImageService.resolveVisaImage(visa);
                 isAvailable = inventoryVisibilityService.isEntityAccessibleInB2B('VISA', visa);
 
-                const feePrice = visa.sellingPrice || (visa.embassyFee + visa.serviceFee);
-                if (feePrice) {
-                  exactPrice = feePrice;
-                  basePriceLabel = formatCurrency(exactPrice, currency);
+                const visaCalc = calculateVisaPriceForAgent(visa, user, currency);
+                if (visaCalc.isPriceAvailable && visaCalc.unitSellingPrice > 0) {
+                  exactPrice = visaCalc.unitSellingPrice;
+                  basePriceLabel = `${formatCurrency(exactPrice, currency)} / pax`;
                 } else {
-                  basePriceLabel = 'Configure to see Price';
+                  basePriceLabel = 'Price unavailable';
                 }
               } else {
                 // Check other categories like travel protection, connectivity, etc.

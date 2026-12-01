@@ -28,10 +28,6 @@ import {
   sanitizeVerifiedGoogleMapsUrl,
   sortBookingItemsChronologically
 } from '../../services/bookingOperationsSyncService';
-import {
-  generateActivityVoucherPDF,
-  generateCompleteVoucherPDF
-} from '../../services/bookingDocumentPdfService';
 
 interface VoucherDocumentViewProps {
   voucher: BookingVoucher;
@@ -105,6 +101,7 @@ export const VoucherDocumentView: React.FC<VoucherDocumentViewProps> = ({
     if (isDownloadingPdf) return;
     setIsDownloadingPdf(true);
     try {
+      const { generateActivityVoucherPDF, generateCompleteVoucherPDF } = await import('../../services/bookingDocumentPdfService');
       if (voucher.isCompleteBookingVoucher && resolvedBooking) {
         const res = generateCompleteVoucherPDF(voucher, resolvedBooking, companyProfile);
         res.download();

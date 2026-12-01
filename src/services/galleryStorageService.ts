@@ -1,5 +1,4 @@
-import { ref, uploadBytes, getDownloadURL, deleteObject } from 'firebase/storage';
-import { getFirebaseStorage } from './firebase';
+import { getFirebaseStorageAsync } from './firebase';
 
 export interface GalleryStorageUploadResult {
   url: string;
@@ -69,9 +68,10 @@ export async function uploadGalleryImage(
   const safeId = imageId ? imageId.replace(/[^a-zA-Z0-9_-]/g, '_') : `gal_${Date.now()}`;
   const storagePath = `gallery/photos/${safeId}_${Date.now()}_${cleanName}`;
 
-  const storageInstance = getFirebaseStorage();
+  const storageInstance = await getFirebaseStorageAsync();
   if (storageInstance) {
     try {
+      const { ref, uploadBytes, getDownloadURL } = await import('firebase/storage');
       const storageRef = ref(storageInstance, storagePath);
       const snapshot = await uploadBytes(storageRef, file, {
         contentType: file.type || 'image/jpeg'
@@ -110,12 +110,13 @@ export async function deleteGalleryStorageFile(storagePath?: string): Promise<bo
     return true; // Nothing to delete in Firebase Storage
   }
 
-  const storageInstance = getFirebaseStorage();
+  const storageInstance = await getFirebaseStorageAsync();
   if (!storageInstance) {
     return true;
   }
 
   try {
+    const { ref, deleteObject } = await import('firebase/storage');
     const storageRef = ref(storageInstance, storagePath);
     await deleteObject(storageRef);
     return true;

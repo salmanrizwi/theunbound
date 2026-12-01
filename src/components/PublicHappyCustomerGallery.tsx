@@ -2,6 +2,7 @@ import React, { useState, useEffect, useMemo } from 'react';
 import { AppDatabase } from '../services/db';
 import { GalleryImage } from '../types';
 import { Camera, MapPin, Sparkles, Tag, X, ChevronRight, User } from 'lucide-react';
+import { getOptimizedImageUrl } from '../utils/imageUtils';
 
 interface PublicHappyCustomerGalleryProps {
   destinationName?: string;
@@ -148,7 +149,7 @@ export const PublicHappyCustomerGallery: React.FC<PublicHappyCustomerGalleryProp
                   </div>
                 ) : (
                   <img
-                    src={item.imageUrl}
+                    src={getOptimizedImageUrl(item.imageUrl, 640)}
                     alt={displayCaption || item.customerName || 'Happy Customer Moment'}
                     loading="lazy"
                     decoding="async"

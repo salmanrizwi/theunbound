@@ -1,18 +1,34 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import { Destination, HomepageConfig, CityHub, MasterRegion } from '../types';
 import { BuyerHeroSection } from '../components/BuyerPortal/BuyerHeroSection';
-import { PublicReviewsCarousel } from '../components/PublicReviewsCarousel';
-import { PublicHappyCustomerGallery } from '../components/PublicHappyCustomerGallery';
-import { AssociatedPartnersCarousel } from '../components/public/AssociatedPartnersCarousel';
-import { FinalCTA } from '../components/FinalCTA';
-import { NewsletterSignup } from '../components/Newsletter/NewsletterSignup';
-import { DemoBookingSection } from '../components/public/DemoBookingSection';
-import { PortalTutorialVideoSection } from '../components/public/PortalTutorialVideoSection';
-import { CashbackRewardsVideoSection } from '../components/public/CashbackRewardsVideoSection';
+import { GlobalErrorBoundary } from '../components/common/GlobalErrorBoundary';
+import { lazyWithRetry } from '../utils/lazyWithRetry';
 import { AppDatabase } from '../services/db';
 import { GlobalCountingEngine } from '../services/countingEngine';
 import { inventoryVisibilityService, useInventoryVisibility } from '../services/inventoryVisibilityService';
 import { homepageService } from '../services/homepageService';
+
+const PublicReviewsCarousel = lazyWithRetry(() =>
+  import('../components/PublicReviewsCarousel').then(m => ({ default: m.PublicReviewsCarousel }))
+);
+const PublicHappyCustomerGallery = lazyWithRetry(() =>
+  import('../components/PublicHappyCustomerGallery').then(m => ({ default: m.PublicHappyCustomerGallery }))
+);
+const AssociatedPartnersCarousel = lazyWithRetry(() =>
+  import('../components/public/AssociatedPartnersCarousel').then(m => ({ default: m.AssociatedPartnersCarousel }))
+);
+const NewsletterSignup = lazyWithRetry(() =>
+  import('../components/Newsletter/NewsletterSignup').then(m => ({ default: m.NewsletterSignup }))
+);
+const DemoBookingSection = lazyWithRetry(() =>
+  import('../components/public/DemoBookingSection').then(m => ({ default: m.DemoBookingSection }))
+);
+const PortalTutorialVideoSection = lazyWithRetry(() =>
+  import('../components/public/PortalTutorialVideoSection').then(m => ({ default: m.PortalTutorialVideoSection }))
+);
+const CashbackRewardsVideoSection = lazyWithRetry(() =>
+  import('../components/public/CashbackRewardsVideoSection').then(m => ({ default: m.CashbackRewardsVideoSection }))
+);
 import { 
   Building2, 
   ShieldCheck, 
@@ -844,10 +860,11 @@ export const LoggedOutBuyerHomepage: React.FC<LoggedOutBuyerHomepageProps> = ({
 
       case 'associatedPartners':
         return config.showAssociatedPartners !== false ? (
-          <AssociatedPartnersCarousel
-            key="module-associated-partners"
-            homepageConfig={config}
-          />
+          <GlobalErrorBoundary key="module-associated-partners" scoped>
+            <React.Suspense fallback={<div className="max-w-7xl mx-auto px-4 h-32 rounded-3xl bg-slate-100/60 animate-pulse" />}>
+              <AssociatedPartnersCarousel homepageConfig={config} />
+            </React.Suspense>
+          </GlobalErrorBoundary>
         ) : null;
 
       case 'onboardingProcess':
@@ -926,14 +943,22 @@ export const LoggedOutBuyerHomepage: React.FC<LoggedOutBuyerHomepageProps> = ({
       case 'testimonials':
         return config.showGoogleReviews !== false ? (
           <section key="module-testimonials" id="b2b-testimonials" className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
-            <PublicReviewsCarousel />
+            <GlobalErrorBoundary scoped>
+              <React.Suspense fallback={<div className="h-48 rounded-3xl bg-slate-100/60" />}>
+                <PublicReviewsCarousel />
+              </React.Suspense>
+            </GlobalErrorBoundary>
           </section>
         ) : null;
 
       case 'happyCustomerGallery':
         return config.showHappyCustomerGallery !== false ? (
           <section key="module-happy-customer-gallery" id="b2b-happy-customer-gallery" className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
-            <PublicHappyCustomerGallery />
+            <GlobalErrorBoundary scoped>
+              <React.Suspense fallback={<div className="h-48 rounded-3xl bg-slate-100/60" />}>
+                <PublicHappyCustomerGallery />
+              </React.Suspense>
+            </GlobalErrorBoundary>
           </section>
         ) : null;
 
@@ -1009,47 +1034,60 @@ export const LoggedOutBuyerHomepage: React.FC<LoggedOutBuyerHomepageProps> = ({
       case 'newsletter':
         return (config.showNewsletterSection !== false && config.newsletterConfig?.enabled !== false) ? (
           <section key="module-newsletter" className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
-            <NewsletterSignup
-              config={config.newsletterConfig}
-              onExploreClick={() => {
-                const destEl = document.getElementById('b2b-destination-expertise');
-                if (destEl) destEl.scrollIntoView({ behavior: 'smooth' });
-              }}
-            />
+            <GlobalErrorBoundary scoped>
+              <React.Suspense fallback={<div className="h-32 rounded-3xl bg-slate-100/60" />}>
+                <NewsletterSignup
+                  config={config.newsletterConfig}
+                  onExploreClick={() => {
+                    const destEl = document.getElementById('b2b-destination-expertise');
+                    if (destEl) destEl.scrollIntoView({ behavior: 'smooth' });
+                  }}
+                />
+              </React.Suspense>
+            </GlobalErrorBoundary>
           </section>
         ) : null;
 
       case 'demoBooking':
         return (config.showDemoBookingSection !== false && config.demoBookingConfig?.isActive !== false) ? (
-          <DemoBookingSection
-            key="module-demo-booking"
-            config={config.demoBookingConfig}
-            sectionActive={config.showDemoBookingSection !== false}
-          />
+          <GlobalErrorBoundary key="module-demo-booking" scoped>
+            <React.Suspense fallback={<div className="max-w-7xl mx-auto px-4 h-40 rounded-3xl bg-slate-100/60" />}>
+              <DemoBookingSection
+                config={config.demoBookingConfig}
+                sectionActive={config.showDemoBookingSection !== false}
+              />
+            </React.Suspense>
+          </GlobalErrorBoundary>
         ) : null;
 
       case 'portalTutorialVideo':
         return (config.showPortalTutorialVideo !== false && config.portalTutorialVideoConfig?.isActive !== false) ? (
-          <PortalTutorialVideoSection
-            key="module-portal-tutorial-video"
-            config={config.portalTutorialVideoConfig}
-            sectionActive={config.showPortalTutorialVideo !== false}
-          />
+          <GlobalErrorBoundary key="module-portal-tutorial-video" scoped>
+            <React.Suspense fallback={<div className="max-w-7xl mx-auto px-4 h-40 rounded-3xl bg-slate-100/60" />}>
+              <PortalTutorialVideoSection
+                config={config.portalTutorialVideoConfig}
+                sectionActive={config.showPortalTutorialVideo !== false}
+              />
+            </React.Suspense>
+          </GlobalErrorBoundary>
         ) : null;
 
       case 'cashbackRewardsVideo':
         return (config.showCashbackRewardsVideo !== false && config.cashbackRewardsVideoConfig?.isActive !== false) ? (
-          <CashbackRewardsVideoSection
-            key="module-cashback-rewards-video"
-            config={config.cashbackRewardsVideoConfig}
-            sectionActive={config.showCashbackRewardsVideo !== false}
-            user={user}
-            isAuthenticated={isAuthenticated}
-            onRequireAuth={() => {
-              if (onOpenLogin) onOpenLogin();
-              else openAuthModal('login');
-            }}
-          />
+          <GlobalErrorBoundary key="module-cashback-rewards-video" scoped>
+            <React.Suspense fallback={<div className="max-w-7xl mx-auto px-4 h-40 rounded-3xl bg-slate-100/60" />}>
+              <CashbackRewardsVideoSection
+                config={config.cashbackRewardsVideoConfig}
+                sectionActive={config.showCashbackRewardsVideo !== false}
+                user={user}
+                isAuthenticated={isAuthenticated}
+                onRequireAuth={() => {
+                  if (onOpenLogin) onOpenLogin();
+                  else openAuthModal('login');
+                }}
+              />
+            </React.Suspense>
+          </GlobalErrorBoundary>
         ) : null;
 
       case 'conversionCta':

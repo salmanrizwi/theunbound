@@ -14,6 +14,9 @@ export interface RailJourneyModalProps {
   initialOriginStationId?: string;
   initialDestinationStationId?: string;
   initialTravelDate?: string;
+  initialDayNumber?: number;
+  calendarDays?: Array<{ dayNumber: number; dateString: string; dayOfWeek?: string; formattedDate?: string }>;
+  existingQuoteItem?: QuoteItem | null;
   initialAdults?: number;
   initialChildren?: number;
   initialInfants?: number;
@@ -34,6 +37,9 @@ export const RailJourneyModal: React.FC<RailJourneyModalProps> = ({
   initialOriginStationId = 'JP-ST-TOKYO',
   initialDestinationStationId = 'JP-ST-KYOTO',
   initialTravelDate,
+  initialDayNumber,
+  calendarDays,
+  existingQuoteItem,
   initialAdults,
   initialChildren,
   initialInfants,
@@ -64,6 +70,9 @@ export const RailJourneyModal: React.FC<RailJourneyModalProps> = ({
       initialOriginStationId={initialOriginStationId}
       initialDestinationStationId={initialDestinationStationId}
       initialTravelDate={initialTravelDate}
+      initialDayNumber={initialDayNumber}
+      calendarDays={calendarDays}
+      existingQuoteItem={existingQuoteItem}
       initialAdults={initialAdults}
       initialChildren={initialChildren}
       initialInfants={initialInfants}

@@ -330,9 +330,34 @@ html[data-perf-tier="low"] [class*="backdrop-blur"] {
 }
 
 html[data-perf-tier="low"] .animate-pulse,
-html[data-perf-tier="low"] .animate-bounce {
+html[data-perf-tier="low"] .animate-bounce,
+html[data-perf-tier="low"] .theunbound-brand-breathe {
   animation: none !important;
 }
+
+@keyframes theunbound-brand-breathe {
+  0%, 100% {
+    transform: scale(1);
+    opacity: 0.94;
+  }
+  50% {
+    transform: scale(1.03);
+    opacity: 1;
+  }
+}
+
+.theunbound-brand-breathe {
+  animation: theunbound-brand-breathe 2.2s ease-in-out infinite;
+  will-change: transform, opacity;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .theunbound-brand-breathe {
+    animation: none !important;
+    will-change: auto;
+  }
+}
+
 
 
 

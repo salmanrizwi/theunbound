@@ -14,6 +14,7 @@ class PricingCacheService {
   private breakdownCache: Map<string, any> = new Map();
   private surchargeCatalogVersion: number = 1;
   private fxCatalogVersion: number = 1;
+  private agencyPricingVersion: number = 1;
 
   // Pre-indexed surcharge buckets by catalog version & array identity
   private indexedSurchargesVersion: number = -1;
@@ -54,8 +55,18 @@ class PricingCacheService {
     this.breakdownCache.clear();
   }
 
+  public getAgencyPricingVersion(): number {
+    return this.agencyPricingVersion;
+  }
+
+  public bumpAgencyPricingVersion(): void {
+    this.agencyPricingVersion++;
+    this.breakdownCache.clear();
+  }
+
   public clearAll(): void {
     this.breakdownCache.clear();
+    this.agencyPricingVersion++;
     this.indexedSurchargesVersion = -1;
     this.indexedArrayRef = null;
     this.indexedArrayLength = -1;

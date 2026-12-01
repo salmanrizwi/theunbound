@@ -3,6 +3,7 @@ import { formatCurrency, calculateQuoteTotal, convertCurrency, resolveQuoteAgenc
 import { THEUNBOUND_REGISTERED_ADDRESS, THEUNBOUND_CURRENT_ADDRESS, AppDatabase } from './db';
 import { getInventoryDisplayName, getInventoryConfigurationSummary } from '../utils/inventoryDisplayHelpers';
 import { isRailQuoteItem } from './rail/JapanRailJourneyDataService';
+import { resolveQuoteItemDayNumber } from '../utils/quoteDayResolution';
 import { 
   renderProposalViewHtmlEmail,
   renderStructuredQuotationHtmlEmail, 
@@ -1223,12 +1224,7 @@ export function buildQuotePresentationModel(
       }
     }
 
-    const dayItems = nonVisaItems.filter(it => {
-      if (it.travelDate) {
-        return it.travelDate === calDay.dateString;
-      }
-      return Number((it as any).dayNumber) === calDay.dayNumber;
-    });
+    const dayItems = nonVisaItems.filter(it => resolveQuoteItemDayNumber(it, calDays) === calDay.dayNumber);
 
     const dayServices = dayItems.map(it => transformQuoteItemToPresentation(it, effectiveCurrency));
 

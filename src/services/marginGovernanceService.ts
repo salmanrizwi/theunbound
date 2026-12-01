@@ -526,8 +526,10 @@ export async function fetchMarginGovernanceFromServer(
     qs.set('page', String(filters.page || 1));
     qs.set('pageSize', String(filters.pageSize || 25));
 
-    const res = await fetch(`/api/admin/margins/products?${qs.toString()}`, {
-      headers: { Authorization: `Bearer ${token}` }
+    const { fetchWithTimeout } = await import('../utils/networkTimeout');
+    const res = await fetchWithTimeout(`/api/admin/margins/products?${qs.toString()}`, {
+      headers: { Authorization: `Bearer ${token}` },
+      timeoutMs: 10000
     });
     if (!res.ok) {
       return null;
@@ -572,8 +574,10 @@ export async function fetchProductMarginDetailFromServer(productId: string): Pro
   }
   try {
     const token = await auth.currentUser.getIdToken();
-    const res = await fetch(`/api/admin/margins/products/${encodeURIComponent(productId)}`, {
-      headers: { Authorization: `Bearer ${token}` }
+    const { fetchWithTimeout } = await import('../utils/networkTimeout');
+    const res = await fetchWithTimeout(`/api/admin/margins/products/${encodeURIComponent(productId)}`, {
+      headers: { Authorization: `Bearer ${token}` },
+      timeoutMs: 8000
     });
     if (!res.ok) return null;
     const json = await res.json();
@@ -834,7 +838,8 @@ export async function saveProductMargin(params: SaveProductMarginParams): Promis
   if (typeof window !== 'undefined' && auth.currentUser) {
     try {
       const token = await auth.currentUser.getIdToken();
-      const res = await fetch(`/api/admin/margins/products/${encodeURIComponent(params.productId)}`, {
+      const { fetchWithTimeout } = await import('../utils/networkTimeout');
+      const res = await fetchWithTimeout(`/api/admin/margins/products/${encodeURIComponent(params.productId)}`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -848,7 +853,8 @@ export async function saveProductMargin(params: SaveProductMarginParams): Promis
           reason: params.reason,
           expectedVersion: params.expectedVersion,
           changeSource
-        })
+        }),
+        timeoutMs: 12000
       });
 
       const json = await res.json().catch(() => ({}));
@@ -1196,7 +1202,8 @@ export async function bulkSaveProductMargins(params: BulkMarginSaveParams): Prom
   if (typeof window !== 'undefined' && auth.currentUser && !params.simulateFailureForProductIds?.length) {
     try {
       const token = await auth.currentUser.getIdToken();
-      const res = await fetch('/api/admin/margins/bulk', {
+      const { fetchWithTimeout } = await import('../utils/networkTimeout');
+      const res = await fetchWithTimeout('/api/admin/margins/bulk', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -1213,7 +1220,8 @@ export async function bulkSaveProductMargins(params: BulkMarginSaveParams): Prom
           reason: params.reason,
           expectedVersions: params.expectedVersions,
           batchId
-        })
+        }),
+        timeoutMs: 15000
       });
 
       const json = await res.json().catch(() => ({}));

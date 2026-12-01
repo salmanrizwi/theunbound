@@ -368,29 +368,44 @@ export const PricingConfigurationComponent: React.FC<PricingConfigurationCompone
   // Live Simulator state
   const [testPassengerCount, setTestPassengerCount] = useState<number>(2);
 
-  // Available Fleet / Yacht / Ferry assets for tier row selection
-  const availableVehicles = useMemo(() => {
+  // Available Fleet / Yacht / Ferry assets for tier row selection (subscribed to live Master Inventory)
+  const [availableVehicles, setAvailableVehicles] = useState(() => {
     try {
       return AppDatabase.getInstance().getVehicles().filter(v => v.status !== 'INACTIVE');
     } catch {
       return [];
     }
-  }, []);
+  });
 
-  const availableYachts = useMemo(() => {
+  const [availableYachts, setAvailableYachts] = useState(() => {
     try {
       return AppDatabase.getInstance().getYachts().filter(y => y.status !== 'INACTIVE');
     } catch {
       return [];
     }
-  }, []);
+  });
 
-  const availableFerries = useMemo(() => {
+  const [availableFerries, setAvailableFerries] = useState(() => {
     try {
       return AppDatabase.getInstance().getFerries().filter(f => f.status !== 'INACTIVE');
     } catch {
       return [];
     }
+  });
+
+  useEffect(() => {
+    const db = AppDatabase.getInstance();
+    const syncAssets = () => {
+      try {
+        setAvailableVehicles(db.getVehicles().filter(v => v.status !== 'INACTIVE'));
+        setAvailableYachts(db.getYachts().filter(y => y.status !== 'INACTIVE'));
+        setAvailableFerries(db.getFerries().filter(f => f.status !== 'INACTIVE'));
+      } catch {}
+    };
+    syncAssets();
+    const unsub = db.subscribeToCollections(['master_vehicles', 'master_yachts', 'master_ferries'], syncAssets);
+    void db.ensureSecondaryCollectionsHydrated();
+    return () => unsub();
   }, []);
 
   // Helper formula for calculating selling price

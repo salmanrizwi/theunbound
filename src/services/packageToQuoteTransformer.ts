@@ -37,6 +37,7 @@ import {
 } from '../utils/hotelHelpers';
 import { createQuoteItemContentSnapshot } from '../utils/b2bQuotationHelpers';
 import { richTextToPlainText } from '../utils/richTextFormatter';
+import { resolveQuoteItemDayNumber } from '../utils/quoteDayResolution';
 
 /**
  * Strict boolean parser: returns true ONLY for literal boolean true,
@@ -743,6 +744,11 @@ export function transformPackageToQuoteState(
     const resolvedTierName = itemOptions.ticketTierName || (calculation as any)?.selectedTicketTierName;
     const resolvedTierDesc = itemOptions.ticketTierDescription || (calculation as any)?.selectedTicketTierDescription;
 
+    const stableDayId =
+      typeof itemOptions.dayNumber === 'number' && Number.isInteger(itemOptions.dayNumber) && itemOptions.dayNumber >= 1
+        ? `day-${itemOptions.dayNumber}`
+        : undefined;
+
     const item: QuoteItem = {
       id: itemId,
       product: effectiveProduct,
@@ -751,6 +757,8 @@ export function transformPackageToQuoteState(
       serviceTime: itemOptions.serviceTime,
       notes: itemOptions.notes,
       selectedAddonIds: [],
+      ...(typeof itemOptions.dayNumber === 'number' ? { dayNumber: itemOptions.dayNumber, daySequence: itemOptions.dayNumber } : {}),
+      ...(stableDayId ? { dayId: stableDayId, itineraryDayId: stableDayId } : {}),
       ...(resolvedTierId ? { ticketTierId: resolvedTierId } : {}),
       ...(resolvedTierName ? { ticketTierName: resolvedTierName } : {}),
       ...(resolvedTierDesc ? { ticketTierDescription: resolvedTierDesc } : {}),
@@ -781,6 +789,7 @@ export function transformPackageToQuoteState(
         sourcePackageId: pkg.id,
         sourcePackageName: pkg.title,
         dayNumber: itemOptions.dayNumber,
+        ...(stableDayId ? { dayId: stableDayId, itineraryDayId: stableDayId } : {}),
         master_product_id: effectiveProduct.id,
         service_id: effectiveProduct.id
       }
@@ -1215,19 +1224,23 @@ export function transformPackageToQuoteState(
 
     scheduledProductIdsGlobal.add(masterProduct.id);
 
+    const matchedRef = (pkg.productReferences || []).find(
+      pr => pr.productId === pid || pr.productId === masterProduct.id || pr.productId === masterProduct.product_id
+    );
     const targetDayNum =
-      sortedItinerary.length === 0
+      (typeof matchedRef?.dayNumber === 'number' && matchedRef.dayNumber >= 1 ? matchedRef.dayNumber : undefined) ??
+      (sortedItinerary.length === 0
         ? (idx % Math.max(1, durationDays)) + 1
-        : 1;
+        : 1);
     const travelDate = dayDateStrings[targetDayNum] || startIso;
     const matchedHub = routeHubs[0];
 
     const quoteItem = buildQuoteItem(masterProduct, {
       travelDate,
       serviceTime: '09:30 AM',
-      hubId: matchedHub?.id,
+      hubId: matchedRef?.hubId || matchedHub?.id,
       dayNumber: targetDayNum,
-      notes: `Included in Package: ${pkg.title}`
+      notes: matchedRef?.notes || `Included in Package: ${pkg.title}`
     });
     quoteItems.push(quoteItem);
   });
@@ -1829,6 +1842,22 @@ export function buildMasterPackageFromQuoteWorkspace(
   const itineraryDays: PackageItineraryDay[] = [];
   const assignedQuoteItemIds = new Set<string>();
 
+  // Pre-partition all service items by their authoritative resolved day BEFORE running any fallback,
+  // so Day 3/4/5 items (such as Japan Rail) are NEVER captured into Day 1 by early-date heuristics.
+  const preResolvedServiceItemsByDay = new Map<number, QuoteItem[]>();
+  const unassignedServiceItems: QuoteItem[] = [];
+  serviceQuoteItems.forEach(it => {
+    if (isHotelQuoteItemHelper(it) || isVisaQuoteItemHelper(it)) return;
+    const resolvedDay = resolveQuoteItemDayNumber(it, input.calendarDays || []);
+    if (typeof resolvedDay === 'number' && resolvedDay >= 1 && resolvedDay <= durationDays) {
+      const bucket = preResolvedServiceItemsByDay.get(resolvedDay) || [];
+      bucket.push(it);
+      preResolvedServiceItemsByDay.set(resolvedDay, bucket);
+    } else {
+      unassignedServiceItems.push(it);
+    }
+  });
+
   for (let dayNum = 1; dayNum <= durationDays; dayNum++) {
     const slot = (input.daySlots || []).find(s => s.dayNumber === dayNum);
     const calDay = (input.calendarDays || []).find(c => c.dayNumber === dayNum);
@@ -1852,7 +1881,7 @@ export function buildMasterPackageFromQuoteWorkspace(
     const dayHubId = hubForDay?.hubId || slot?.hub?.hubId || slot?.hub?.id;
     const dayHubName = hubForDay?.hubName || slot?.hub?.hubName || dest.name;
 
-    // Collect all non-hotel items for this day
+    // Collect all non-hotel items for this day in exact slot/quotation order
     const dayItems: QuoteItem[] = [];
     const addCandidateItem = (it: QuoteItem) => {
       if (!it || assignedQuoteItemIds.has(it.id)) return;
@@ -1865,21 +1894,22 @@ export function buildMasterPackageFromQuoteWorkspace(
       slot.productItems.forEach(addCandidateItem);
     }
 
-    serviceQuoteItems.forEach(it => {
+    (preResolvedServiceItemsByDay.get(dayNum) || []).forEach(addCandidateItem);
+
+    unassignedServiceItems.forEach(it => {
       if (assignedQuoteItemIds.has(it.id)) return;
-      if ((it as any).dayNumber === dayNum || it.metadata?.dayNumber === dayNum) {
-        addCandidateItem(it);
-      } else if (calDay && it.travelDate === calDay.dateString) {
+      if (calDay && it.travelDate === calDay.dateString) {
         addCandidateItem(it);
       } else if (
         dayNum === 1 &&
         input.calendarDays?.[0]?.dateString &&
+        it.travelDate &&
         it.travelDate < input.calendarDays[0].dateString
       ) {
         addCandidateItem(it);
       } else if (dayNum === durationDays) {
         const lastDateStr = input.calendarDays?.[input.calendarDays.length - 1]?.dateString;
-        if (!lastDateStr || it.travelDate >= lastDateStr || !it.travelDate) {
+        if (!lastDateStr || !it.travelDate || it.travelDate >= lastDateStr) {
           addCandidateItem(it);
         }
       }

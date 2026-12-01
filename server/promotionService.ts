@@ -144,28 +144,74 @@ export interface PromotionStoreAdapter {
   listReservations(token: string, promotionId?: string): Promise<PromotionReservationRecord[]>;
   getReservationById(id: string, token: string): Promise<PromotionReservationRecord | null>;
   saveReservation(res: PromotionReservationRecord, token: string): Promise<void>;
-  listRedemptions(token: string, promotionId?: string): Promise<PromotionRedemptionRecord[]>;
+  listRedemptions(token: string, promotionId?: string, agentUid?: string): Promise<PromotionRedemptionRecord[]>;
   saveRedemption(red: PromotionRedemptionRecord, token: string): Promise<void>;
 }
 
 async function fsListCollection(
   collectionId: string,
   token: string,
-  maxDocs = 1000
+  maxDocs = 1000,
+  where?: Record<string, any>
 ): Promise<Record<string, any>[]> {
-  const url = `${getFirestoreBaseUrl()}/${encodeURIComponent(collectionId)}?pageSize=${Math.min(maxDocs, 1000)}`;
-  const res = await fetch(url, {
-    headers: { Authorization: `Bearer ${token}` },
-    signal: AbortSignal.timeout(8000)
-  });
-  if (res.status === 404) return [];
-  if (!res.ok) {
-    const errText = await res.text().catch(() => '');
-    throw new Error(`Firestore list failed for ${collectionId} (${res.status}): ${errText}`);
+  const queryUrl = `${getFirestoreBaseUrl()}:runQuery`;
+  const out: Record<string, any>[] = [];
+  let lastDocName = '';
+  const pageSize = Math.min(300, Math.max(1, maxDocs));
+
+  while (out.length < maxDocs) {
+    const remaining = maxDocs - out.length;
+    const structuredQuery: Record<string, any> = {
+      from: [{ collectionId }],
+      orderBy: [{ field: { fieldPath: '__name__' }, direction: 'ASCENDING' }],
+      limit: Math.min(pageSize, remaining)
+    };
+    if (where) {
+      structuredQuery.where = where;
+    }
+    if (lastDocName) {
+      structuredQuery.startAt = {
+        values: [{ referenceValue: lastDocName }],
+        before: false
+      };
+    }
+
+    const res = await fetch(queryUrl, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({ structuredQuery }),
+      signal: AbortSignal.timeout(8000)
+    });
+    if (res.status === 404) return out;
+    if (!res.ok) {
+      const errText = await res.text().catch(() => '');
+      throw new Error(`Firestore list failed for ${collectionId} (${res.status}): ${errText}`);
+    }
+
+    const rows = (await res.json()) as any[];
+    if (!Array.isArray(rows) || rows.length === 0) break;
+
+    let batchDocsCount = 0;
+    let newestDocName = '';
+    for (const row of rows) {
+      if (row && row.document) {
+        batchDocsCount += 1;
+        newestDocName = row.document.name || newestDocName;
+        const parsed = fromFirestoreDocument(row.document);
+        if (parsed) out.push(parsed);
+      }
+    }
+
+    if (batchDocsCount < Math.min(pageSize, remaining) || !newestDocName || newestDocName === lastDocName) {
+      break;
+    }
+    lastDocName = newestDocName;
   }
-  const json = (await res.json()) as any;
-  const docs = Array.isArray(json.documents) ? json.documents : [];
-  return docs.map((d: any) => fromFirestoreDocument(d));
+
+  return out;
 }
 
 async function fsGetDoc(
@@ -242,9 +288,22 @@ export class FirestorePromotionStore implements PromotionStoreAdapter {
     await fsSaveDoc('promotion_reservations', res.id, res as Record<string, any>, token);
   }
 
-  async listRedemptions(token: string, promotionId?: string): Promise<PromotionRedemptionRecord[]> {
+  async listRedemptions(
+    token: string,
+    promotionId?: string,
+    agentUid?: string
+  ): Promise<PromotionRedemptionRecord[]> {
     try {
-      const docs = (await fsListCollection('promotion_redemptions', token)) as PromotionRedemptionRecord[];
+      const where = agentUid
+        ? {
+            fieldFilter: {
+              field: { fieldPath: 'agentUid' },
+              op: 'EQUAL',
+              value: { stringValue: agentUid }
+            }
+          }
+        : undefined;
+      const docs = (await fsListCollection('promotion_redemptions', token, 1000, where)) as PromotionRedemptionRecord[];
       return promotionId ? docs.filter((r) => r.promotionId === promotionId) : docs;
     } catch {
       return [];
@@ -294,9 +353,15 @@ export class InMemoryPromotionStore implements PromotionStoreAdapter {
     this.reservations.set(res.id, { ...res });
   }
 
-  async listRedemptions(_token: string, promotionId?: string): Promise<PromotionRedemptionRecord[]> {
-    const all = Array.from(this.redemptions.values()).map((r) => ({ ...r }));
-    return promotionId ? all.filter((r) => r.promotionId === promotionId) : all;
+  async listRedemptions(
+    _token: string,
+    promotionId?: string,
+    agentUid?: string
+  ): Promise<PromotionRedemptionRecord[]> {
+    let all = Array.from(this.redemptions.values()).map((r) => ({ ...r }));
+    if (promotionId) all = all.filter((r) => r.promotionId === promotionId);
+    if (agentUid) all = all.filter((r) => r.agentUid === agentUid);
+    return all;
   }
 
   async saveRedemption(red: PromotionRedemptionRecord): Promise<void> {
@@ -1016,7 +1081,7 @@ export function createPromotionRouter(manager: PromotionTransactionManager = def
       return res.status(auth.status).json({ ok: false, error: auth.error });
     }
     try {
-      const all = await defaultStore.listRedemptions(auth.caller.idToken);
+      const all = await defaultStore.listRedemptions(auth.caller.idToken, undefined, auth.caller.uid);
       const mine = all
         .filter((r) => r.agentUid === auth.caller.uid)
         .sort((a, b) => new Date(b.redeemedAt).getTime() - new Date(a.redeemedAt).getTime());

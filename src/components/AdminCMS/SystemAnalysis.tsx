@@ -109,8 +109,10 @@ export const SystemAnalysis: React.FC<SystemAnalysisProps> = ({
         setServerTelemetryError('Sign in with an Admin Firebase session to view live backend telemetry.');
         return;
       }
-      const res = await fetch('/api/admin/performance', {
-        headers: { Authorization: `Bearer ${idToken}` }
+      const { fetchWithTimeout } = await import('../../utils/networkTimeout');
+      const res = await fetchWithTimeout('/api/admin/performance', {
+        headers: { Authorization: `Bearer ${idToken}` },
+        timeoutMs: 8000
       });
       if (!res.ok) {
         const errJson = await res.json().catch(() => ({}));

@@ -5,7 +5,7 @@ import { useQuotation } from '../context/QuotationContext';
 import { formatCurrency, calculateDeliveredPriceForUser } from '../services/pricingEngine';
 import { canUserAccessB2BInventory } from '../services/permissionEngine';
 import { WishlistButton } from './WishlistButton';
-import { sanitizeImageUrl } from '../utils/imageUtils';
+import { sanitizeImageUrl, getOptimizedImageUrl } from '../utils/imageUtils';
 import { canonicalImageService } from '../services/imageService';
 import { 
   Star, 
@@ -103,7 +103,7 @@ export const ProductCard: React.FC<ProductCardProps> = ({
         onClick={() => onViewDetails(product)}
       >
         <img
-          src={canonicalImageService.resolveProductImage(product)}
+          src={getOptimizedImageUrl(canonicalImageService.resolveProductImage(product), 720)}
           alt={product.name}
           className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-500"
           loading="lazy"

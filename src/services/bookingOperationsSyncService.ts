@@ -4,7 +4,10 @@ import {
   BookingItem,
   CurrencyCode,
   Hotel,
+  ItineraryDayMetadata,
   Product,
+  Quotation,
+  QuoteItem,
   ServiceItemConfirmationStatus,
   SupplierAllocationStatus
 } from '../types';
@@ -16,7 +19,9 @@ import {
 import {
   CanonicalCategoryId,
   resolveAuthoritativeCategory,
-  resolveServiceItemFinancials
+  resolveServiceItemFinancials,
+  roundCurrency,
+  sortItemsByQuotationSequence
 } from './supplierAllocationEngine';
 
 // ============================================================================
@@ -56,9 +61,33 @@ export interface HydratedBookingServiceItem extends BookingItem {
   resolvedDescription: string;
   resolvedNarrative: string;
   resolvedOverview: string;
+  resolvedDayNumber?: number;
+  resolvedDaySequence?: number;
+  resolvedDayItemSequence?: number;
+  resolvedDayId?: string;
+  resolvedItineraryDayId?: string;
+  resolvedDayTheme?: string;
+  resolvedQuotationId?: string;
+  resolvedQuotationVersionId?: string;
+  resolvedQuotationItemId?: string;
+  resolvedDayNarrativeOverview: string;
+  resolvedQuotationNarrativeOverview: string;
+  narrativeReviewRequired?: boolean;
+  narrativeReviewReason?: string;
+  resolvedTicketTierId?: string;
+  resolvedTicketTierName?: string;
+  resolvedTicketTierDescription?: string;
+  resolvedSelectedOptionsSummary?: string;
   resolvedCategoryId: CanonicalCategoryId;
   resolvedCategoryLabel: string;
+  resolvedProductCategoryEnum?: string;
+  categoryDriftDetected?: boolean;
+  liveProductCategory?: string;
+  resolvedQuotationSequence?: number;
   resolvedNetPrice: number;
+  resolvedNetCurrency: CurrencyCode;
+  resolvedOriginalNetPrice?: number;
+  resolvedOriginalNetCurrency?: CurrencyCode;
   resolvedSellingPrice: number;
   resolvedMarginAmount: number;
   resolvedMarginPercent: number | null;
@@ -536,8 +565,11 @@ export function hydrateBookingServiceItem(
     }
   }
 
-  // Authoritative Category Identity & Financials
-  const resolvedCat = resolveAuthoritativeCategory(item, productRecord, hotelRecord);
+  // Authoritative Category Identity & Financials (respecting locked confirmed-booking snapshots)
+  const resolvedCat = resolveAuthoritativeCategory(item, productRecord, hotelRecord, {
+    bookingStatus: booking?.status,
+    respectConfirmedSnapshot: true
+  });
   const financials = resolveServiceItemFinancials(item, booking, productRecord, hotelRecord);
 
   // Category classification
@@ -552,8 +584,8 @@ export function hydrateBookingServiceItem(
       contentSnap.description,
       cfg.serviceDescription,
       cfg.description,
-      productRecord?.description,
       productRecord?.longDescription,
+      productRecord?.description,
       hotelRecord?.description
     )
   );
@@ -569,11 +601,84 @@ export function hydrateBookingServiceItem(
     )
   );
 
+  // Resolve authoritative Itinerary Day association (stable dayId / dayNumber / unambiguous date offset)
+  const resolvedDayNumber: number | undefined = (() => {
+    if (typeof item.dayNumber === 'number' && Number.isInteger(item.dayNumber) && item.dayNumber >= 1) {
+      return item.dayNumber;
+    }
+    const idToken = firstNonEmpty(item.dayId, item.itineraryDayId);
+    if (idToken) {
+      const m = idToken.match(/^day[-_]?(\d+)$/i);
+      if (m) return Number(m[1]);
+    }
+    const itemDate = firstNonEmpty(item.serviceDate, item.travelDate);
+    const startDate = booking?.travelStartDate;
+    if (itemDate && startDate) {
+      const diff = computeIsoDayOffset(startDate, itemDate);
+      if (diff !== null && diff >= 0 && diff <= 60) {
+        return diff + 1;
+      }
+    }
+    return undefined;
+  })();
+
+  const resolvedDayId: string | undefined =
+    firstNonEmpty(item.dayId, item.itineraryDayId) ||
+    (resolvedDayNumber !== undefined ? `day-${resolvedDayNumber}` : undefined);
+
+  const resolvedDayTheme: string | undefined =
+    firstNonEmpty(
+      item.dayTheme,
+      resolvedDayNumber !== undefined ? booking?.dayThemes?.[resolvedDayNumber] : undefined
+    ) || undefined;
+
+  // Individual Day-wise Narrative & Overview ONLY.
+  // CRITICAL: NEVER fall back to Journey-level booking.itineraryOverview or booking.bookingNarrative!
+  // If an item holds an un-migrated Journey Narrative copy while booking day maps exist, prefer the day map
+  // (or stay empty when that day's narrative is empty).
+  const rawJourneyTexts = new Set(
+    [booking?.itineraryOverview, booking?.bookingNarrative]
+      .filter((s): s is string => typeof s === 'string' && s.trim().length > 0)
+      .map(s => formatRichContentForDisplay(s))
+  );
+  const bookingDayMapText =
+    resolvedDayNumber !== undefined
+      ? firstNonEmpty(
+          booking?.dayOverviews?.[resolvedDayNumber],
+          booking?.dayDescriptions?.[resolvedDayNumber]
+        )
+      : '';
+  const explicitDayNarrative = firstNonEmpty(item.dayNarrativeOverview);
+  const formattedExplicitDayNarrative = explicitDayNarrative
+    ? formatRichContentForDisplay(explicitDayNarrative)
+    : '';
+  const isExplicitDayJourneyLeak =
+    Boolean(formattedExplicitDayNarrative) &&
+    rawJourneyTexts.has(formattedExplicitDayNarrative) &&
+    (!bookingDayMapText || formatRichContentForDisplay(bookingDayMapText) !== formattedExplicitDayNarrative);
+
+  const legacyItemQuoteNarrative = firstNonEmpty(item.quotationNarrativeOverview);
+  const formattedLegacyItemQuoteNarrative = legacyItemQuoteNarrative
+    ? formatRichContentForDisplay(legacyItemQuoteNarrative)
+    : '';
+  const isLegacyJourneyLeak =
+    Boolean(formattedLegacyItemQuoteNarrative) &&
+    rawJourneyTexts.has(formattedLegacyItemQuoteNarrative) &&
+    (!bookingDayMapText || formatRichContentForDisplay(bookingDayMapText) !== formattedLegacyItemQuoteNarrative);
+
+  const resolvedDayNarrativeOverview = formatRichContentForDisplay(
+    (!isExplicitDayJourneyLeak ? explicitDayNarrative : '') ||
+      bookingDayMapText ||
+      (!isLegacyJourneyLeak ? legacyItemQuoteNarrative : '')
+  );
+  const resolvedQuotationNarrativeOverview = resolvedDayNarrativeOverview;
+
   const productHighlights: string[] | undefined = (productRecord as any)?.highlights;
   const resolvedOverview = formatRichContentForDisplay(
     firstNonEmpty(
       item.serviceOverview,
       contentSnap.overview,
+      contentSnap.overviewSpecifications,
       contentSnap.shortDescription,
       cfg.serviceOverview,
       cfg.overview,
@@ -585,6 +690,48 @@ export function hydrateBookingServiceItem(
       productHighlights?.length ? productHighlights.join(' • ') : ''
     )
   );
+
+  // Exact Ticket Tier (never defaulted to Tier 1)
+  const resolvedTicketTierId = firstNonEmpty(
+    item.ticketTierId,
+    (item.pricing_snapshot as any)?.selectedTicketTierId,
+    (item.selected_options as any)?.ticketTierId,
+    (item.selectedOptions as any)?.ticketTierId,
+    cfg.ticketTierId
+  ) || undefined;
+  const resolvedTicketTierName = firstNonEmpty(
+    item.ticketTierName,
+    (item.pricing_snapshot as any)?.selectedTicketTierName,
+    (item.selected_options as any)?.ticketTierName,
+    (item.selectedOptions as any)?.ticketTierName,
+    cfg.ticketTierName
+  ) || undefined;
+  const resolvedTicketTierDescription = firstNonEmpty(
+    item.ticketTierDescription,
+    (item.pricing_snapshot as any)?.selectedTicketTierDescription,
+    (item.selected_options as any)?.ticketTierDescription,
+    (item.selectedOptions as any)?.ticketTierDescription,
+    cfg.ticketTierDescription
+  ) || undefined;
+
+  // Compact selected options summary
+  const optionParts: string[] = [];
+  if (Array.isArray(item.selectedAddonNames) && item.selectedAddonNames.length > 0) {
+    optionParts.push(`Add-ons: ${item.selectedAddonNames.join(', ')}`);
+  }
+  const rawSelOpts = (item.selected_options || item.selectedOptions || {}) as Record<string, any>;
+  for (const [k, v] of Object.entries(rawSelOpts)) {
+    if (
+      v !== undefined &&
+      v !== null &&
+      v !== '' &&
+      !['ticketTierId', 'ticketTierName', 'ticketTierDescription'].includes(k) &&
+      typeof v !== 'object'
+    ) {
+      optionParts.push(`${k}: ${String(v)}`);
+    }
+  }
+  const resolvedSelectedOptionsSummary = optionParts.length > 0 ? optionParts.join(' | ') : undefined;
 
   const resolvedInclusions = cleanStringList(
     item.inclusions?.length
@@ -682,11 +829,20 @@ export function hydrateBookingServiceItem(
   );
 
   // Vehicle Config (STRICTLY populated ONLY for transport/transfer services so non-transport services never leak vehicle blocks)
+  // Never infer or invent vehicle type from passenger count.
   const vehicleType = isTransportService
-    ? firstNonEmpty(item.vehicleType, item.serviceTransferDetails?.vehicleType, item.vehicle, cfg.vehicleType, cfg.vehicle)
+    ? firstNonEmpty(
+        item.vehicleType,
+        item.serviceTransferDetails?.vehicleType,
+        item.vehicle,
+        cfg.vehicleType,
+        cfg.vehicle,
+        (item.selected_options as any)?.vehicleType,
+        (item.selectedOptions as any)?.vehicleType
+      ) || undefined
     : undefined;
   const vehicleCategory = isTransportService
-    ? firstNonEmpty(item.vehicleCategory, cfg.vehicleCategory)
+    ? firstNonEmpty(item.vehicleCategory, cfg.vehicleCategory) || undefined
     : undefined;
   const vehicleSeaterCapacity = isTransportService
     ? (item.vehicleSeaterCapacity ?? item.passengerCapacity ?? cfg.vehicleSeaterCapacity ?? cfg.passengerCapacity)
@@ -758,9 +914,48 @@ export function hydrateBookingServiceItem(
     resolvedDescription,
     resolvedNarrative,
     resolvedOverview,
+    resolvedDayNumber,
+    resolvedDaySequence:
+      typeof item.daySequence === 'number' && Number.isFinite(item.daySequence) && item.daySequence >= 1
+        ? item.daySequence
+        : resolvedDayNumber,
+    resolvedDayItemSequence:
+      typeof item.dayItemSequence === 'number' && Number.isFinite(item.dayItemSequence) && item.dayItemSequence >= 1
+        ? item.dayItemSequence
+        : undefined,
+    resolvedDayId,
+    resolvedItineraryDayId: item.itineraryDayId || resolvedDayId,
+    resolvedDayTheme,
+    resolvedQuotationId: item.quotationId || item.sourceQuoteId || booking?.quoteId || booking?.sourceQuoteId,
+    resolvedQuotationVersionId: item.quotationVersionId || booking?.sourceQuoteVersionId,
+    resolvedQuotationItemId: item.quotationItemId || item.sourceQuoteItemId || item.id,
+    resolvedDayNarrativeOverview,
+    resolvedQuotationNarrativeOverview,
+    narrativeReviewRequired: item.narrativeReviewRequired,
+    narrativeReviewReason: item.narrativeReviewReason,
+    resolvedTicketTierId,
+    resolvedTicketTierName,
+    resolvedTicketTierDescription,
+    resolvedSelectedOptionsSummary,
     resolvedCategoryId: resolvedCat.categoryId,
     resolvedCategoryLabel: resolvedCat.categoryLabel,
+    resolvedProductCategoryEnum: resolvedCat.productCategoryEnum,
+    categoryDriftDetected: resolvedCat.categoryDriftDetected,
+    liveProductCategory: resolvedCat.liveProductCategory,
+    resolvedQuotationSequence:
+      typeof item.quotationSequence === 'number' && Number.isFinite(item.quotationSequence) && item.quotationSequence >= 1
+        ? item.quotationSequence
+        : undefined,
     resolvedNetPrice: financials.netPrice,
+    resolvedNetCurrency: financials.netCurrency,
+    resolvedOriginalNetPrice:
+      typeof item.originalNetPrice === 'number' && item.originalNetPrice > 0
+        ? item.originalNetPrice
+        : financials.hasNetPrice
+        ? financials.netPrice
+        : undefined,
+    resolvedOriginalNetCurrency:
+      item.originalNetCurrency || (financials.hasNetPrice ? financials.netCurrency : financials.currency),
     resolvedSellingPrice: financials.sellingPrice,
     resolvedMarginAmount: financials.marginAmount,
     resolvedMarginPercent: financials.marginPercent,
@@ -847,7 +1042,10 @@ export function detectConfirmedServiceAmendment(
   const voucherDisplayChanged =
     changedFields.length > 0 ||
     (updates.serviceDescription !== undefined && (updates.serviceDescription || '') !== (previousItem.serviceDescription || '')) ||
+    (updates.serviceNarrative !== undefined && (updates.serviceNarrative || '') !== (previousItem.serviceNarrative || '')) ||
     (updates.serviceOverview !== undefined && (updates.serviceOverview || '') !== (previousItem.serviceOverview || '')) ||
+    (updates.dayNarrativeOverview !== undefined && (updates.dayNarrativeOverview || '') !== (previousItem.dayNarrativeOverview || '')) ||
+    (updates.quotationNarrativeOverview !== undefined && (updates.quotationNarrativeOverview || '') !== (previousItem.quotationNarrativeOverview || '')) ||
     (updates.importantInstructions !== undefined && (updates.importantInstructions || '') !== (previousItem.importantInstructions || '')) ||
     (updates.supplierConfirmationRef !== undefined && (updates.supplierConfirmationRef || '') !== (previousItem.supplierConfirmationRef || ''));
 
@@ -1243,9 +1441,1409 @@ export function evaluateProformaInvoiceFreshness(
 // ----------------------------------------------------------------------------
 
 export function buildDocumentIdempotencyKey(
-  docType: 'ACTIVITY_VOUCHER' | 'COMPLETE_VOUCHER' | 'PROFORMA_INVOICE',
+  docType: 'ACTIVITY_VOUCHER' | 'COMPLETE_VOUCHER' | 'PROFORMA_INVOICE' | 'BOOKING_ORDER',
   bookingId: string,
   versionOrScope: string
 ): string {
   return `${docType}::${bookingId}::${versionOrScope}`;
+}
+
+// ----------------------------------------------------------------------------
+// 10. AUTHORITATIVE QUOTE-ITEM -> BOOKING-ITEM MAPPER & NON-DESTRUCTIVE BACKFILL
+// Preserves Narrative & Overview (never fabricated, never truncated, never cross-copied),
+// exact Ticket Tier (no Tier-1 fallback), exact Vehicle Type (no pax inference),
+// and all category-relevant operational fields across Product -> Quote -> Booking.
+// ----------------------------------------------------------------------------
+
+function pickNonEmptyString(...candidates: Array<unknown>): string | undefined {
+  for (const c of candidates) {
+    if (typeof c === 'string') {
+      const trimmed = c.trim();
+      if (trimmed.length > 0) return trimmed;
+    }
+  }
+  return undefined;
+}
+
+function parseIsoDateUtcMs(dateStr?: unknown): number | null {
+  if (typeof dateStr !== 'string') return null;
+  const m = dateStr.trim().match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (!m) return null;
+  const y = Number(m[1]);
+  const mo = Number(m[2]);
+  const d = Number(m[3]);
+  if (!Number.isFinite(y) || !Number.isFinite(mo) || !Number.isFinite(d) || mo < 1 || mo > 12 || d < 1 || d > 31) {
+    return null;
+  }
+  return Date.UTC(y, mo - 1, d);
+}
+
+function computeIsoDayOffset(startDateStr?: unknown, itemDateStr?: unknown): number | null {
+  const startMs = parseIsoDateUtcMs(startDateStr);
+  const itemMs = parseIsoDateUtcMs(itemDateStr);
+  if (startMs === null || itemMs === null) return null;
+  return Math.round((itemMs - startMs) / 86400000);
+}
+
+/**
+ * Extracts overall Journey-level Narrative & Overview strictly for Booking-level trip metadata.
+ * NEVER use this function for Service Item or Supplier Booking Order Day-wise Narrative & Overview.
+ */
+export function extractQuoteNarrativeAndOverview(quote?: Partial<Quotation> | null): string | undefined {
+  if (!quote) return undefined;
+  return pickNonEmptyString(quote.itineraryOverview, (quote as any).narrative);
+}
+
+export interface QuoteDayEntryInfo {
+  dayNumber?: number;
+  daySequence?: number;
+  dayId: string;
+  date?: string;
+  hubId?: string;
+  hubName?: string;
+  destinationName?: string;
+  theme?: string;
+  narrativeOverview?: string;
+  notes?: string;
+}
+
+export interface ExtractedQuoteDayMaps {
+  dayOverviews: Record<number, string>;
+  dayDescriptions: Record<number, string>;
+  dayThemes: Record<number, string>;
+  dayNotes: Record<number, string>;
+  daysById: Map<string, QuoteDayEntryInfo>;
+  daysByNumber: Map<number, QuoteDayEntryInfo>;
+  daysByDate: Map<string, QuoteDayEntryInfo[]>;
+  orderedDays: QuoteDayEntryInfo[];
+}
+
+/**
+ * Extracts authoritative Day-wise Narrative & Overview, Themes, Notes, and Day Sequence Metadata
+ * from a Quotation (`itineraryDays[]` -> active option -> top-level maps -> snapshot -> `days[]`).
+ * Strictly isolated from Journey-level itineraryOverview / narrative.
+ */
+export function extractQuoteDayMaps(quote?: Partial<Quotation> | null): ExtractedQuoteDayMaps {
+  const dayOverviews: Record<number, string> = {};
+  const dayDescriptions: Record<number, string> = {};
+  const dayThemes: Record<number, string> = {};
+  const dayNotes: Record<number, string> = {};
+  const daysById = new Map<string, QuoteDayEntryInfo>();
+  const daysByNumber = new Map<number, QuoteDayEntryInfo>();
+  const daysByDate = new Map<string, QuoteDayEntryInfo[]>();
+  const orderedDays: QuoteDayEntryInfo[] = [];
+
+  if (!quote) {
+    return { dayOverviews, dayDescriptions, dayThemes, dayNotes, daysById, daysByNumber, daysByDate, orderedDays };
+  }
+
+  const qAny = quote as any;
+  const activeOption =
+    Array.isArray(quote.options) && quote.options.length > 0
+      ? (quote.activeOptionId
+          ? quote.options.find(o => o.id === quote.activeOptionId)
+          : undefined) || quote.options[0]
+      : undefined;
+  const snapItin = quote.authoritativeSnapshot?.itinerary as any;
+
+  const absorbStringMap = (
+    target: Record<number, string>,
+    sources: Array<Record<number | string, string> | undefined | null>
+  ) => {
+    for (const src of sources) {
+      if (!src || typeof src !== 'object') continue;
+      for (const [k, v] of Object.entries(src)) {
+        const dayNum = Number(k);
+        if (!Number.isInteger(dayNum) || dayNum < 1) continue;
+        if (target[dayNum] !== undefined) continue;
+        if (typeof v === 'string' && v.trim().length > 0) {
+          target[dayNum] = v.trim();
+        }
+      }
+    }
+  };
+
+  absorbStringMap(dayOverviews, [
+    (activeOption as any)?.dayOverviews,
+    quote.dayOverviews,
+    snapItin?.dayOverviews
+  ]);
+  absorbStringMap(dayDescriptions, [
+    (activeOption as any)?.dayDescriptions,
+    quote.dayDescriptions,
+    snapItin?.dayDescriptions
+  ]);
+  absorbStringMap(dayThemes, [
+    (activeOption as any)?.dayThemes,
+    quote.dayThemes,
+    snapItin?.dayThemes
+  ]);
+  absorbStringMap(dayNotes, [
+    (activeOption as any)?.dayNotes,
+    quote.dayNotes,
+    snapItin?.dayNotes
+  ]);
+
+  // Also unify dayOverviews <-> dayDescriptions so dayOverviews always reflects either day-level key
+  const allDayNums = new Set<number>([
+    ...Object.keys(dayOverviews).map(Number),
+    ...Object.keys(dayDescriptions).map(Number),
+    ...Object.keys(dayThemes).map(Number),
+    ...Object.keys(dayNotes).map(Number)
+  ]);
+
+  const rawDaysArray: any[] = Array.isArray(qAny.itineraryDays) && qAny.itineraryDays.length > 0
+    ? qAny.itineraryDays
+    : Array.isArray((activeOption as any)?.itineraryDays) && (activeOption as any).itineraryDays.length > 0
+    ? (activeOption as any).itineraryDays
+    : Array.isArray(snapItin?.itineraryDays) && snapItin.itineraryDays.length > 0
+    ? snapItin.itineraryDays
+    : Array.isArray(qAny.days) && qAny.days.length > 0
+    ? qAny.days
+    : Array.isArray((activeOption as any)?.days) && (activeOption as any).days.length > 0
+    ? (activeOption as any).days
+    : Array.isArray(snapItin?.days) && snapItin.days.length > 0
+    ? snapItin.days
+    : [];
+
+  rawDaysArray.forEach((rawDay: any, idx: number) => {
+    if (!rawDay || typeof rawDay !== 'object') return;
+    const rawNum = Number(rawDay.dayNumber ?? rawDay.day ?? rawDay.dayIndex);
+    const dayNumber = Number.isInteger(rawNum) && rawNum >= 1 ? rawNum : idx + 1;
+    const rawSeq = Number(rawDay.daySequence);
+    const daySequence = Number.isInteger(rawSeq) && rawSeq >= 1 ? rawSeq : idx + 1;
+    const stableId =
+      pickNonEmptyString(rawDay.itineraryDayId, rawDay.dayId, rawDay.id) || `day-${dayNumber}`;
+    const narrativeOverview = pickNonEmptyString(
+      rawDay.dayNarrativeOverview,
+      rawDay.dayOverview,
+      rawDay.narrativeOverview,
+      rawDay.overview,
+      rawDay.description,
+      rawDay.narrative,
+      dayOverviews[dayNumber],
+      dayDescriptions[dayNumber]
+    );
+    const theme = pickNonEmptyString(rawDay.theme, rawDay.dayTheme, rawDay.title, dayThemes[dayNumber]);
+    const notes = pickNonEmptyString(rawDay.notes, rawDay.dayNotes, dayNotes[dayNumber]);
+    const dateVal = pickNonEmptyString(rawDay.date, rawDay.dateString);
+    const hubId = pickNonEmptyString(rawDay.hubId);
+    const hubName = pickNonEmptyString(rawDay.hubName, rawDay.city, rawDay.hub);
+    const destinationName = pickNonEmptyString(rawDay.destinationName, rawDay.destination, quote.destination);
+
+    if (narrativeOverview && !dayOverviews[dayNumber]) dayOverviews[dayNumber] = narrativeOverview;
+    if (narrativeOverview && !dayDescriptions[dayNumber]) dayDescriptions[dayNumber] = narrativeOverview;
+    if (theme && !dayThemes[dayNumber]) dayThemes[dayNumber] = theme;
+    if (notes && !dayNotes[dayNumber]) dayNotes[dayNumber] = notes;
+
+    const entry: QuoteDayEntryInfo = {
+      dayNumber,
+      daySequence,
+      dayId: stableId,
+      date: dateVal,
+      hubId,
+      hubName,
+      destinationName,
+      theme,
+      narrativeOverview,
+      notes
+    };
+    daysById.set(stableId, entry);
+    daysByNumber.set(dayNumber, entry);
+    orderedDays.push(entry);
+    if (dateVal) {
+      const normalizedDate = dateVal.slice(0, 10);
+      const list = daysByDate.get(normalizedDate) || [];
+      list.push(entry);
+      daysByDate.set(normalizedDate, list);
+    }
+    allDayNums.add(dayNumber);
+  });
+
+  Array.from(allDayNums)
+    .sort((a, b) => a - b)
+    .forEach(dayNumber => {
+      const narrativeOverview = pickNonEmptyString(dayOverviews[dayNumber], dayDescriptions[dayNumber]);
+      if (narrativeOverview) {
+        dayOverviews[dayNumber] = narrativeOverview;
+        if (!dayDescriptions[dayNumber]) dayDescriptions[dayNumber] = narrativeOverview;
+      }
+      if (!daysByNumber.has(dayNumber)) {
+        const stableId = `day-${dayNumber}`;
+        const entry: QuoteDayEntryInfo = {
+          dayNumber,
+          daySequence: dayNumber,
+          dayId: stableId,
+          destinationName: quote.destination,
+          theme: dayThemes[dayNumber],
+          narrativeOverview,
+          notes: dayNotes[dayNumber]
+        };
+        daysByNumber.set(dayNumber, entry);
+        if (!daysById.has(stableId)) daysById.set(stableId, entry);
+        orderedDays.push(entry);
+      }
+    });
+
+  orderedDays.sort((a, b) => {
+    const seqA = a.daySequence ?? a.dayNumber ?? Number.MAX_SAFE_INTEGER;
+    const seqB = b.daySequence ?? b.dayNumber ?? Number.MAX_SAFE_INTEGER;
+    if (seqA !== seqB) return seqA - seqB;
+    return (a.dayNumber ?? Number.MAX_SAFE_INTEGER) - (b.dayNumber ?? Number.MAX_SAFE_INTEGER);
+  });
+
+  return { dayOverviews, dayDescriptions, dayThemes, dayNotes, daysById, daysByNumber, daysByDate, orderedDays };
+}
+
+/**
+ * Extracts canonical ordered `ItineraryDayMetadata[]` from a Quotation to persist on Booking.
+ */
+export function extractAuthoritativeItineraryDays(quote?: Partial<Quotation> | null): ItineraryDayMetadata[] {
+  if (!quote) return [];
+  const maps = extractQuoteDayMaps(quote);
+  return maps.orderedDays
+    .filter(d => typeof d.dayNumber === 'number' && d.dayNumber >= 1)
+    .map((d, idx) => ({
+      itineraryDayId: d.dayId || `day-${d.dayNumber}`,
+      dayId: d.dayId || `day-${d.dayNumber}`,
+      dayNumber: d.dayNumber!,
+      daySequence: d.daySequence ?? idx + 1,
+      ...(d.date ? { date: d.date } : {}),
+      ...(d.hubId ? { hubId: d.hubId } : {}),
+      ...(d.hubName ? { hubName: d.hubName } : {}),
+      ...(d.destinationName ? { destinationName: d.destinationName } : {}),
+      ...(d.theme ? { theme: d.theme } : {}),
+      ...(d.narrativeOverview ? { overview: d.narrativeOverview } : {})
+    }));
+}
+
+export interface QuoteDayAssociationResult {
+  reliable: boolean;
+  dayNumber?: number;
+  daySequence?: number;
+  dayId?: string;
+  itineraryDayId?: string;
+  dayTheme?: string;
+  matchedBy?: 'DAY_ID' | 'DAY_NUMBER' | 'EXACT_DAY_DATE' | 'START_DATE_OFFSET';
+  ambiguousReason?: string;
+}
+
+/**
+ * Resolves an activity / service item's authoritative itinerary day in the quotation.
+ * Priority:
+ *  1. Stable explicit dayId / itineraryDayId matching quotation day entries
+ *  2. Explicit positive integer dayNumber
+ *  3. Exact single date match against quotation days[] or deterministic offset from travelStartDate
+ * Never invents Day 1 or falls back to array index when unmappable.
+ */
+export function resolveQuoteDayAssociation(
+  item: Partial<QuoteItem> | Partial<BookingItem> | null | undefined,
+  quote?: Partial<Quotation> | null
+): QuoteDayAssociationResult {
+  if (!item) {
+    return { reliable: false, ambiguousReason: 'Missing service item record.' };
+  }
+  const itemAny = item as any;
+  const cfg = (itemAny.configuration_snapshot || {}) as Record<string, any>;
+  const sel = (itemAny.selected_options || itemAny.selectedOptions || {}) as Record<string, any>;
+  const meta = (itemAny.metadata || {}) as Record<string, any>;
+  const dayMaps = extractQuoteDayMaps(quote);
+
+  // 1. Stable itinerary day ID
+  const explicitDayId = pickNonEmptyString(
+    itemAny.dayId,
+    itemAny.itineraryDayId,
+    meta.dayId,
+    meta.itineraryDayId,
+    cfg.dayId,
+    cfg.itineraryDayId,
+    sel.dayId,
+    sel.itineraryDayId
+  );
+  if (explicitDayId) {
+    const byId = dayMaps.daysById.get(explicitDayId);
+    if (byId) {
+      return {
+        reliable: true,
+        dayNumber: byId.dayNumber,
+        daySequence: byId.daySequence ?? byId.dayNumber,
+        dayId: byId.dayId,
+        itineraryDayId: byId.dayId,
+        dayTheme: byId.theme || (byId.dayNumber ? dayMaps.dayThemes[byId.dayNumber] : undefined),
+        matchedBy: 'DAY_ID'
+      };
+    }
+    const idMatch = explicitDayId.match(/^day[-_]?(\d+)$/i);
+    if (idMatch) {
+      const parsedNum = Number(idMatch[1]);
+      if (Number.isInteger(parsedNum) && parsedNum >= 1) {
+        const byNum = dayMaps.daysByNumber.get(parsedNum);
+        return {
+          reliable: true,
+          dayNumber: parsedNum,
+          daySequence: byNum?.daySequence ?? parsedNum,
+          dayId: explicitDayId,
+          itineraryDayId: explicitDayId,
+          dayTheme: byNum?.theme || dayMaps.dayThemes[parsedNum],
+          matchedBy: 'DAY_ID'
+        };
+      }
+    }
+  }
+
+  // 2. Explicit dayNumber
+  const rawDayNum =
+    itemAny.dayNumber ?? meta.dayNumber ?? cfg.dayNumber ?? sel.dayNumber;
+  if (rawDayNum !== undefined && rawDayNum !== null && String(rawDayNum).trim() !== '') {
+    const parsedNum = Number(rawDayNum);
+    if (Number.isInteger(parsedNum) && parsedNum >= 1) {
+      const byNum = dayMaps.daysByNumber.get(parsedNum);
+      const stableId = byNum?.dayId || explicitDayId || `day-${parsedNum}`;
+      return {
+        reliable: true,
+        dayNumber: parsedNum,
+        daySequence: byNum?.daySequence ?? (typeof itemAny.daySequence === 'number' && itemAny.daySequence >= 1 ? itemAny.daySequence : parsedNum),
+        dayId: stableId,
+        itineraryDayId: stableId,
+        dayTheme: byNum?.theme || dayMaps.dayThemes[parsedNum],
+        matchedBy: 'DAY_NUMBER'
+      };
+    }
+  }
+
+  // 3. Unambiguous calendar date match against quote days[] or travelStartDate
+  const itemDate = pickNonEmptyString(
+    itemAny.serviceDate,
+    itemAny.travelDate,
+    itemAny.checkInDate,
+    itemAny.manualHotelDetails?.checkInDate
+  );
+  if (itemDate) {
+    const normalizedDate = itemDate.slice(0, 10);
+    const exactDateMatches = dayMaps.daysByDate.get(normalizedDate);
+    if (exactDateMatches && exactDateMatches.length === 1) {
+      const entry = exactDateMatches[0];
+      return {
+        reliable: true,
+        dayNumber: entry.dayNumber,
+        daySequence: entry.daySequence ?? entry.dayNumber,
+        dayId: entry.dayId,
+        itineraryDayId: entry.dayId,
+        dayTheme: entry.theme,
+        matchedBy: 'EXACT_DAY_DATE'
+      };
+    }
+    if (exactDateMatches && exactDateMatches.length > 1) {
+      return {
+        reliable: false,
+        ambiguousReason: `Multiple quotation itinerary days match service date ${normalizedDate}. Admin review required to assign the correct day narrative.`
+      };
+    }
+
+    const startDate = quote?.travelStartDate;
+    const offset = computeIsoDayOffset(startDate, normalizedDate);
+    if (offset !== null) {
+      const endOffset = quote?.travelEndDate ? computeIsoDayOffset(startDate, quote.travelEndDate) : null;
+      const maxAllowedOffset = endOffset !== null && endOffset >= 0 ? endOffset + 1 : 60;
+      if (offset >= 0 && offset <= maxAllowedOffset) {
+        const dayNum = offset + 1;
+        const byNum = dayMaps.daysByNumber.get(dayNum);
+        const stableId = byNum?.dayId || `day-${dayNum}`;
+        return {
+          reliable: true,
+          dayNumber: dayNum,
+          daySequence: byNum?.daySequence ?? dayNum,
+          dayId: stableId,
+          itineraryDayId: stableId,
+          dayTheme: byNum?.theme || dayMaps.dayThemes[dayNum],
+          matchedBy: 'START_DATE_OFFSET'
+        };
+      }
+      return {
+        reliable: false,
+        ambiguousReason: `Service date (${normalizedDate}) falls outside quotation itinerary dates (${startDate || 'unset'} to ${quote?.travelEndDate || 'unset'}). Admin review required.`
+      };
+    }
+  }
+
+  return {
+    reliable: false,
+    ambiguousReason:
+      'Original itinerary day association could not be reliably established (missing dayId, dayNumber, or valid service date within quotation range). Admin review required.'
+  };
+}
+
+export interface QuoteItemDaySequenceInfo {
+  reliable: boolean;
+  dayNumber?: number;
+  daySequence?: number;
+  itineraryDayId?: string;
+  dayItemSequence?: number;
+  quotationSequence?: number;
+  ambiguousReason?: string;
+}
+
+/**
+ * Computes authoritative day-wise ordering (`daySequence`, `dayItemSequence`, and global day-wise
+ * `quotationSequence`) for every item in a Quotation directly from the quotation's day structure
+ * and exact within-day item sequence.
+ * - Day 1 items appear in exact original quotation order (dayItemSequence 1, 2, 3...)
+ * - Followed by Day 2 items (dayItemSequence 1, 2, 3...), Day 3..., etc.
+ * - Unassigned items (where day cannot be reliably determined) are NEVER guessed into Day 1;
+ *   they are marked `reliable: false` with an `ambiguousReason`.
+ */
+export function computeQuoteDayItemSequenceMap(
+  quote?: Partial<Quotation> | null
+): {
+  byItemId: Map<string, QuoteItemDaySequenceInfo>;
+  byIndex: QuoteItemDaySequenceInfo[];
+} {
+  const byItemId = new Map<string, QuoteItemDaySequenceInfo>();
+  const byIndex: QuoteItemDaySequenceInfo[] = [];
+
+  const quoteItems = Array.isArray(quote?.items) ? quote!.items : [];
+  if (quoteItems.length === 0) {
+    return { byItemId, byIndex };
+  }
+
+  type WorkingEntry = {
+    idx: number;
+    item: QuoteItem;
+    assoc: QuoteDayAssociationResult;
+    daySeq: number | null;
+    explicitWithinDay: number | null;
+    explicitGlobalSeq: number | null;
+  };
+
+  const entries: WorkingEntry[] = quoteItems.map((item, idx) => {
+    const assoc = resolveQuoteDayAssociation(item, quote);
+    const daySeq =
+      assoc.reliable
+        ? (typeof item.daySequence === 'number' && Number.isFinite(item.daySequence) && item.daySequence >= 1
+            ? Math.floor(item.daySequence)
+            : assoc.daySequence ?? assoc.dayNumber ?? null)
+        : null;
+    const explicitWithinDay =
+      typeof item.dayItemSequence === 'number' && Number.isFinite(item.dayItemSequence) && item.dayItemSequence >= 1
+        ? Math.floor(item.dayItemSequence)
+        : null;
+    const explicitGlobalSeq =
+      typeof item.quotationSequence === 'number' && Number.isFinite(item.quotationSequence) && item.quotationSequence >= 1
+        ? Math.floor(item.quotationSequence)
+        : null;
+    return { idx, item, assoc, daySeq, explicitWithinDay, explicitGlobalSeq };
+  });
+
+  // Sort day-wise: Day 1 -> Day 2 -> Day 3 ...; within each day preserve explicit dayItemSequence -> quotationSequence -> original array order
+  const ordered = [...entries].sort((a, b) => {
+    const dA = a.daySeq ?? Number.MAX_SAFE_INTEGER;
+    const dB = b.daySeq ?? Number.MAX_SAFE_INTEGER;
+    if (dA !== dB) return dA - dB;
+    const wA = a.explicitWithinDay ?? a.explicitGlobalSeq ?? Number.MAX_SAFE_INTEGER;
+    const wB = b.explicitWithinDay ?? b.explicitGlobalSeq ?? Number.MAX_SAFE_INTEGER;
+    if (wA !== wB) return wA - wB;
+    return a.idx - b.idx;
+  });
+
+  const perDayCounter = new Map<number, number>();
+  let globalCounter = 0;
+
+  for (const entry of ordered) {
+    if (entry.assoc.reliable && entry.daySeq !== null) {
+      const nextWithin = (perDayCounter.get(entry.daySeq) || 0) + 1;
+      perDayCounter.set(entry.daySeq, nextWithin);
+      globalCounter += 1;
+
+      const info: QuoteItemDaySequenceInfo = {
+        reliable: true,
+        dayNumber: entry.assoc.dayNumber ?? entry.daySeq,
+        daySequence: entry.daySeq,
+        itineraryDayId: entry.assoc.itineraryDayId || entry.assoc.dayId || `day-${entry.assoc.dayNumber ?? entry.daySeq}`,
+        dayItemSequence: nextWithin,
+        quotationSequence: globalCounter
+      };
+      byIndex[entry.idx] = info;
+      if (entry.item.id) byItemId.set(entry.item.id, info);
+      if (entry.item.quotationItemId) byItemId.set(entry.item.quotationItemId, info);
+    } else {
+      const info: QuoteItemDaySequenceInfo = {
+        reliable: false,
+        ambiguousReason: entry.assoc.ambiguousReason || 'Itinerary day mapping missing in quotation.'
+      };
+      byIndex[entry.idx] = info;
+      if (entry.item.id) byItemId.set(entry.item.id, info);
+      if (entry.item.quotationItemId) byItemId.set(entry.item.quotationItemId, info);
+    }
+  }
+
+  return { byItemId, byIndex };
+}
+
+/**
+ * Extracts ONLY the individual itinerary day's Narrative & Overview from the quotation.
+ * CRITICAL RULES:
+ *  - NEVER reads Journey-level quote.itineraryOverview or quote.narrative.
+ *  - NEVER falls back to another day or Journey text when the matched day's narrative is empty.
+ *  - Returns undefined when the matched day has an empty narrative or when day association is unreliable.
+ */
+export function extractQuoteDayNarrativeAndOverview(
+  quote: Partial<Quotation> | null | undefined,
+  association: QuoteDayAssociationResult,
+  item?: Partial<QuoteItem> | Partial<BookingItem> | null
+): string | undefined {
+  if (!association.reliable) return undefined;
+
+  const dayMaps = extractQuoteDayMaps(quote);
+
+  // 1. Direct lookup by stable dayId
+  if (association.dayId) {
+    const byId = dayMaps.daysById.get(association.dayId);
+    if (byId?.narrativeOverview && byId.narrativeOverview.trim().length > 0) {
+      return byId.narrativeOverview.trim();
+    }
+  }
+
+  // 2. Direct lookup by authoritative dayNumber
+  if (association.dayNumber !== undefined) {
+    const direct = pickNonEmptyString(
+      dayMaps.dayOverviews[association.dayNumber],
+      dayMaps.dayDescriptions[association.dayNumber],
+      dayMaps.daysByNumber.get(association.dayNumber)?.narrativeOverview
+    );
+    if (direct) return direct;
+  }
+
+  // 3. Explicit day-level snapshot carried on the item itself (guarding against Journey-level text)
+  const itemDaySnap = pickNonEmptyString((item as any)?.dayNarrativeOverview);
+  if (itemDaySnap) {
+    const journeyText = extractQuoteNarrativeAndOverview(quote);
+    if (!journeyText || formatRichContentForDisplay(itemDaySnap) !== formatRichContentForDisplay(journeyText)) {
+      return itemDaySnap;
+    }
+  }
+
+  // Empty day-wise narrative MUST stay empty — NEVER fall back to Journey Narrative.
+  return undefined;
+}
+
+export function buildBookingItemFromQuoteItem(params: {
+  item: QuoteItem;
+  quote: Quotation;
+  masterProduct?: Product | null;
+  masterHotel?: Hotel | null;
+  finalSellingPrice: number;
+  netCost: number;
+  quotationSequence?: number;
+  daySequence?: number;
+  dayItemSequence?: number;
+  originalNetCurrency?: CurrencyCode;
+}): BookingItem {
+  const { item, quote, masterProduct, masterHotel, finalSellingPrice, netCost } = params;
+  const itemAny = item as any;
+  const cfg = (item.configuration_snapshot || {}) as Record<string, any>;
+  const selOpts = (item.selected_options || {}) as Record<string, any>;
+  const contentSnap = (item.contentSnapshot || {}) as Record<string, any>;
+  const hotelIdRef = itemAny.hotelId || (item.product as any)?.hotelId;
+  const isHotelItem = Boolean(itemAny.isHotel || itemAny.isManualHotel || item.product?.isManualHotel || masterHotel);
+
+  const stableItemId =
+    item.id || `bitem-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`;
+
+  const quoteSeqLookup =
+    params.daySequence !== undefined && params.dayItemSequence !== undefined && params.quotationSequence !== undefined
+      ? undefined
+      : computeQuoteDayItemSequenceMap(quote);
+  const seqFromQuote = quoteSeqLookup
+    ? (item.id ? quoteSeqLookup.byItemId.get(item.id) : undefined) ||
+      (item.quotationItemId ? quoteSeqLookup.byItemId.get(item.quotationItemId) : undefined)
+    : undefined;
+
+  const resolvedQuotationSequence: number | undefined = (() => {
+    if (typeof params.quotationSequence === 'number' && Number.isFinite(params.quotationSequence) && params.quotationSequence >= 1) {
+      return Math.floor(params.quotationSequence);
+    }
+    if (seqFromQuote?.reliable && seqFromQuote.quotationSequence !== undefined) {
+      return seqFromQuote.quotationSequence;
+    }
+    if (typeof item.quotationSequence === 'number' && Number.isFinite(item.quotationSequence) && item.quotationSequence >= 1) {
+      return Math.floor(item.quotationSequence);
+    }
+    const idxInQuote = Array.isArray(quote.items) ? quote.items.findIndex(qi => qi.id && qi.id === item.id) : -1;
+    return idxInQuote >= 0 ? idxInQuote + 1 : undefined;
+  })();
+
+  const resolvedDaySequence: number | undefined = (() => {
+    if (typeof params.daySequence === 'number' && Number.isFinite(params.daySequence) && params.daySequence >= 1) {
+      return Math.floor(params.daySequence);
+    }
+    if (seqFromQuote?.reliable && seqFromQuote.daySequence !== undefined) {
+      return seqFromQuote.daySequence;
+    }
+    if (typeof item.daySequence === 'number' && Number.isFinite(item.daySequence) && item.daySequence >= 1) {
+      return Math.floor(item.daySequence);
+    }
+    return undefined;
+  })();
+
+  const resolvedDayItemSequence: number | undefined = (() => {
+    if (typeof params.dayItemSequence === 'number' && Number.isFinite(params.dayItemSequence) && params.dayItemSequence >= 1) {
+      return Math.floor(params.dayItemSequence);
+    }
+    if (seqFromQuote?.reliable && seqFromQuote.dayItemSequence !== undefined) {
+      return seqFromQuote.dayItemSequence;
+    }
+    if (typeof item.dayItemSequence === 'number' && Number.isFinite(item.dayItemSequence) && item.dayItemSequence >= 1) {
+      return Math.floor(item.dayItemSequence);
+    }
+    return undefined;
+  })();
+
+  const resolvedQuoteVersionNum = Number(quote.snapshotVersion || quote.versionNumber || quote.latestVersion || quote.version || 1);
+  const resolvedQuotationVersionId =
+    quote.latestVersionId ||
+    (quote.id ? `${quote.id}-v${resolvedQuoteVersionNum}` : undefined);
+
+  const resolvedCat = resolveAuthoritativeCategory(
+    {
+      id: stableItemId,
+      productId: item.product?.id || item.productId || '',
+      productName: item.product?.name || item.customTitle || item.title || item.productName || '',
+      category: item.product?.category || item.category || item.product?.productType,
+      productType: item.product?.productType,
+      hotelId: hotelIdRef,
+      isHotel: isHotelItem,
+      travelDate: item.travelDate || quote.travelStartDate || '',
+      adults: item.pax?.adults ?? 1,
+      children: item.pax?.children ?? 0,
+      infants: item.pax?.infants ?? 0,
+      totalPax: (item.pax?.adults ?? 1) + (item.pax?.children ?? 0) + (item.pax?.infants ?? 0),
+      unitSellingPrice: finalSellingPrice,
+      totalPrice: finalSellingPrice,
+      currency: quote.currency || 'USD',
+      supplierStatus: 'PENDING_DISPATCH'
+    } as BookingItem,
+    masterProduct || item.product || null,
+    masterHotel || null,
+    { respectConfirmedSnapshot: false }
+  );
+
+  // Separate Description vs Narrative vs Overview — strictly per-activity, never truncated or fabricated
+  const descSnap = pickNonEmptyString(
+    contentSnap.description,
+    cfg.serviceDescription,
+    cfg.description,
+    masterProduct?.longDescription,
+    masterProduct?.description,
+    item.product?.longDescription,
+    item.product?.description,
+    masterHotel?.description
+  );
+
+  const narrativeSnap = pickNonEmptyString(
+    itemAny.serviceNarrative,
+    itemAny.narrative,
+    contentSnap.narrative,
+    cfg.serviceNarrative,
+    cfg.narrative,
+    masterProduct?.narrative,
+    item.product?.narrative,
+    masterHotel?.narrative
+  );
+
+  const overviewSnap = pickNonEmptyString(
+    itemAny.serviceOverview,
+    itemAny.overview,
+    contentSnap.overview,
+    contentSnap.overviewSpecifications,
+    contentSnap.shortDescription,
+    cfg.serviceOverview,
+    cfg.overview,
+    masterProduct?.overview,
+    masterProduct?.shortDescription,
+    masterProduct?.summary,
+    item.product?.overview,
+    item.product?.shortDescription,
+    masterHotel?.overview,
+    masterHotel?.shortDescription
+  );
+
+  // Authoritative Day-wise Narrative & Overview ONLY (NEVER Journey-level itineraryOverview)
+  const dayAssociation = resolveQuoteDayAssociation(item, quote);
+  const dayNarrativeOverview = extractQuoteDayNarrativeAndOverview(quote, dayAssociation, item);
+  const quotationNarrativeOverview = dayNarrativeOverview;
+
+  // Exact Ticket Tier preservation (never default to Tier 1)
+  const ticketTierId = pickNonEmptyString(
+    item.ticketTierId,
+    (item.calculation as any)?.selectedTicketTierId,
+    selOpts.ticketTierId,
+    cfg.ticketTierId,
+    item.metadata?.ticketTierId
+  );
+  const ticketTierName = pickNonEmptyString(
+    item.ticketTierName,
+    (item.calculation as any)?.selectedTicketTierName,
+    selOpts.ticketTierName,
+    cfg.ticketTierName,
+    item.metadata?.ticketTierName
+  );
+  const ticketTierDescription = pickNonEmptyString(
+    item.ticketTierDescription,
+    (item.calculation as any)?.selectedTicketTierDescription,
+    selOpts.ticketTierDescription,
+    cfg.ticketTierDescription
+  );
+
+  // Exact Vehicle fields ONLY if explicitly present on quote item / transport product (never infer from pax)
+  const isTransport = isTransportServiceCategory({
+    category: resolvedCat.sourceCategoryLabel || item.product?.category || item.category,
+    productType: item.product?.productType,
+    service_type: item.service_type,
+    categoryId: resolvedCat.categoryId
+  } as BookingItem) || resolvedCat.categoryId === 'TRANSFER';
+
+  const vehicleType = isTransport
+    ? pickNonEmptyString(
+        itemAny.vehicleType,
+        item.vehicleTypeSnapshot,
+        itemAny.transferDetails?.vehicleType,
+        cfg.vehicleType,
+        selOpts.vehicleType,
+        masterProduct?.vehicleConfig?.vehicleType,
+        masterProduct?.vehicleTypeSnapshot
+      )
+    : undefined;
+  const vehicleCategory = isTransport
+    ? pickNonEmptyString(itemAny.vehicleCategory, cfg.vehicleCategory, selOpts.vehicleCategory)
+    : undefined;
+  const vehicleSeaterCapacity = isTransport
+    ? (itemAny.vehicleSeaterCapacity ?? item.vehicleCapacitySnapshot ?? cfg.vehicleSeaterCapacity ?? masterProduct?.vehicleConfig?.maxSeats)
+    : undefined;
+  const vehicleCount = isTransport
+    ? (itemAny.vehicleCount ?? cfg.vehicleCount ?? selOpts.vehicleCount)
+    : undefined;
+  const luggageCapacity = isTransport
+    ? pickNonEmptyString(itemAny.luggageCapacity, cfg.luggageCapacity, selOpts.luggageCapacity)
+    : undefined;
+
+  const destination = pickNonEmptyString(
+    item.product?.destinationName,
+    item.product?.destination,
+    quote.destination
+  );
+  const cityHub = pickNonEmptyString(
+    itemAny.hubName,
+    item.product?.city,
+    masterProduct?.city,
+    itemAny.manualHotelDetails?.cityHub,
+    destination
+  );
+
+  const selectedAddonNames = Array.isArray(item.selectedAddonIds) && item.selectedAddonIds.length > 0
+    ? item.selectedAddonIds.map(
+        aid => masterProduct?.addons?.find(a => a.id === aid)?.name || item.product?.addons?.find(a => a.id === aid)?.name || aid
+      )
+    : [];
+
+  const inclusionsList =
+    contentSnap.inclusions?.length
+      ? contentSnap.inclusions
+      : masterProduct?.inclusions?.length
+      ? masterProduct.inclusions
+      : item.product?.inclusions;
+  const exclusionsList =
+    contentSnap.exclusions?.length
+      ? contentSnap.exclusions
+      : masterProduct?.exclusions?.length
+      ? masterProduct.exclusions
+      : item.product?.exclusions;
+
+  const serviceDateVal =
+    pickNonEmptyString(item.travelDate, item.checkInDate, itemAny.manualHotelDetails?.checkInDate, quote.travelStartDate) ||
+    new Date().toISOString().split('T')[0];
+
+  const startTimeVal = pickNonEmptyString(item.serviceTime, cfg.startTime, cfg.serviceTime, selOpts.serviceTime);
+  const reportingTimeVal = pickNonEmptyString(itemAny.reportingTime, cfg.reportingTime, selOpts.reportingTime);
+  const meetingPointVal = pickNonEmptyString(
+    itemAny.meetingPoint,
+    cfg.meetingPoint,
+    selOpts.meetingPoint,
+    masterProduct?.meetingPoint,
+    item.product?.meetingPoint
+  );
+  const pickupLocationVal = pickNonEmptyString(
+    itemAny.pickupLocation,
+    itemAny.transferDetails?.pickupLocation,
+    cfg.pickupLocation,
+    cfg.pickupPoint,
+    selOpts.pickupLocation,
+    masterProduct?.pickupPoint,
+    masterProduct?.pickupInformation
+  );
+  const dropoffLocationVal = pickNonEmptyString(
+    itemAny.dropoffLocation,
+    itemAny.transferDetails?.dropoffLocation,
+    cfg.dropoffLocation,
+    cfg.dropoffPoint,
+    selOpts.dropoffLocation,
+    masterProduct?.dropoffLocation,
+    masterProduct?.dropoffPoint
+  );
+  const operationalInstructionsVal = pickNonEmptyString(
+    itemAny.operationalInstructions,
+    item.notes,
+    cfg.importantInstructions,
+    selOpts.operationalInstructions,
+    masterProduct?.importantInformation?.join('\n')
+  );
+
+  const adults = item.pax?.adults ?? 1;
+  const children = item.pax?.children ?? 0;
+  const infants = item.pax?.infants ?? 0;
+
+  const quoteCurrency = (quote.currency || 'USD') as CurrencyCode;
+  const resolvedOriginalNetCurrency = (
+    params.originalNetCurrency ||
+    itemAny.supplierCurrency ||
+    (item.calculation as any)?.netCurrency ||
+    (item.pricing_snapshot as any)?.sourceCurrency ||
+    quoteCurrency
+  ) as CurrencyCode;
+
+  return {
+    id: stableItemId,
+    serviceItemId: stableItemId,
+    productId: item.product?.id || item.productId || 'prod-custom',
+    productName: item.customTitle || item.title || item.product?.name || item.productName || 'Custom Travel Service',
+    productSku: item.product?.sku || 'SKU-CUSTOM',
+    destination: destination || 'Destination',
+    destinationName: destination || 'Destination',
+    hub: cityHub,
+    cityHub,
+    city: cityHub || 'City',
+    category: resolvedCat.categoryLabel || resolvedCat.sourceCategoryLabel || item.product?.category || item.product?.productType || 'Activity',
+    categoryId: resolvedCat.categoryId,
+    ...(resolvedCat.productCategoryEnum ? { productCategoryEnum: resolvedCat.productCategoryEnum } : {}),
+    sourceCategoryLabel: resolvedCat.sourceCategoryLabel,
+    categorySnapshotLocked: true,
+    ...(resolvedQuotationSequence !== undefined ? { quotationSequence: resolvedQuotationSequence } : {}),
+    ...(quote.id ? { sourceQuoteId: quote.id, quotationId: quote.id } : {}),
+    ...(resolvedQuotationVersionId ? { quotationVersionId: resolvedQuotationVersionId } : {}),
+    sourceQuoteVersion: resolvedQuoteVersionNum,
+    sourceQuoteItemId: item.quotationItemId || item.id || stableItemId,
+    quotationItemId: item.quotationItemId || item.id || stableItemId,
+    productType: item.product?.productType,
+    service_type: itemAny.service_type,
+    itemType: itemAny.itemType,
+    hotelId: hotelIdRef,
+    isHotel: isHotelItem,
+    isManualHotel: Boolean(itemAny.isManualHotel || item.product?.isManualHotel),
+    manualHotelDetails: itemAny.manualHotelDetails,
+    accommodationType: itemAny.accommodationType || item.product?.accommodationType,
+    travelDate: serviceDateVal,
+    serviceDate: serviceDateVal,
+    ...(startTimeVal ? { serviceTime: startTimeVal, startTime: startTimeVal } : {}),
+    ...(reportingTimeVal ? { reportingTime: reportingTimeVal } : {}),
+    ...(meetingPointVal ? { meetingPoint: meetingPointVal } : {}),
+    ...(pickupLocationVal ? { pickupLocation: pickupLocationVal } : {}),
+    ...(dropoffLocationVal ? { dropoffLocation: dropoffLocationVal } : {}),
+    ...(vehicleType ? { vehicleType } : {}),
+    ...(vehicleCategory ? { vehicleCategory } : {}),
+    ...(vehicleSeaterCapacity !== undefined ? { vehicleSeaterCapacity } : {}),
+    ...(vehicleCount !== undefined ? { vehicleCount } : {}),
+    ...(luggageCapacity ? { luggageCapacity } : {}),
+    ...(ticketTierId ? { ticketTierId } : {}),
+    ...(ticketTierName ? { ticketTierName } : {}),
+    ...(ticketTierDescription ? { ticketTierDescription } : {}),
+    adults,
+    children,
+    infants,
+    totalPax: adults + children + infants,
+    selectedAddonNames,
+    ...(item.selected_options ? { selected_options: item.selected_options, selectedOptions: item.selected_options } : {}),
+    ...(item.configuration_snapshot ? { configuration_snapshot: item.configuration_snapshot } : {}),
+    ...(item.pricing_snapshot ? { pricing_snapshot: item.pricing_snapshot } : {}),
+    ...(item.railJourneyDetails ? { routeDetails: `${item.railJourneyDetails.originStationName} -> ${item.railJourneyDetails.destinationStationName}` } : {}),
+    unitNetPrice: netCost,
+    netPrice: netCost > 0 ? netCost : undefined,
+    ...(netCost > 0 ? { originalNetPrice: netCost, originalNetCurrency: resolvedOriginalNetCurrency } : {}),
+    supplierCurrency: resolvedOriginalNetCurrency,
+    unitSellingPrice: finalSellingPrice,
+    sellingPrice: roundCurrency(finalSellingPrice),
+    totalPrice: finalSellingPrice,
+    currency: quoteCurrency,
+    supplierStatus: 'PENDING_DISPATCH',
+    ...(item.notes ? { supplierNotes: item.notes } : {}),
+    ...(operationalInstructionsVal ? { operationalInstructions: operationalInstructionsVal } : {}),
+    ...(descSnap ? { serviceDescription: descSnap } : {}),
+    ...(narrativeSnap ? { serviceNarrative: narrativeSnap } : {}),
+    ...(overviewSnap ? { serviceOverview: overviewSnap } : {}),
+    ...(dayAssociation.reliable && dayAssociation.dayNumber !== undefined
+      ? {
+          dayNumber: dayAssociation.dayNumber,
+          daySequence: resolvedDaySequence ?? dayAssociation.daySequence ?? dayAssociation.dayNumber
+        }
+      : {}),
+    ...(dayAssociation.reliable && resolvedDayItemSequence !== undefined
+      ? { dayItemSequence: resolvedDayItemSequence }
+      : {}),
+    ...(dayAssociation.reliable && dayAssociation.dayId
+      ? { dayId: dayAssociation.dayId, itineraryDayId: dayAssociation.itineraryDayId || dayAssociation.dayId }
+      : {}),
+    ...(dayAssociation.reliable && dayAssociation.dayTheme
+      ? { dayTheme: dayAssociation.dayTheme }
+      : {}),
+    ...(dayNarrativeOverview ? { dayNarrativeOverview } : {}),
+    ...(quotationNarrativeOverview ? { quotationNarrativeOverview } : {}),
+    ...(!dayAssociation.reliable
+      ? {
+          narrativeReviewRequired: true,
+          narrativeReviewReason: dayAssociation.ambiguousReason,
+          sequenceReviewRequired: true,
+          sequenceReviewReason: dayAssociation.ambiguousReason
+        }
+      : {}),
+    ...(inclusionsList?.length ? { inclusions: inclusionsList } : {}),
+    ...(exclusionsList?.length ? { exclusions: exclusionsList } : {}),
+    ...(item.visaSnapshot ? { visaSnapshot: item.visaSnapshot } : {}),
+    ...(item.contentSnapshot ? { contentSnapshot: item.contentSnapshot } : {}),
+    ...(quote.authoritativeSnapshot?.snapshotId
+      ? { pricingSnapshotId: quote.authoritativeSnapshot.snapshotId }
+      : {}),
+    ...(quote.authoritativeSnapshot?.versionNumber
+      ? { pricingSnapshotVersion: quote.authoritativeSnapshot.versionNumber }
+      : {})
+  };
+}
+
+/**
+ * Safely backfills missing Narrative & Overview and operational specifications on existing Bookings
+ * strictly from their linked confirmed quotation, NEVER overwriting already populated or
+ * manually edited booking fields and NEVER mutating historical pricing or snapshots.
+ */
+export function syncMissingServiceContentFromQuotation(
+  booking: Booking,
+  quote: Quotation | null | undefined,
+  products: Product[] = [],
+  hotels: Hotel[] = []
+): {
+  changed: boolean;
+  updatedBooking: Booking;
+  backfilledFieldsCount: number;
+  flaggedForReviewCount: number;
+} {
+  if (!booking || !quote) {
+    return { changed: false, updatedBooking: booking, backfilledFieldsCount: 0, flaggedForReviewCount: 0 };
+  }
+
+  let changed = false;
+  let backfilledFieldsCount = 0;
+  let flaggedForReviewCount = 0;
+  const productMap = new Map<string, Product>();
+  products.forEach(p => { if (p?.id) productMap.set(p.id, p); });
+  const hotelMap = new Map<string, Hotel>();
+  hotels.forEach(h => { if (h?.id) hotelMap.set(h.id, h); });
+
+  const quoteOverview = extractQuoteNarrativeAndOverview(quote);
+  const quoteDayMaps = extractQuoteDayMaps(quote);
+  const quoteItineraryDays = extractAuthoritativeItineraryDays(quote);
+  const quoteSeqResult = computeQuoteDayItemSequenceMap(quote);
+
+  let nextItineraryOverview = booking.itineraryOverview;
+  let nextBookingNarrative = booking.bookingNarrative;
+  let nextDayOverviews = booking.dayOverviews ? { ...booking.dayOverviews } : undefined;
+  let nextDayDescriptions = booking.dayDescriptions ? { ...booking.dayDescriptions } : undefined;
+  let nextDayThemes = booking.dayThemes ? { ...booking.dayThemes } : undefined;
+  let nextDayNotes = booking.dayNotes ? { ...booking.dayNotes } : undefined;
+  let nextItineraryDays = Array.isArray(booking.itineraryDays) && booking.itineraryDays.length > 0
+    ? booking.itineraryDays
+    : undefined;
+
+  if (!nextItineraryDays && quoteItineraryDays.length > 0) {
+    nextItineraryDays = quoteItineraryDays;
+    changed = true;
+    backfilledFieldsCount++;
+  }
+
+  if (!pickNonEmptyString(nextItineraryOverview) && quoteOverview) {
+    nextItineraryOverview = quoteOverview;
+    changed = true;
+    backfilledFieldsCount++;
+  }
+  if (!pickNonEmptyString(nextBookingNarrative) && quoteOverview) {
+    nextBookingNarrative = quoteOverview;
+    changed = true;
+    backfilledFieldsCount++;
+  }
+
+  const mergeMissingDayMap = (
+    existingMap: Record<number, string> | undefined,
+    sourceMap: Record<number, string>
+  ): Record<number, string> | undefined => {
+    const sourceEntries = Object.entries(sourceMap);
+    if (sourceEntries.length === 0) return existingMap;
+    const merged: Record<number, string> = { ...(existingMap || {}) };
+    let localChanged = false;
+    for (const [k, v] of sourceEntries) {
+      const dayNum = Number(k);
+      if (!Number.isInteger(dayNum) || dayNum < 1) continue;
+      if (!pickNonEmptyString(merged[dayNum]) && pickNonEmptyString(v)) {
+        merged[dayNum] = v.trim();
+        localChanged = true;
+        backfilledFieldsCount++;
+      }
+    }
+    if (localChanged) {
+      changed = true;
+      return merged;
+    }
+    return existingMap;
+  };
+
+  nextDayOverviews = mergeMissingDayMap(nextDayOverviews, quoteDayMaps.dayOverviews);
+  nextDayDescriptions = mergeMissingDayMap(nextDayDescriptions, quoteDayMaps.dayDescriptions);
+  nextDayThemes = mergeMissingDayMap(nextDayThemes, quoteDayMaps.dayThemes);
+  nextDayNotes = mergeMissingDayMap(nextDayNotes, quoteDayMaps.dayNotes);
+
+  // Set of known Journey-level narrative texts to detect & repair legacy Journey leaks on Service Items
+  const journeyTextsNormalized = new Set(
+    [quoteOverview, booking.itineraryOverview, booking.bookingNarrative]
+      .filter((s): s is string => typeof s === 'string' && s.trim().length > 0)
+      .map(s => formatRichContentForDisplay(s))
+  );
+
+  const quoteItems = Array.isArray(quote.items) ? quote.items : [];
+  // Count occurrences per productId and (productId + date/day) so fallback matching NEVER guesses across ambiguous duplicates
+  const quoteProductCounts = new Map<string, number>();
+  const quoteProductDateCounts = new Map<string, number>();
+  quoteItems.forEach(qi => {
+    const pid = qi.product?.id || qi.productId || '';
+    if (pid) {
+      quoteProductCounts.set(pid, (quoteProductCounts.get(pid) || 0) + 1);
+      const qDate = (qi.travelDate || qi.checkInDate || '').slice(0, 10);
+      if (qDate) {
+        const key = `${pid}__${qDate}`;
+        quoteProductDateCounts.set(key, (quoteProductDateCounts.get(key) || 0) + 1);
+      }
+    }
+  });
+  const bookingProductCounts = new Map<string, number>();
+  const bookingProductDateCounts = new Map<string, number>();
+  (booking.items || []).forEach(bi => {
+    if (bi.productId) {
+      bookingProductCounts.set(bi.productId, (bookingProductCounts.get(bi.productId) || 0) + 1);
+      const bDate = (bi.serviceDate || bi.travelDate || '').slice(0, 10);
+      if (bDate) {
+        const key = `${bi.productId}__${bDate}`;
+        bookingProductDateCounts.set(key, (bookingProductDateCounts.get(key) || 0) + 1);
+      }
+    }
+  });
+
+  const nextItemsRaw = (booking.items || []).map(existingItem => {
+    // 1. Exact stable ID match first (authoritative per-activity isolation)
+    const refIds = new Set(
+      [existingItem.quotationItemId, existingItem.sourceQuoteItemId, existingItem.id].filter(
+        (v): v is string => typeof v === 'string' && v.trim().length > 0
+      )
+    );
+    let matchedQuoteItem = quoteItems.find(
+      qi => (qi.id && refIds.has(qi.id)) || (qi.quotationItemId && refIds.has(qi.quotationItemId))
+    );
+
+    // 2. Unique (productId + exact serviceDate) match ONLY when unique on both sides (safe for repeated products on different days)
+    if (!matchedQuoteItem && existingItem.productId) {
+      const bDate = (existingItem.serviceDate || existingItem.travelDate || '').slice(0, 10);
+      if (bDate) {
+        const key = `${existingItem.productId}__${bDate}`;
+        if (quoteProductDateCounts.get(key) === 1 && bookingProductDateCounts.get(key) === 1) {
+          matchedQuoteItem = quoteItems.find(
+            qi =>
+              (qi.product?.id || qi.productId) === existingItem.productId &&
+              (qi.travelDate || qi.checkInDate || '').slice(0, 10) === bDate
+          );
+        }
+      }
+    }
+
+    // 3. Unique productId match fallback ONLY if unique in both quote & booking (prevents cross-activity leakage)
+    if (
+      !matchedQuoteItem &&
+      existingItem.productId &&
+      quoteProductCounts.get(existingItem.productId) === 1 &&
+      bookingProductCounts.get(existingItem.productId) === 1
+    ) {
+      matchedQuoteItem = quoteItems.find(
+        qi => (qi.product?.id || qi.productId) === existingItem.productId
+      );
+    }
+
+    const patched: BookingItem = { ...existingItem };
+    let itemChanged = false;
+
+    const fillIfMissing = <K extends keyof BookingItem>(key: K, val: BookingItem[K] | undefined) => {
+      if (val === undefined || val === null) return;
+      const current = patched[key];
+      const isEmptyString = typeof current === 'string' && current.trim().length === 0;
+      const isEmptyArray = Array.isArray(current) && current.length === 0;
+      if (current === undefined || current === null || isEmptyString || isEmptyArray) {
+        if (typeof val === 'string' && val.trim().length === 0) return;
+        if (Array.isArray(val) && val.length === 0) return;
+        patched[key] = val;
+        itemChanged = true;
+        backfilledFieldsCount++;
+      }
+    };
+
+    // Resolve day-wise association & narrative (from matchedQuoteItem if present, else existingItem against quote)
+    const dayAssocSource = matchedQuoteItem || existingItem;
+    const dayAssoc = resolveQuoteDayAssociation(dayAssocSource, quote);
+    const authoritativeDayNarrative = extractQuoteDayNarrativeAndOverview(quote, dayAssoc, dayAssocSource);
+
+    const existingDayNarr = pickNonEmptyString(existingItem.dayNarrativeOverview);
+    const existingQuoteNarr = pickNonEmptyString(existingItem.quotationNarrativeOverview);
+    const formattedAuthDayNarr = authoritativeDayNarrative
+      ? formatRichContentForDisplay(authoritativeDayNarrative)
+      : '';
+    const existingDayNarrIsJourneyLeak =
+      Boolean(existingDayNarr) &&
+      journeyTextsNormalized.has(formatRichContentForDisplay(existingDayNarr!)) &&
+      (!formattedAuthDayNarr || formattedAuthDayNarr !== formatRichContentForDisplay(existingDayNarr!));
+    const existingQuoteNarrIsJourneyLeak =
+      Boolean(existingQuoteNarr) &&
+      journeyTextsNormalized.has(formatRichContentForDisplay(existingQuoteNarr!)) &&
+      (!formattedAuthDayNarr || formattedAuthDayNarr !== formatRichContentForDisplay(existingQuoteNarr!));
+    const hasJourneyLeak =
+      (existingDayNarrIsJourneyLeak && (!existingQuoteNarr || existingQuoteNarrIsJourneyLeak)) ||
+      (existingQuoteNarrIsJourneyLeak && (!existingDayNarr || existingDayNarrIsJourneyLeak));
+
+    if (dayAssoc.reliable) {
+      fillIfMissing('dayNumber', dayAssoc.dayNumber);
+      fillIfMissing('daySequence', dayAssoc.daySequence ?? dayAssoc.dayNumber);
+      fillIfMissing('dayId', dayAssoc.dayId);
+      fillIfMissing('itineraryDayId', dayAssoc.itineraryDayId || dayAssoc.dayId);
+      fillIfMissing('dayTheme', dayAssoc.dayTheme);
+
+      if (hasJourneyLeak) {
+        // Safely repair legacy item that mistakenly stored Journey Narrative instead of Day-wise Narrative
+        if (authoritativeDayNarrative) {
+          patched.dayNarrativeOverview = authoritativeDayNarrative;
+          patched.quotationNarrativeOverview = authoritativeDayNarrative;
+        } else {
+          delete patched.dayNarrativeOverview;
+          delete patched.quotationNarrativeOverview;
+        }
+        delete patched.narrativeReviewRequired;
+        delete patched.narrativeReviewReason;
+        itemChanged = true;
+        backfilledFieldsCount++;
+      } else {
+        // Only fill when missing — NEVER overwrite an existing non-Journey (or manually edited) day narrative
+        if (!existingDayNarr && !existingQuoteNarr && authoritativeDayNarrative) {
+          patched.dayNarrativeOverview = authoritativeDayNarrative;
+          patched.quotationNarrativeOverview = authoritativeDayNarrative;
+          itemChanged = true;
+          backfilledFieldsCount++;
+        } else if (!existingDayNarr && existingQuoteNarr && !existingQuoteNarrIsJourneyLeak) {
+          patched.dayNarrativeOverview = existingQuoteNarr;
+          itemChanged = true;
+          backfilledFieldsCount++;
+        } else if (existingQuoteNarrIsJourneyLeak && existingDayNarr && !existingDayNarrIsJourneyLeak) {
+          patched.quotationNarrativeOverview = existingDayNarr;
+          itemChanged = true;
+          backfilledFieldsCount++;
+        }
+        if (patched.narrativeReviewRequired) {
+          delete patched.narrativeReviewRequired;
+          delete patched.narrativeReviewReason;
+          itemChanged = true;
+        }
+      }
+    } else {
+      // Unmappable legacy item: NEVER assign wrong day or Journey Narrative — flag for Admin review!
+      if (existingDayNarrIsJourneyLeak) {
+        delete patched.dayNarrativeOverview;
+        itemChanged = true;
+        backfilledFieldsCount++;
+      }
+      if (existingQuoteNarrIsJourneyLeak) {
+        delete patched.quotationNarrativeOverview;
+        itemChanged = true;
+        backfilledFieldsCount++;
+      }
+      if (!patched.dayNarrativeOverview && !patched.narrativeReviewRequired) {
+        patched.narrativeReviewRequired = true;
+        patched.narrativeReviewReason = dayAssoc.ambiguousReason;
+        itemChanged = true;
+        flaggedForReviewCount++;
+      }
+      if (!patched.sequenceReviewRequired) {
+        patched.sequenceReviewRequired = true;
+        patched.sequenceReviewReason =
+          dayAssoc.ambiguousReason ||
+          'Original itinerary day association could not be reliably matched. Admin review required.';
+        itemChanged = true;
+        flaggedForReviewCount++;
+      }
+    }
+
+    if (!matchedQuoteItem) {
+      // Historical item could not be reliably matched to the linked quotation version -> flag for Admin review (NEVER fabricate an order)
+      const missingSeqFields =
+        typeof patched.daySequence !== 'number' ||
+        patched.daySequence < 1 ||
+        typeof patched.dayItemSequence !== 'number' ||
+        patched.dayItemSequence < 1 ||
+        typeof patched.quotationSequence !== 'number' ||
+        patched.quotationSequence < 1;
+      if (missingSeqFields && !patched.sequenceReviewRequired) {
+        patched.sequenceReviewRequired = true;
+        patched.sequenceReviewReason =
+          'Original day-wise quotation sequence could not be deterministically matched for this legacy service item. Admin review required.';
+        itemChanged = true;
+        flaggedForReviewCount++;
+      }
+      if (itemChanged) {
+        changed = true;
+        return patched;
+      }
+      return existingItem;
+    }
+
+    const matchedQuoteIdx = quoteItems.indexOf(matchedQuoteItem);
+    const seqInfo =
+      (matchedQuoteItem.id ? quoteSeqResult.byItemId.get(matchedQuoteItem.id) : undefined) ||
+      (matchedQuoteItem.quotationItemId ? quoteSeqResult.byItemId.get(matchedQuoteItem.quotationItemId) : undefined) ||
+      (matchedQuoteIdx >= 0 ? quoteSeqResult.byIndex[matchedQuoteIdx] : undefined);
+
+    const masterProduct = matchedQuoteItem.product?.id
+      ? productMap.get(matchedQuoteItem.product.id) || matchedQuoteItem.product
+      : matchedQuoteItem.product;
+    const hotelIdRef = (matchedQuoteItem as any).hotelId || (matchedQuoteItem.product as any)?.hotelId || existingItem.hotelId;
+    const masterHotel = hotelIdRef ? hotelMap.get(hotelIdRef) || null : null;
+
+    const mapped = buildBookingItemFromQuoteItem({
+      item: matchedQuoteItem,
+      quote,
+      masterProduct,
+      masterHotel,
+      finalSellingPrice: existingItem.unitSellingPrice ?? existingItem.totalPrice ?? 0,
+      netCost: existingItem.unitNetPrice ?? existingItem.netPrice ?? 0,
+      quotationSequence: seqInfo?.reliable ? seqInfo.quotationSequence : undefined,
+      daySequence: seqInfo?.reliable ? seqInfo.daySequence : undefined,
+      dayItemSequence: seqInfo?.reliable ? seqInfo.dayItemSequence : undefined
+    });
+
+    fillIfMissing('serviceItemId', existingItem.id || mapped.serviceItemId);
+    fillIfMissing('quotationId', mapped.quotationId);
+    fillIfMissing('quotationVersionId', mapped.quotationVersionId);
+    fillIfMissing('quotationItemId', mapped.quotationItemId);
+    fillIfMissing('sourceQuoteId', mapped.sourceQuoteId);
+    fillIfMissing('sourceQuoteVersion', mapped.sourceQuoteVersion);
+    fillIfMissing('sourceQuoteItemId', mapped.sourceQuoteItemId);
+
+    if (seqInfo?.reliable) {
+      fillIfMissing('dayNumber', seqInfo.dayNumber);
+      fillIfMissing('daySequence', seqInfo.daySequence);
+      fillIfMissing('dayItemSequence', seqInfo.dayItemSequence);
+      fillIfMissing('itineraryDayId', seqInfo.itineraryDayId);
+      fillIfMissing('dayId', seqInfo.itineraryDayId);
+      // Upgrade flat legacy quotationSequence to authoritative day-wise quotationSequence if missing or out-of-sync
+      if (
+        seqInfo.quotationSequence !== undefined &&
+        (patched.quotationSequence === undefined || patched.quotationSequence !== seqInfo.quotationSequence)
+      ) {
+        patched.quotationSequence = seqInfo.quotationSequence;
+        itemChanged = true;
+        backfilledFieldsCount++;
+      }
+      if (patched.sequenceReviewRequired) {
+        delete patched.sequenceReviewRequired;
+        delete patched.sequenceReviewReason;
+        itemChanged = true;
+      }
+    } else {
+      fillIfMissing('quotationSequence', mapped.quotationSequence);
+      if (!patched.sequenceReviewRequired) {
+        patched.sequenceReviewRequired = true;
+        patched.sequenceReviewReason =
+          seqInfo?.ambiguousReason ||
+          'Original itinerary day association could not be reliably matched for this item. Admin review required.';
+        itemChanged = true;
+        flaggedForReviewCount++;
+      }
+    }
+
+    fillIfMissing('categoryId', mapped.categoryId);
+    fillIfMissing('productCategoryEnum', mapped.productCategoryEnum);
+    fillIfMissing('sourceCategoryLabel', mapped.sourceCategoryLabel);
+    fillIfMissing('originalNetPrice', mapped.originalNetPrice);
+    fillIfMissing('originalNetCurrency', mapped.originalNetCurrency);
+    fillIfMissing('serviceDescription', mapped.serviceDescription);
+    fillIfMissing('serviceNarrative', mapped.serviceNarrative);
+    fillIfMissing('serviceOverview', mapped.serviceOverview);
+    fillIfMissing('destination', mapped.destination);
+    fillIfMissing('destinationName', mapped.destinationName);
+    fillIfMissing('hub', mapped.hub);
+    fillIfMissing('cityHub', mapped.cityHub);
+    fillIfMissing('serviceDate', mapped.serviceDate);
+    fillIfMissing('serviceTime', mapped.serviceTime);
+    fillIfMissing('startTime', mapped.startTime);
+    fillIfMissing('reportingTime', mapped.reportingTime);
+    fillIfMissing('meetingPoint', mapped.meetingPoint);
+    fillIfMissing('pickupLocation', mapped.pickupLocation);
+    fillIfMissing('dropoffLocation', mapped.dropoffLocation);
+    fillIfMissing('vehicleType', mapped.vehicleType);
+    fillIfMissing('vehicleCategory', mapped.vehicleCategory);
+    fillIfMissing('vehicleSeaterCapacity', mapped.vehicleSeaterCapacity);
+    fillIfMissing('vehicleCount', mapped.vehicleCount);
+    fillIfMissing('luggageCapacity', mapped.luggageCapacity);
+    fillIfMissing('ticketTierId', mapped.ticketTierId);
+    fillIfMissing('ticketTierName', mapped.ticketTierName);
+    fillIfMissing('ticketTierDescription', mapped.ticketTierDescription);
+    fillIfMissing('selected_options', mapped.selected_options);
+    fillIfMissing('selectedOptions', mapped.selectedOptions);
+    fillIfMissing('inclusions', mapped.inclusions);
+    fillIfMissing('exclusions', mapped.exclusions);
+    fillIfMissing('operationalInstructions', mapped.operationalInstructions);
+    fillIfMissing('contentSnapshot', mapped.contentSnapshot);
+    fillIfMissing('pricingSnapshotId', mapped.pricingSnapshotId);
+    fillIfMissing('pricingSnapshotVersion', mapped.pricingSnapshotVersion);
+
+    if (itemChanged) {
+      changed = true;
+      return patched;
+    }
+    return existingItem;
+  });
+
+  // Persist items in authoritative day-wise quotation sequence
+  const nextItems = sortItemsByQuotationSequence(nextItemsRaw);
+  const originalOrderIds = (booking.items || []).map(i => i.id).join('|');
+  const nextOrderIds = nextItems.map(i => i.id).join('|');
+  if (originalOrderIds !== nextOrderIds) {
+    changed = true;
+    backfilledFieldsCount++;
+  }
+
+  if (!changed) {
+    return { changed: false, updatedBooking: booking, backfilledFieldsCount: 0, flaggedForReviewCount };
+  }
+
+  return {
+    changed: true,
+    backfilledFieldsCount,
+    flaggedForReviewCount,
+    updatedBooking: {
+      ...booking,
+      ...(nextItineraryOverview ? { itineraryOverview: nextItineraryOverview } : {}),
+      ...(nextBookingNarrative ? { bookingNarrative: nextBookingNarrative } : {}),
+      ...(nextItineraryDays && nextItineraryDays.length > 0 ? { itineraryDays: nextItineraryDays } : {}),
+      ...(nextDayOverviews && Object.keys(nextDayOverviews).length > 0 ? { dayOverviews: nextDayOverviews } : {}),
+      ...(nextDayDescriptions && Object.keys(nextDayDescriptions).length > 0 ? { dayDescriptions: nextDayDescriptions } : {}),
+      ...(nextDayThemes && Object.keys(nextDayThemes).length > 0 ? { dayThemes: nextDayThemes } : {}),
+      ...(nextDayNotes && Object.keys(nextDayNotes).length > 0 ? { dayNotes: nextDayNotes } : {}),
+      items: nextItems
+    }
+  };
 }

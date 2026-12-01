@@ -2533,6 +2533,19 @@ export const ProductManager: React.FC<ProductManagerProps> = ({ destinations, on
                 </Suspense>
               </div>
 
+              <div className="space-y-1">
+                <label className="font-semibold text-slate-700 block text-xs uppercase tracking-wider">
+                  Narrative &amp; Overview <span className="text-[10px] font-normal text-slate-400">(Carried into Quote Builder &amp; Booking Orders)</span>
+                </label>
+                <textarea
+                  rows={3}
+                  value={formData.narrative || ''}
+                  onChange={e => setFormData({ ...formData, narrative: e.target.value })}
+                  placeholder="Optional curated narrative & operational overview for quotations and supplier booking orders..."
+                  className="w-full p-2.5 bg-slate-50 border border-slate-200 rounded-xl text-xs"
+                />
+              </div>
+
               {/* Multi-Picture Gallery Management */}
               <div className="bg-slate-50 p-4 rounded-2xl border border-slate-200 space-y-3">
                 <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">

@@ -1,10 +1,15 @@
 import React, { Component, ErrorInfo, ReactNode } from 'react';
-import { AlertCircle, RefreshCw, Home } from 'lucide-react';
+import { BrandedErrorScreen } from './BrandedLoader';
 
 interface Props {
   children: ReactNode;
   fallbackTitle?: string;
   fallbackSubtitle?: string;
+  /** When true, Retry clears the error state in-place without reloading the page (preserves unsaved work). */
+  scoped?: boolean;
+  onRetry?: () => void;
+  onReturnToLogin?: () => void;
+  onContactSupport?: () => void;
 }
 
 interface State {
@@ -64,9 +69,16 @@ export class GlobalErrorBoundary extends Component<Props, State> {
 
   private handleReset = () => {
     this.setState({ hasError: false, error: null, errorInfo: null });
+    if (this.props.onRetry) {
+      this.props.onRetry();
+      return;
+    }
+    if (this.props.scoped) {
+      return;
+    }
     if (typeof window !== 'undefined') {
       try {
-        window.sessionStorage?.removeItem('theunbound_chunk_reload_at');
+        window.sessionStorage?.removeItem(CHUNK_RELOAD_STORAGE_KEY);
       } catch {
         // Ignore storage errors
       }
@@ -74,11 +86,15 @@ export class GlobalErrorBoundary extends Component<Props, State> {
     }
   };
 
-  private handleGoHome = () => {
+  private handleReturnToLogin = () => {
     this.setState({ hasError: false, error: null, errorInfo: null });
+    if (this.props.onReturnToLogin) {
+      this.props.onReturnToLogin();
+      return;
+    }
     if (typeof window !== 'undefined') {
       try {
-        window.sessionStorage?.removeItem('theunbound_chunk_reload_at');
+        window.sessionStorage?.removeItem(CHUNK_RELOAD_STORAGE_KEY);
       } catch {
         // Ignore storage errors
       }
@@ -88,45 +104,25 @@ export class GlobalErrorBoundary extends Component<Props, State> {
 
   public render() {
     if (this.state.hasError) {
+      const sanitizedDetail =
+        this.state.error?.name === 'NetworkTimeoutError' ||
+        this.state.error?.message?.toLowerCase().includes('timed out')
+          ? 'The network connection timed out while loading this section.'
+          : undefined;
+
       return (
-        <div className="min-h-screen bg-[#F8FAFB] flex flex-col items-center justify-center p-6 text-slate-800">
-          <div className="w-full max-w-md bg-white rounded-2xl shadow-xl border border-slate-200/80 p-8 text-center animate-in fade-in zoom-in-95 duration-200">
-            <div className="w-16 h-16 rounded-2xl bg-teal-50 border border-teal-100 flex items-center justify-center mx-auto mb-5 text-[#00C6A6]">
-              <AlertCircle className="w-8 h-8" />
-            </div>
-
-            <h1 className="text-xl font-bold text-slate-900 mb-2">
-              {this.props.fallbackTitle || 'Something went wrong'}
-            </h1>
-
-            <p className="text-sm text-slate-500 mb-6 leading-relaxed">
-              {this.props.fallbackSubtitle || 
-                'An unexpected error occurred while loading this section of TheUnbound portal. Please reload or return to the main dashboard.'}
-            </p>
-
-            <div className="flex flex-col sm:flex-row gap-3 justify-center">
-              <button
-                onClick={this.handleReset}
-                className="inline-flex items-center justify-center gap-2 px-5 py-2.5 rounded-xl bg-[#00C6A6] hover:bg-[#00B094] text-white font-semibold text-sm shadow-sm transition-all duration-150 cursor-pointer"
-              >
-                <RefreshCw className="w-4 h-4" />
-                <span>Reload Application</span>
-              </button>
-
-              <button
-                onClick={this.handleGoHome}
-                className="inline-flex items-center justify-center gap-2 px-5 py-2.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 font-semibold text-sm transition-all duration-150 cursor-pointer"
-              >
-                <Home className="w-4 h-4" />
-                <span>Homepage</span>
-              </button>
-            </div>
-
-            <div className="mt-8 pt-6 border-t border-slate-100 text-xs text-slate-400">
-              TheUnbound DMC Portal &bull; Enterprise Operations
-            </div>
-          </div>
-        </div>
+        <BrandedErrorScreen
+          compact={Boolean(this.props.scoped)}
+          title={this.props.fallbackTitle || "We couldn't load your workspace."}
+          subtitle={
+            this.props.fallbackSubtitle ||
+            'Something interrupted the connection. Please try again.'
+          }
+          detailMessage={sanitizedDetail}
+          onRetry={this.handleReset}
+          onReturnToLogin={this.handleReturnToLogin}
+          onContactSupport={this.props.onContactSupport}
+        />
       );
     }
 

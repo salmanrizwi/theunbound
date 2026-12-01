@@ -34,6 +34,7 @@ export function getDefaultPermissionsForRole(role: UserRole): UserPermissionAcce
         canAccessFinancials: true,
         canManageUsers: true,
         canManagePermissions: true,
+        canManageAgentCarts: true,
         canDeleteRecords: true,
         canDeleteProducts: true,
         canDeleteHotels: true,
@@ -154,7 +155,13 @@ export function getDefaultPermissionsForRole(role: UserRole): UserPermissionAcce
           archive_booking: true,
           restore_booking: true,
           delete_booking: true,
-          hard_delete_booking: role === 'SUPER_ADMIN'
+          hard_delete_booking: role === 'SUPER_ADMIN',
+          view_booking_orders: true,
+          create_booking_order: true,
+          edit_booking_order: true,
+          send_booking_order_email: true,
+          cancel_booking_order: true,
+          confirm_booking_order: true
         }
       };
 
@@ -174,6 +181,7 @@ export function getDefaultPermissionsForRole(role: UserRole): UserPermissionAcce
         canAccessFinancials: false,
         canManageUsers: false,
         canManagePermissions: false,
+        canManageAgentCarts: false,
         canDeleteRecords: false,
         canDeleteProducts: false,
         canDeleteHotels: false,
@@ -293,7 +301,13 @@ export function getDefaultPermissionsForRole(role: UserRole): UserPermissionAcce
           archive_booking: true,
           restore_booking: false,
           delete_booking: false,
-          hard_delete_booking: false
+          hard_delete_booking: false,
+          view_booking_orders: true,
+          create_booking_order: true,
+          edit_booking_order: true,
+          send_booking_order_email: true,
+          cancel_booking_order: true,
+          confirm_booking_order: true
         }
       };
 
@@ -314,6 +328,7 @@ export function getDefaultPermissionsForRole(role: UserRole): UserPermissionAcce
         canAccessFinancials: false,
         canManageUsers: false,
         canManagePermissions: false,
+        canManageAgentCarts: false,
         canDeleteRecords: false,
         cmsOperations: { enabled: false },
         cmsContent: { enabled: false },
@@ -350,6 +365,7 @@ export function getDefaultPermissionsForRole(role: UserRole): UserPermissionAcce
         canAccessFinancials: false,
         canManageUsers: false,
         canManagePermissions: false,
+        canManageAgentCarts: false,
         canDeleteRecords: false,
         cmsOperations: { enabled: false },
         cmsContent: { enabled: false },
@@ -1038,7 +1054,13 @@ export function hasBookingOperationsPermission(
       cleanKey === 'manage_supplier_records' ||
       cleanKey === 'manage_booking_status' ||
       cleanKey === 'override_booking_status' ||
-      cleanKey === 'archive_booking'
+      cleanKey === 'archive_booking' ||
+      cleanKey === 'view_booking_orders' ||
+      cleanKey === 'create_booking_order' ||
+      cleanKey === 'edit_booking_order' ||
+      cleanKey === 'send_booking_order_email' ||
+      cleanKey === 'cancel_booking_order' ||
+      cleanKey === 'confirm_booking_order'
     ) {
       return true;
     }
@@ -1046,6 +1068,37 @@ export function hasBookingOperationsPermission(
   }
 
   return false;
+}
+
+export function resolveBookingOrderPermissions(user: User | null | undefined): {
+  canView: boolean;
+  canCreate: boolean;
+  canEdit: boolean;
+  canSendEmail: boolean;
+  canCancel: boolean;
+  canConfirm: boolean;
+  canViewNettPrices: boolean;
+} {
+  if (!user || isExternalUser(user) || (user.approvalStatus || 'APPROVED') !== 'APPROVED') {
+    return {
+      canView: false,
+      canCreate: false,
+      canEdit: false,
+      canSendEmail: false,
+      canCancel: false,
+      canConfirm: false,
+      canViewNettPrices: false
+    };
+  }
+  return {
+    canView: hasBookingOperationsPermission(user, 'view_booking_orders'),
+    canCreate: hasBookingOperationsPermission(user, 'create_booking_order'),
+    canEdit: hasBookingOperationsPermission(user, 'edit_booking_order'),
+    canSendEmail: hasBookingOperationsPermission(user, 'send_booking_order_email'),
+    canCancel: hasBookingOperationsPermission(user, 'cancel_booking_order'),
+    canConfirm: hasBookingOperationsPermission(user, 'confirm_booking_order'),
+    canViewNettPrices: canUserViewInternalCostBreakdown(user) || hasBookingOperationsPermission(user, 'view_supplier_prices')
+  };
 }
 
 /**
@@ -1591,4 +1644,51 @@ export function sanitizeBookingForUser(
     return toB2BAgentBookingDTO(booking);
   }
   return booking;
+}
+
+/**
+ * Evaluates whether a CMS user is authorised to inspect and manage B2B Agent carts.
+ * - Super Admin / Master Admin: Always allowed (when approved / master email).
+ * - Admin: Allowed unless CMS access, account management, or cart management is explicitly revoked.
+ * - Team Member / DMC Staff: Allowed ONLY when explicitly granted `canManageAgentCarts: true` and CMS access is enabled.
+ * - B2B Agents, Agency Owners, Buyers, Viewers: Strictly denied.
+ */
+export function canUserManageAgentCarts(user: User | null | undefined): boolean {
+  if (!user) return false;
+  if (isMasterAdmin(user)) return true;
+
+  const role = String(user.role || '').toUpperCase();
+  const userType = String(user.userType || '').toUpperCase();
+  if (
+    role === 'BUYER' ||
+    userType === 'BUYER' ||
+    role === 'B2B_AGENT' ||
+    role === 'AGENT' ||
+    role === 'AGENCY_OWNER' ||
+    role === 'VIEWER' ||
+    role === 'PUBLIC'
+  ) {
+    return false;
+  }
+
+  const status = String(user.approvalStatus || 'APPROVED').toUpperCase();
+  if (status !== 'APPROVED') return false;
+
+  if (role === 'SUPER_ADMIN') return true;
+
+  const perms = user.permissions;
+  if (perms && perms.canAccessCMS === false) return false;
+
+  if (role === 'ADMIN') {
+    if (perms?.canManageAgentCarts === false) return false;
+    if (perms?.cmsFinance?.enabled === false && perms?.canManageAgentCarts !== true) return false;
+    if (perms?.cmsFinance?.accountManagement === false && perms?.canManageAgentCarts !== true) return false;
+    return true;
+  }
+
+  if (role === 'TEAM_MEMBER' || role === 'DMC_STAFF') {
+    return perms?.canManageAgentCarts === true;
+  }
+
+  return false;
 }

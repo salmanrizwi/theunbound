@@ -1,7 +1,11 @@
-import { Hotel, HotelRoomType, HotelRate, MealPlanCode, Product, CurrencyCode, ManualHotelDetails, InventorySurcharge, AppliedSurchargeDetail, InventoryValidityEvaluation } from '../types';
-import { convertCurrency, formatCurrency, evaluateInventoryValidity, evaluateApplicableSurcharges, roundCurrencyAmount } from '../services/pricingEngine';
+import { Hotel, HotelRoomType, HotelRate, MealPlanCode, Product, CurrencyCode, ManualHotelDetails, InventorySurcharge, AppliedSurchargeDetail, InventoryValidityEvaluation, User, ActiveMarginMode } from '../types';
+import { formatCurrency, evaluateInventoryValidity, evaluateApplicableSurcharges, roundCurrencyAmount } from '../services/pricingEngine';
 import { canonicalImageService } from '../services/imageService';
 import { pricingCache } from '../services/pricingCache';
+import { AppDatabase } from '../services/db';
+import { currencyEngine } from '../services/currencyEngine';
+import { masterDataCache } from '../services/masterDataCache';
+import { canUserViewInternalCostBreakdown } from '../services/permissionEngine';
 
 export function collectHotelSurcharges(
   hotel?: Hotel,
@@ -42,6 +46,9 @@ export interface HotelStayCalculationParams {
   targetCurrency: CurrencyCode;
   agentClientMarkupPercent?: number;
   customDiscountPercent?: number;
+  user?: User | null;
+  companyId?: string;
+  agencyName?: string;
 }
 
 export interface HotelStayCalculationResult {
@@ -94,8 +101,14 @@ export interface HotelStayCalculationResult {
   // Final Quoted Selling Price
   price: number;
   finalTotalSellingPrice: number;
+  totalSellingPrice: number;
   pricePerNightSelling: number;
   pricePerPersonSelling: number;
+
+  // Authoritative availability & agency margin governance
+  isPriceAvailable: boolean;
+  priceUnavailableReason?: string;
+  activeMarginMode?: ActiveMarginMode;
 }
 
 const hotelStayPriceCache = new Map<string, HotelStayCalculationResult>();
@@ -113,7 +126,23 @@ export function calculateHotelStayPrice(params: HotelStayCalculationParams): Hot
     throw new Error('Hotel parameter is required for stay calculation.');
   }
 
-  const cacheKey = `${params.hotel.id}_${params.roomType?.id || 'r0'}_${params.rate?.id || 'rt0'}_${params.checkInDate || ''}_${params.checkOutDate || ''}_${params.nights}_${params.roomsCount}_${params.adults}_${params.children}_${params.extraBeds}_${params.targetCurrency}_${params.agentClientMarkupPercent || 12}_${params.customDiscountPercent || 0}_scv${pricingCache.getSurchargeCatalogVersion()}`;
+  const db = AppDatabase.getInstance();
+  const agencySettings = db.resolveAgencyPricingSettings({
+    companyId: params.companyId || params.user?.companyId,
+    agencyName: params.agencyName || params.user?.agencyName || params.user?.companyName,
+    userId: params.user?.id,
+    user: params.user
+  });
+
+  const canViewInternalCosts = params.user ? canUserViewInternalCostBreakdown(params.user) : true;
+  const resolvedRoomId = params.roomType?.id || params.hotel.roomTypes?.[0]?.id || 'r0';
+  const resolvedRateId =
+    params.rate?.id ||
+    params.roomType?.rates?.[0]?.id ||
+    params.hotel.roomTypes?.[0]?.rates?.[0]?.id ||
+    'rt0';
+
+  const cacheKey = `${params.hotel.id}_${params.hotel.updatedAt || ''}_${resolvedRoomId}_${resolvedRateId}_${params.rate?.markupPercent ?? ''}_${params.checkInDate || ''}_${params.checkOutDate || ''}_${params.nights}_${params.roomsCount}_${params.adults}_${params.children}_${params.extraBeds}_${params.targetCurrency}_${params.agentClientMarkupPercent || 12}_${params.customDiscountPercent || 0}_scv${pricingCache.getSurchargeCatalogVersion()}_fxv${pricingCache.getFxCatalogVersion()}_apv${pricingCache.getAgencyPricingVersion()}_cv${masterDataCache.getVersion('companies')}_uv${masterDataCache.getVersion('system_users')}_hv${masterDataCache.getVersion('hotels')}_hrv${masterDataCache.getVersion('hotel_rates')}_mode${agencySettings.activeMarginMode}_${agencySettings.productLevelMarginEnabled ? 1 : 0}_ag${agencySettings.agentLevelMarginPercent}_${agencySettings.lastUpdatedAt || ''}_${params.user?.id || 'anon'}_${params.user?.role || 'PUBLIC'}_${params.companyId || params.user?.companyId || ''}`;
   const cached = hotelStayPriceCache.get(cacheKey);
   if (cached) {
     return cached;
@@ -142,7 +171,12 @@ export function calculateHotelStayPrice(params: HotelStayCalculationParams): Hot
     maxOccupancy: 2,
     rates: []
   } as any;
-  const fallbackNet = (roomType as any)?.baseRatePerNight || (roomType as any)?.ratePerNight || (roomType as any)?.startingNetPrice || hotel.startingNetPrice || 380;
+  const fallbackNet =
+    (roomType as any)?.baseRatePerNight ||
+    (roomType as any)?.ratePerNight ||
+    (roomType as any)?.startingNetPrice ||
+    hotel.startingNetPrice ||
+    0;
   const rate = rawRate || roomType?.rates?.[0] || {
     id: 'default-rate',
     mealPlan: (roomType?.mealPlan as MealPlanCode) || 'BB',
@@ -174,25 +208,93 @@ export function calculateHotelStayPrice(params: HotelStayCalculationParams): Hot
     checkOutDate = d.toISOString().split('T')[0];
   }
 
+  const hotelCurrency: CurrencyCode = (rate.currency || hotel.currency || 'USD') as CurrencyCode;
+
+  const makeUnavailableResult = (reason: string): HotelStayCalculationResult => {
+    console.warn(`[PRICING] Hotel stay price unavailable for ${hotel.id} (${hotel.name}): ${reason}`);
+    return {
+      hotelId: hotel.id,
+      hotelName: hotel.name,
+      roomTypeId: roomType.id,
+      roomName: roomType.roomName || (roomType as any).name || 'Standard Room',
+      mealPlan: rate.mealPlan,
+      mealPlanName: rate.mealPlanName || getMealPlanLabel(rate.mealPlan),
+      checkInDate,
+      checkOutDate: checkOutDate || '',
+      nights,
+      roomsCount,
+      adults,
+      children,
+      extraBeds,
+      currency: targetCurrency,
+      nightlyBaseNetRate: 0,
+      nightlyExtraBedNetRate: 0,
+      nightlyChildNetRate: 0,
+      roomsTotalNetCost: 0,
+      extraBedsTotalNetCost: 0,
+      childrenTotalNetCost: 0,
+      totalStayNetCost: 0,
+      b2bWholesaleMarkupRate: 0,
+      b2bWholesaleNetToAgent: 0,
+      agentClientMarkupRate: 0,
+      agentProfitAmount: 0,
+      taxRate: 0,
+      taxAmount: 0,
+      serviceFee: 0,
+      discountRate: 0,
+      discountAmount: 0,
+      appliedSurcharges: [],
+      surchargeTotalNative: 0,
+      surchargeTotal: 0,
+      baseSellingPriceBeforeSurcharges: 0,
+      price: 0,
+      finalTotalSellingPrice: 0,
+      totalSellingPrice: 0,
+      pricePerNightSelling: 0,
+      pricePerPersonSelling: 0,
+      isPriceAvailable: false,
+      priceUnavailableReason: reason,
+      activeMarginMode: agencySettings.activeMarginMode
+    };
+  };
+
+  if (agencySettings.isMarginConfigValid === false) {
+    return makeUnavailableResult(agencySettings.marginConfigError || 'Pricing unavailable — invalid agency margin configuration');
+  }
+
   // Determine base nightly net rate based on occupancy per room
   const paxPerRoom = Math.ceil(adults / roomsCount);
-  let baseNightlyRateInHotelCurr = rate.doubleNetRate;
+  let baseNightlyRateInHotelCurr = rate.doubleNetRate || (rate as any).adultNettCost || 0;
   if (paxPerRoom === 1 && rate.singleNetRate > 0) {
     baseNightlyRateInHotelCurr = rate.singleNetRate;
   } else if (paxPerRoom >= 3 && rate.tripleNetRate > 0) {
     baseNightlyRateInHotelCurr = rate.tripleNetRate;
   } else {
-    baseNightlyRateInHotelCurr = rate.doubleNetRate || rate.singleNetRate || hotel.startingNetPrice;
+    baseNightlyRateInHotelCurr = rate.doubleNetRate || (rate as any).adultNettCost || rate.singleNetRate || hotel.startingNetPrice || 0;
   }
 
-  const hotelCurrency: CurrencyCode = (rate.currency || hotel.currency || 'USD') as CurrencyCode;
+  if (!Number.isFinite(baseNightlyRateInHotelCurr) || baseNightlyRateInHotelCurr <= 0) {
+    return makeUnavailableResult('Price unavailable — hotel room tariff not configured');
+  }
+
+  // Validate FX pair strictly before computation (never silent rate=1 fallback)
+  const fxProbe = currencyEngine.convertWithMetadata(baseNightlyRateInHotelCurr, hotelCurrency, targetCurrency);
+  if (!fxProbe.isValid) {
+    return makeUnavailableResult(fxProbe.error || `Missing or invalid exchange rate for ${hotelCurrency} -> ${targetCurrency}`);
+  }
+
   const nativeRoomsNetCost = baseNightlyRateInHotelCurr * nights * roomsCount;
   const nativeExtraBedsNetCost = (rate.extraBedRate || 0) * nights * extraBeds;
   const nativeChildrenNetCost = (rate.childRate || 0) * nights * children;
   const nativeTotalStayNetCost = nativeRoomsNetCost + nativeExtraBedsNetCost + nativeChildrenNetCost;
 
-  // COMMERCIAL PRICING PRINCIPLE: CALCULATE NATIVE FIRST, CONVERT SECOND (aligned with pricingEngine.ts)
-  const b2bMarkupPercent = rate.markupPercent ?? 20;
+  // COMMERCIAL PRICING PRINCIPLE: MUTUAL AGENCY MARGIN EXCLUSIVITY (Product-Level XOR Internal Agent-Level)
+  const b2bMarkupPercent = agencySettings.productLevelMarginEnabled
+    ? (rate.markupPercent ?? 20)
+    : agencySettings.agentLevelMarginPercent;
+  if (!Number.isFinite(b2bMarkupPercent) || b2bMarkupPercent < 0) {
+    return makeUnavailableResult('Price unavailable — invalid margin configuration');
+  }
   const b2bWholesaleMarkupRate = b2bMarkupPercent / 100;
   const nativeMarginAmount = nativeTotalStayNetCost * b2bWholesaleMarkupRate;
 
@@ -209,23 +311,44 @@ export function calculateHotelStayPrice(params: HotelStayCalculationParams): Hot
   const nativeDiscountAmount = nativeGrossTotal * discountRate;
   const nativeBaseSellingBeforeSurcharges = Math.max(0, nativeGrossTotal - nativeDiscountAmount);
 
+  const convertOrFail = (amt: number) => currencyEngine.convertWithMetadata(amt, hotelCurrency, targetCurrency);
+
   // Convert native components into targetCurrency
-  const nightlyBaseNetRate = roundCurrencyAmount(convertCurrency(baseNightlyRateInHotelCurr, hotelCurrency, targetCurrency), targetCurrency);
-  const nightlyExtraBedNetRate = roundCurrencyAmount(convertCurrency(rate.extraBedRate || 0, hotelCurrency, targetCurrency), targetCurrency);
-  const nightlyChildNetRate = roundCurrencyAmount(convertCurrency(rate.childRate || 0, hotelCurrency, targetCurrency), targetCurrency);
+  const nightlyBaseNetRate = canViewInternalCosts
+    ? roundCurrencyAmount(fxProbe.convertedAmount, targetCurrency)
+    : 0;
+  const nightlyExtraBedNetRate = canViewInternalCosts
+    ? roundCurrencyAmount(convertOrFail(rate.extraBedRate || 0).convertedAmount, targetCurrency)
+    : 0;
+  const nightlyChildNetRate = canViewInternalCosts
+    ? roundCurrencyAmount(convertOrFail(rate.childRate || 0).convertedAmount, targetCurrency)
+    : 0;
 
-  const roomsTotalNetCost = roundCurrencyAmount(convertCurrency(nativeRoomsNetCost, hotelCurrency, targetCurrency), targetCurrency);
-  const extraBedsTotalNetCost = roundCurrencyAmount(convertCurrency(nativeExtraBedsNetCost, hotelCurrency, targetCurrency), targetCurrency);
-  const childrenTotalNetCost = roundCurrencyAmount(convertCurrency(nativeChildrenNetCost, hotelCurrency, targetCurrency), targetCurrency);
-  const totalStayNetCost = roundCurrencyAmount(convertCurrency(nativeTotalStayNetCost, hotelCurrency, targetCurrency), targetCurrency);
+  const roomsTotalNetCost = canViewInternalCosts
+    ? roundCurrencyAmount(convertOrFail(nativeRoomsNetCost).convertedAmount, targetCurrency)
+    : 0;
+  const extraBedsTotalNetCost = canViewInternalCosts
+    ? roundCurrencyAmount(convertOrFail(nativeExtraBedsNetCost).convertedAmount, targetCurrency)
+    : 0;
+  const childrenTotalNetCost = canViewInternalCosts
+    ? roundCurrencyAmount(convertOrFail(nativeChildrenNetCost).convertedAmount, targetCurrency)
+    : 0;
+  const totalStayNetCost = canViewInternalCosts
+    ? roundCurrencyAmount(convertOrFail(nativeTotalStayNetCost).convertedAmount, targetCurrency)
+    : 0;
 
-  const marginAmount = roundCurrencyAmount(convertCurrency(nativeMarginAmount, hotelCurrency, targetCurrency), targetCurrency);
-  const taxAmount = roundCurrencyAmount(convertCurrency(nativeTaxAmount, hotelCurrency, targetCurrency), targetCurrency);
-  const subtotal = roundCurrencyAmount(convertCurrency(nativeSubtotal, hotelCurrency, targetCurrency), targetCurrency);
-  const serviceFee = roundCurrencyAmount(convertCurrency(nativeServiceFee, hotelCurrency, targetCurrency), targetCurrency);
-  const grossTotal = roundCurrencyAmount(convertCurrency(nativeGrossTotal, hotelCurrency, targetCurrency), targetCurrency);
-  const discountAmount = discountRate > 0 ? roundCurrencyAmount(convertCurrency(nativeDiscountAmount, hotelCurrency, targetCurrency), targetCurrency) : 0;
-  const baseSellingPriceBeforeSurcharges = Math.max(0, roundCurrencyAmount(convertCurrency(nativeBaseSellingBeforeSurcharges, hotelCurrency, targetCurrency), targetCurrency));
+  const taxAmount = canViewInternalCosts
+    ? roundCurrencyAmount(convertOrFail(nativeTaxAmount).convertedAmount, targetCurrency)
+    : 0;
+  const serviceFee = canViewInternalCosts
+    ? roundCurrencyAmount(convertOrFail(nativeServiceFee).convertedAmount, targetCurrency)
+    : 0;
+  const discountAmount = discountRate > 0 ? roundCurrencyAmount(convertOrFail(nativeDiscountAmount).convertedAmount, targetCurrency) : 0;
+  const baseSellingFx = convertOrFail(nativeBaseSellingBeforeSurcharges);
+  if (!baseSellingFx.isValid) {
+    return makeUnavailableResult(baseSellingFx.error || `Missing or invalid exchange rate for ${hotelCurrency} -> ${targetCurrency}`);
+  }
+  const baseSellingPriceBeforeSurcharges = Math.max(0, roundCurrencyAmount(baseSellingFx.convertedAmount, targetCurrency));
 
   const effectiveValidFrom = rate.validity?.validFrom || rate.validityFrom || roomType?.validity?.validFrom || roomType?.validityFrom || hotel.validity?.validFrom || hotel.validityFrom || '';
   const effectiveValidTo = rate.validity?.validTo || rate.validityTo || roomType?.validity?.validTo || roomType?.validityTo || hotel.validity?.validTo || hotel.validityTo || '';
@@ -257,6 +380,13 @@ export function calculateHotelStayPrice(params: HotelStayCalculationParams): Hot
     defaultApplicationBasis: 'PER_ROOM_NIGHT'
   });
 
+  const hasInvalidSurchargeFx = (surchargeEval.appliedSurcharges || []).some(
+    (s) => s.appliedAmountNative > 0 && (!Number.isFinite(s.appliedAmountConverted) || s.appliedAmountConverted <= 0)
+  );
+  if (hasInvalidSurchargeFx || !Number.isFinite(surchargeEval.totalSurchargeConverted)) {
+    return makeUnavailableResult('Missing or invalid exchange rate for hotel surcharge conversion');
+  }
+
   const convertedSurcharge = roundCurrencyAmount(surchargeEval.totalSurchargeConverted, targetCurrency);
   const finalTotalSellingPrice = Math.max(0, roundCurrencyAmount(baseSellingPriceBeforeSurcharges + convertedSurcharge, targetCurrency));
   const pricePerNightSelling = roundCurrencyAmount(finalTotalSellingPrice / nights, targetCurrency);
@@ -271,7 +401,7 @@ export function calculateHotelStayPrice(params: HotelStayCalculationParams): Hot
     hotelId: hotel.id,
     hotelName: hotel.name,
     roomTypeId: roomType.id,
-    roomName: roomType.roomName,
+    roomName: roomType.roomName || (roomType as any).name || 'Standard Room',
     mealPlan: rate.mealPlan,
     mealPlanName: rate.mealPlanName || getMealPlanLabel(rate.mealPlan),
     checkInDate,
@@ -292,12 +422,12 @@ export function calculateHotelStayPrice(params: HotelStayCalculationParams): Hot
     childrenTotalNetCost,
     totalStayNetCost,
 
-    b2bWholesaleMarkupRate,
+    b2bWholesaleMarkupRate: canViewInternalCosts ? b2bWholesaleMarkupRate : 0,
     b2bWholesaleNetToAgent,
     agentClientMarkupRate,
     agentProfitAmount,
 
-    taxRate,
+    taxRate: canViewInternalCosts ? taxRate : 0,
     taxAmount,
     serviceFee,
     discountRate,
@@ -311,8 +441,12 @@ export function calculateHotelStayPrice(params: HotelStayCalculationParams): Hot
 
     price: finalTotalSellingPrice,
     finalTotalSellingPrice,
+    totalSellingPrice: finalTotalSellingPrice,
     pricePerNightSelling,
-    pricePerPersonSelling
+    pricePerPersonSelling,
+
+    isPriceAvailable: true,
+    activeMarginMode: agencySettings.activeMarginMode
   };
 
   if (hotelStayPriceCache.size >= MAX_HOTEL_CACHE_SIZE) {

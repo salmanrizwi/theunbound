@@ -648,12 +648,25 @@ export const B2BDashboardView: React.FC<B2BDashboardViewProps> = ({
                     <div className="pt-2 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2">
                       <div className="min-w-0">
                         <span className="text-[10px] text-slate-400 block leading-tight font-bold uppercase tracking-wider">Final Selling Price</span>
-                        <div className="flex items-baseline space-x-1">
-                          <span className="text-xs font-black text-slate-900 font-mono">
-                            {formatCurrency(calculatePackagePrice({ packageItem: pkg, targetCurrency: displayCurrency }).pricePerPerson, displayCurrency)}
-                          </span>
-                          <span className="text-[10px] text-slate-400">/ person</span>
-                        </div>
+                        {(() => {
+                          const pkgCalc = calculatePackagePrice({
+                            packageItem: pkg,
+                            user,
+                            userRole: user?.role || 'B2B_AGENT',
+                            targetCurrency: displayCurrency
+                          });
+                          if (!pkgCalc.success || pkgCalc.pricePerPerson <= 0) {
+                            return <span className="text-xs font-bold text-amber-700">Price unavailable</span>;
+                          }
+                          return (
+                            <div className="flex items-baseline space-x-1">
+                              <span className="text-xs font-black text-slate-900 font-mono">
+                                {formatCurrency(pkgCalc.pricePerPerson, displayCurrency)}
+                              </span>
+                              <span className="text-[10px] text-slate-400">/ person</span>
+                            </div>
+                          );
+                        })()}
                       </div>
 
                       <button

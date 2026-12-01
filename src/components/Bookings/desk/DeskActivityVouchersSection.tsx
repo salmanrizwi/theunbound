@@ -3,7 +3,6 @@ import { Booking, BookingVoucher, User } from '../../../types';
 import { AppDatabase } from '../../../services/db';
 import { isInternalStaff } from '../../../services/permissionEngine';
 import { VoucherDocumentView } from '../VoucherDocumentView';
-import { generateActivityVoucherPDF } from '../../../services/bookingDocumentPdfService';
 import { 
   FileText, 
   Plus, 
@@ -474,7 +473,8 @@ TheUnbound Operations Team`
                     </button>
 
                     <button
-                      onClick={() => {
+                      onClick={async () => {
+                        const { generateActivityVoucherPDF } = await import('../../../services/bookingDocumentPdfService');
                         const pdfRes = generateActivityVoucherPDF(voucher, booking, db.getCentralCompanyProfile());
                         pdfRes.download();
                       }}

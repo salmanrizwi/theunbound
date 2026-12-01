@@ -113,6 +113,7 @@ export class EmailNotificationService {
     meta?: {
       quoteId?: string;
       bookingId?: string;
+      bookingOrderId?: string;
       leadId?: string;
       recipientType?: 'BUYER' | 'B2B_AGENT' | 'DMC_OPS' | 'ADMIN' | 'SUPPLIER';
       eventType?: CommunicationEventType;
@@ -122,6 +123,11 @@ export class EmailNotificationService {
       cc?: string[];
       senderName?: string;
       senderEmail?: string;
+      attachments?: Array<{
+        filename: string;
+        mimeType: string;
+        contentBase64: string;
+      }>;
     },
     textBody?: string
   ): Promise<{
@@ -201,9 +207,11 @@ export class EmailNotificationService {
             subject,
             htmlBody,
             textBody,
+            attachments: meta?.attachments,
             meta: {
               quoteId: meta?.quoteId,
               bookingId: meta?.bookingId,
+              bookingOrderId: meta?.bookingOrderId,
               leadId: meta?.leadId,
               recipientType,
               eventType,

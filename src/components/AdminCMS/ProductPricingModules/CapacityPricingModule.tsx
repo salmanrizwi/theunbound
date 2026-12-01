@@ -1,5 +1,5 @@
-import React, { useState, useMemo } from 'react';
-import { CurrencyCode, TransferVehicleConfig, TieredPrice } from '../../../types';
+import React, { useState, useEffect } from 'react';
+import { CurrencyCode, TransferVehicleConfig, TieredPrice, VehicleMaster, YachtMaster } from '../../../types';
 import { formatCurrency } from '../../../services/pricingEngine';
 import { Car, Ship, Users, Calculator, Gauge, Plus, Trash2, Copy, Layers } from 'lucide-react';
 import { AppDatabase } from '../../../services/db';
@@ -67,20 +67,34 @@ export const CapacityPricingModule: React.FC<CapacityPricingModuleProps> = ({
     return Math.round(net + markupAmt + taxAmt + fee);
   };
 
-  const availableVehicles = useMemo(() => {
+  const [availableVehicles, setAvailableVehicles] = useState<VehicleMaster[]>(() => {
     try {
       return AppDatabase.getInstance().getVehicles().filter(v => v.status !== 'INACTIVE');
     } catch {
       return [];
     }
-  }, []);
+  });
 
-  const availableYachts = useMemo(() => {
+  const [availableYachts, setAvailableYachts] = useState<YachtMaster[]>(() => {
     try {
       return AppDatabase.getInstance().getYachts().filter(y => y.status !== 'INACTIVE');
     } catch {
       return [];
     }
+  });
+
+  useEffect(() => {
+    const db = AppDatabase.getInstance();
+    const syncAssets = () => {
+      try {
+        setAvailableVehicles(db.getVehicles().filter(v => v.status !== 'INACTIVE'));
+        setAvailableYachts(db.getYachts().filter(y => y.status !== 'INACTIVE'));
+      } catch {}
+    };
+    syncAssets();
+    const unsub = db.subscribeToCollections(['master_vehicles', 'master_yachts'], syncAssets);
+    void db.ensureSecondaryCollectionsHydrated();
+    return () => unsub();
   }, []);
 
   const handleUpdateTier = (

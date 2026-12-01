@@ -1,5 +1,4 @@
-import { ref, uploadBytes, getDownloadURL, deleteObject } from 'firebase/storage';
-import { getFirebaseStorage } from './firebase';
+import { getFirebaseStorageAsync } from './firebase';
 import { fileToDataUrl } from '../utils/imageUtils';
 
 export interface StorageUploadResult {
@@ -71,9 +70,10 @@ export async function uploadAffiliationLogo(
   const safeId = affiliationId ? affiliationId.replace(/[^a-zA-Z0-9_-]/g, '_') : 'aff';
   const storagePath = `affiliations/logos/${safeId}_${Date.now()}_${cleanName}`;
 
-  const storageInstance = getFirebaseStorage();
+  const storageInstance = await getFirebaseStorageAsync();
   if (storageInstance) {
     try {
+      const { ref, uploadBytes, getDownloadURL } = await import('firebase/storage');
       const storageRef = ref(storageInstance, storagePath);
       const snapshot = await uploadBytes(storageRef, file, {
         contentType: file.type || 'image/png'
@@ -122,9 +122,10 @@ export async function uploadSectionBanner(file: File): Promise<StorageUploadResu
   const cleanName = file.name.replace(/[^a-zA-Z0-9._-]/g, '_');
   const storagePath = `affiliations/banners/section_banner_${Date.now()}_${cleanName}`;
 
-  const storageInstance = getFirebaseStorage();
+  const storageInstance = await getFirebaseStorageAsync();
   if (storageInstance) {
     try {
+      const { ref, uploadBytes, getDownloadURL } = await import('firebase/storage');
       const storageRef = ref(storageInstance, storagePath);
       const snapshot = await uploadBytes(storageRef, file, {
         contentType: file.type || 'image/jpeg'
@@ -160,8 +161,9 @@ export async function uploadSectionBanner(file: File): Promise<StorageUploadResu
 export async function deleteUploadedImage(storagePath?: string): Promise<boolean> {
   if (!storagePath) return false;
   try {
-    const storageInstance = getFirebaseStorage();
+    const storageInstance = await getFirebaseStorageAsync();
     if (!storageInstance) return false;
+    const { ref, deleteObject } = await import('firebase/storage');
     const storageRef = ref(storageInstance, storagePath);
     await deleteObject(storageRef);
     return true;

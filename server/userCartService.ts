@@ -52,15 +52,48 @@ export type CartCallerVerifier = (
   { ok: true; caller: VerifiedCartCaller } | { ok: false; status: number; error: string }
 >;
 
-function computeIsAuthorisedCartAdmin(params: {
+export function computeIsAuthorisedCartAdmin(params: {
   email: string;
   role: string;
+  userType?: string;
   approvalStatus: string;
+  userDoc?: Record<string, any> | null;
 }): boolean {
   const normalizedEmail = params.email.trim().toLowerCase();
   if (MASTER_ADMIN_EMAILS.has(normalizedEmail)) return true;
+
+  const role = String(params.role || '').toUpperCase();
+  const userType = String(params.userType || role).toUpperCase();
+  if (
+    role === 'BUYER' ||
+    userType === 'BUYER' ||
+    role === 'B2B_AGENT' ||
+    role === 'AGENT' ||
+    role === 'AGENCY_OWNER' ||
+    role === 'VIEWER' ||
+    role === 'PUBLIC'
+  ) {
+    return false;
+  }
+
   if (params.approvalStatus !== 'APPROVED') return false;
-  return params.role === 'ADMIN' || params.role === 'SUPER_ADMIN';
+  if (role === 'SUPER_ADMIN') return true;
+
+  const perms = params.userDoc?.permissions;
+  if (perms && perms.canAccessCMS === false) return false;
+
+  if (role === 'ADMIN') {
+    if (perms?.canManageAgentCarts === false) return false;
+    if (perms?.cmsFinance?.enabled === false && perms?.canManageAgentCarts !== true) return false;
+    if (perms?.cmsFinance?.accountManagement === false && perms?.canManageAgentCarts !== true) return false;
+    return true;
+  }
+
+  if (role === 'TEAM_MEMBER' || role === 'DMC_STAFF') {
+    return perms?.canManageAgentCarts === true;
+  }
+
+  return false;
 }
 
 export async function verifyAuthenticatedCartCaller(
@@ -111,7 +144,13 @@ export async function verifyAuthenticatedCartCaller(
     };
   }
 
-  const isAdmin = computeIsAuthorisedCartAdmin({ email, role, approvalStatus });
+  const isAdmin = computeIsAuthorisedCartAdmin({
+    email,
+    role,
+    userType,
+    approvalStatus,
+    userDoc
+  });
   if (!isAdmin && approvalStatus !== 'APPROVED') {
     return {
       ok: false,
@@ -243,6 +282,65 @@ async function fsListPath(
   return docs.map((d) => d.data);
 }
 
+/**
+ * Queries `users/{ownerUid}/cart` using Firestore REST `:runQuery` with an explicit
+ * `ownerUid == ownerUid` field filter so Pillar-8 `allow list` rules
+ * (`resource.data.ownerUid == request.auth.uid`) succeed for B2B Agents as well as Admins.
+ */
+export async function fsQueryUserCart(
+  ownerUid: string,
+  token: string,
+  limit = 500
+): Promise<ListedFirestoreDoc[]> {
+  const url = `${getFirestoreBaseUrl()}/users/${encodeURIComponent(ownerUid)}:runQuery`;
+  const res = await fetch(url, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${token}`,
+      'Content-Type': 'application/json'
+    },
+    body: JSON.stringify({
+      structuredQuery: {
+        from: [{ collectionId: 'cart' }],
+        where: {
+          fieldFilter: {
+            field: { fieldPath: 'ownerUid' },
+            op: 'EQUAL',
+            value: { stringValue: ownerUid }
+          }
+        },
+        limit
+      }
+    }),
+    signal: AbortSignal.timeout(10000)
+  });
+
+  if (res.status === 404) return [];
+  if (!res.ok) {
+    const errText = await res.text().catch(() => '');
+    const err: any = new Error(`Firestore runQuery failed (${res.status}): ${errText}`);
+    err.status = res.status;
+    throw err;
+  }
+
+  const rows = (await res.json()) as any[];
+  if (!Array.isArray(rows)) return [];
+
+  const results: ListedFirestoreDoc[] = [];
+  for (const row of rows) {
+    const doc = row?.document;
+    if (!doc) continue;
+    const data = fromFirestoreDocument(doc);
+    if (data) {
+      results.push({
+        name: String(doc.name || ''),
+        data
+      });
+    }
+  }
+  return results;
+}
+
 async function fsWritePath(
   docPath: string,
   data: Record<string, any>,
@@ -323,8 +421,8 @@ export class FirestoreUserCartApiStore implements UserCartApiStoreAdapter {
   }
 
   async listUserCart(ownerUid: string, token: string): Promise<UserCartItemDocument[]> {
-    const docs = await fsListPath(`users/${encodeURIComponent(ownerUid)}/cart`, token);
-    return (docs as UserCartItemDocument[])
+    const docs = await fsQueryUserCart(ownerUid, token, 500);
+    return (docs.map((d) => d.data) as UserCartItemDocument[])
       .filter((d) => d && d.ownerUid === ownerUid && d.status === 'ACTIVE')
       .sort((a, b) => String(a.addedAt || '').localeCompare(String(b.addedAt || '')));
   }
@@ -370,19 +468,40 @@ export class FirestoreUserCartApiStore implements UserCartApiStoreAdapter {
 
   async clearUserCart(ownerUid: string, token: string): Promise<number> {
     const collectionPath = `users/${encodeURIComponent(ownerUid)}/cart`;
-    const docs = await fsListAllDocs(collectionPath, token);
     const dbRootPath = getServerFirestoreDatabasePath();
-    const docNamesToDelete = docs
-      .filter(({ data }) => !data?.ownerUid || data.ownerUid === ownerUid)
-      .map(({ name, data }) => {
-        if (name) return name;
-        const id = sanitizeCartItemId(String(data?.cartItemId || ''));
-        return `${dbRootPath}/${collectionPath}/${encodeURIComponent(id)}`;
-      })
-      .filter(Boolean);
+    let totalDeleted = 0;
 
-    if (docNamesToDelete.length === 0) return 0;
-    return fsCommitBatchDeletes(docNamesToDelete, token);
+    // Loop chunked queries + batch deletes until zero owner-matched documents remain
+    for (let iteration = 0; iteration < 50; iteration++) {
+      const docs = await fsQueryUserCart(ownerUid, token, FIRESTORE_BATCH_DELETE_CHUNK_SIZE);
+      const docNamesToDelete = docs
+        .filter(({ data }) => !data?.ownerUid || data.ownerUid === ownerUid)
+        .map(({ name, data }) => {
+          if (name) return name;
+          const id = sanitizeCartItemId(String(data?.cartItemId || ''));
+          return `${dbRootPath}/${collectionPath}/${encodeURIComponent(id)}`;
+        })
+        .filter(Boolean);
+
+      if (docNamesToDelete.length === 0) break;
+
+      try {
+        const deletedChunk = await fsCommitBatchDeletes(docNamesToDelete, token);
+        totalDeleted += deletedChunk;
+      } catch (err: any) {
+        if (err && typeof err === 'object') {
+          err.partialDeletedCount = totalDeleted;
+        }
+        throw err;
+      }
+
+      if (docs.length < FIRESTORE_BATCH_DELETE_CHUNK_SIZE) {
+        // Verify one final pass only if we deleted a full chunk; short chunk means done
+        break;
+      }
+    }
+
+    return totalDeleted;
   }
 
   async listQuarantinedItems(token: string): Promise<QuarantinedLegacyCartItem[]> {
@@ -548,6 +667,10 @@ export function createUserCartRouter(options?: {
   const verifyCaller = options?.verifyCaller || verifyAuthenticatedCartCaller;
   const lastClearedAtByUid = new Map<string, string>();
   const revisionByUid = new Map<string, number>();
+  const activeClearByUid = new Map<
+    string,
+    Promise<{ removedCount: number; clearedAt: string; revision: number }>
+  >();
 
   const bumpRevision = (uid: string): number => {
     const next = (revisionByUid.get(uid) || 0) + 1;
@@ -602,6 +725,11 @@ export function createUserCartRouter(options?: {
       return res.status(auth.status).json({ error: auth.error });
     }
     const { caller } = auth;
+    if (activeClearByUid.has(caller.uid)) {
+      return res.status(409).json({
+        error: 'Cart clear is currently in progress. Please wait for clearing to finish before adding items.'
+      });
+    }
     const body = req.body || {};
 
     // Reject cross-user ownership spoofing immediately with 403
@@ -672,6 +800,11 @@ export function createUserCartRouter(options?: {
       return res.status(auth.status).json({ error: auth.error });
     }
     const { caller } = auth;
+    if (activeClearByUid.has(caller.uid)) {
+      return res.status(409).json({
+        error: 'Cart clear is currently in progress. Please wait for clearing to finish before updating items.'
+      });
+    }
     const cartItemId = String(req.params.cartItemId || '').trim();
     if (!isValidCartDocumentId(cartItemId)) {
       return res.status(400).json({ error: 'Invalid cartItemId parameter.' });
@@ -781,21 +914,32 @@ export function createUserCartRouter(options?: {
     const { caller } = auth;
 
     try {
-      const removedCount = await store.clearUserCart(caller.uid, caller.idToken);
-      const clearedAt = new Date().toISOString();
-      lastClearedAtByUid.set(caller.uid, clearedAt);
-      const revision = bumpRevision(caller.uid);
+      let clearPromise = activeClearByUid.get(caller.uid);
+      if (!clearPromise) {
+        clearPromise = (async () => {
+          const removedCount = await store.clearUserCart(caller.uid, caller.idToken);
+          const clearedAt = new Date().toISOString();
+          lastClearedAtByUid.set(caller.uid, clearedAt);
+          const revision = bumpRevision(caller.uid);
+          return { removedCount, clearedAt, revision };
+        })();
+        activeClearByUid.set(caller.uid, clearPromise);
+      }
+
+      const result = await clearPromise;
       return res.status(200).json({
         cleared: true,
         ownerUid: caller.uid,
-        removedCount,
-        clearedAt,
-        revision
+        removedCount: result.removedCount,
+        clearedAt: result.clearedAt,
+        revision: result.revision
       });
     } catch (err: any) {
       return res.status(mapStoreErrorStatus(err)).json({
         error: err?.message || 'Failed to clear user cart.'
       });
+    } finally {
+      activeClearByUid.delete(caller.uid);
     }
   });
 
@@ -955,6 +1099,124 @@ export function createAdminUserCartRouter(options?: {
     }
   });
 
+  // PATCH /api/admin/agents/:targetUid/cart/items/:cartItemId — Admin edits item config in target agent's cart
+  router.patch('/agents/:targetUid/cart/items/:cartItemId', async (req: Request, res: Response) => {
+    const admin = await requireAuthorisedAdmin(req, res);
+    if (!admin) return;
+
+    const targetUid = String(req.params.targetUid || '').trim();
+    const cartItemId = String(req.params.cartItemId || '').trim();
+    if (!isValidCartDocumentId(targetUid) || !isValidCartDocumentId(cartItemId)) {
+      return res.status(400).json({ error: 'Invalid targetUid or cartItemId parameter.' });
+    }
+
+    const body = req.body || {};
+    if (body.ownerUid && body.ownerUid !== targetUid) {
+      return res.status(403).json({
+        error: 'Forbidden: ownerUid on an existing cart item is immutable and cannot be changed.'
+      });
+    }
+
+    try {
+      const targetUser = await store.getUserProfile(targetUid, admin.idToken);
+      if (!targetUser) {
+        return res.status(404).json({ error: `Target agent UID "${targetUid}" does not exist.` });
+      }
+      const existing = await store.getUserCartItem(targetUid, cartItemId, admin.idToken);
+      if (!existing) {
+        return res.status(404).json({ error: `Cart item "${cartItemId}" not found for target agent "${targetUid}".` });
+      }
+      if (existing.ownerUid !== targetUid) {
+        return res.status(403).json({ error: 'Forbidden: Existing cart item ownerUid mismatch.' });
+      }
+
+      const incomingQuoteItem = parseQuoteItemFromRequestBody(body);
+      const mergedQuoteItem: QuoteItem = {
+        ...existing.itemPayload,
+        ...(incomingQuoteItem || {}),
+        ...(body.pax || body.passengerConfig
+          ? { pax: { ...existing.itemPayload.pax, ...(body.pax || body.passengerConfig) } }
+          : {}),
+        ...(typeof body.selectedServiceDate === 'string'
+          ? { travelDate: body.selectedServiceDate }
+          : {}),
+        ...(typeof body.serviceTime === 'string'
+          ? { serviceTime: body.serviceTime }
+          : {}),
+        ...(typeof body.notes === 'string' ? { notes: body.notes } : {}),
+        ...(body.selectedOptions && typeof body.selectedOptions === 'object'
+          ? { selected_options: { ...(existing.itemPayload.selected_options || {}), ...body.selectedOptions } }
+          : {}),
+        id: existing.cartItemId
+      };
+
+      const adminNote =
+        typeof body.adminNote === 'string' ? body.adminNote.trim().slice(0, 1000) : existing.adminNote;
+
+      const updatedDoc = buildUserCartItemDocument({
+        ownerUid: targetUid,
+        agencyId: existing.agencyId ?? targetUser.companyId ?? targetUser.agencyId ?? null,
+        quoteItem: mergedQuoteItem,
+        addedByUid: existing.addedByUid,
+        addedByRole: existing.addedByRole,
+        addedByName: existing.addedByName,
+        addedByEmail: existing.addedByEmail,
+        adminNote,
+        existingDoc: existing
+      });
+
+      if (typeof body.quantity === 'number' && Number.isFinite(body.quantity) && body.quantity >= 1) {
+        updatedDoc.quantity = Math.floor(body.quantity);
+      }
+
+      await store.saveUserCartItem(targetUid, updatedDoc, admin.idToken, false);
+
+      const nowIso = updatedDoc.updatedAt;
+      const auditId = sanitizeCartItemId(`audit_cart_upd_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`);
+      await store.saveAuditLog(
+        {
+          id: auditId,
+          userId: admin.uid,
+          userName: admin.name,
+          userEmail: admin.email,
+          userRole: admin.role,
+          action: 'ADMIN_UPDATED_AGENT_CART_ITEM',
+          module: 'B2B_CART',
+          recordId: cartItemId,
+          targetUid,
+          targetEmail: targetUser.email || '',
+          productId: updatedDoc.productId,
+          productName: updatedDoc.productName,
+          before: {
+            selectedServiceDate: existing.selectedServiceDate,
+            quantity: existing.quantity,
+            passengerConfig: existing.passengerConfig,
+            selectedOptions: existing.selectedOptions
+          },
+          after: {
+            selectedServiceDate: updatedDoc.selectedServiceDate,
+            quantity: updatedDoc.quantity,
+            passengerConfig: updatedDoc.passengerConfig,
+            selectedOptions: updatedDoc.selectedOptions
+          },
+          details: `Admin ${admin.name} (${admin.uid}) updated "${updatedDoc.productName}" (${cartItemId}) in target agent UID ${targetUid} cart.`,
+          timestamp: nowIso
+        },
+        admin.idToken
+      );
+
+      return res.status(200).json({
+        ownerUid: targetUid,
+        updatedByUid: admin.uid,
+        item: updatedDoc
+      });
+    } catch (err: any) {
+      return res.status(mapStoreErrorStatus(err)).json({
+        error: err?.message || 'Failed to update target agent cart item.'
+      });
+    }
+  });
+
   // DELETE /api/admin/agents/:targetUid/cart/items/:cartItemId — Admin removes item from target agent's cart
   router.delete('/agents/:targetUid/cart/items/:cartItemId', async (req: Request, res: Response) => {
     const admin = await requireAuthorisedAdmin(req, res);
@@ -967,6 +1229,7 @@ export function createAdminUserCartRouter(options?: {
     }
 
     try {
+      const beforeDoc = await store.getUserCartItem(targetUid, cartItemId, admin.idToken).catch(() => null);
       await store.deleteUserCartItem(targetUid, cartItemId, admin.idToken);
       const auditId = sanitizeCartItemId(`audit_cart_rm_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`);
       await store.saveAuditLog(
@@ -974,12 +1237,24 @@ export function createAdminUserCartRouter(options?: {
           id: auditId,
           userId: admin.uid,
           userName: admin.name,
+          userEmail: admin.email,
           userRole: admin.role,
           action: 'ADMIN_REMOVED_AGENT_CART_ITEM',
           module: 'B2B_CART',
           recordId: cartItemId,
           targetUid,
-          details: `Admin ${admin.name} (${admin.uid}) removed cart item ${cartItemId} from target agent UID ${targetUid}.`,
+          productId: beforeDoc?.productId || null,
+          productName: beforeDoc?.productName || null,
+          before: beforeDoc
+            ? {
+                productId: beforeDoc.productId,
+                productName: beforeDoc.productName,
+                selectedServiceDate: beforeDoc.selectedServiceDate,
+                passengerConfig: beforeDoc.passengerConfig
+              }
+            : null,
+          after: null,
+          details: `Admin ${admin.name} (${admin.uid}) removed cart item ${cartItemId} (${beforeDoc?.productName || 'Item'}) from target agent UID ${targetUid}.`,
           timestamp: new Date().toISOString()
         },
         admin.idToken
@@ -993,6 +1268,62 @@ export function createAdminUserCartRouter(options?: {
     } catch (err: any) {
       return res.status(mapStoreErrorStatus(err)).json({
         error: err?.message || 'Failed to remove target agent cart item.'
+      });
+    }
+  });
+
+  // DELETE /api/admin/agents/:targetUid/cart — Admin clears strictly target agent's isolated cart
+  router.delete('/agents/:targetUid/cart', async (req: Request, res: Response) => {
+    const admin = await requireAuthorisedAdmin(req, res);
+    if (!admin) return;
+
+    const targetUid = String(req.params.targetUid || '').trim();
+    if (!isValidCartDocumentId(targetUid)) {
+      return res.status(400).json({ error: 'Invalid targetUid parameter.' });
+    }
+
+    try {
+      const targetUser = await store.getUserProfile(targetUid, admin.idToken);
+      if (!targetUser) {
+        return res.status(404).json({ error: `Target agent UID "${targetUid}" does not exist.` });
+      }
+      const beforeItems = await store.listUserCart(targetUid, admin.idToken);
+      const removedCount = await store.clearUserCart(targetUid, admin.idToken);
+      const clearedAt = new Date().toISOString();
+
+      const auditId = sanitizeCartItemId(`audit_cart_clr_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`);
+      await store.saveAuditLog(
+        {
+          id: auditId,
+          userId: admin.uid,
+          userName: admin.name,
+          userEmail: admin.email,
+          userRole: admin.role,
+          action: 'ADMIN_CLEARED_AGENT_CART',
+          module: 'B2B_CART',
+          recordId: targetUid,
+          targetUid,
+          targetEmail: targetUser.email || '',
+          before: {
+            count: beforeItems.length,
+            cartItemIds: beforeItems.map((i) => i.cartItemId)
+          },
+          after: { count: 0 },
+          details: `Admin ${admin.name} (${admin.uid}) cleared ${removedCount} item(s) from target agent ${targetUser.name || targetUid} (UID: ${targetUid}) cart.`,
+          timestamp: clearedAt
+        },
+        admin.idToken
+      );
+
+      return res.status(200).json({
+        cleared: true,
+        targetUid,
+        removedCount,
+        clearedAt
+      });
+    } catch (err: any) {
+      return res.status(mapStoreErrorStatus(err)).json({
+        error: err?.message || 'Failed to clear target agent cart.'
       });
     }
   });

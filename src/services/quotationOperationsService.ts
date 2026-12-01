@@ -1,6 +1,6 @@
 import { doc, setDoc } from 'firebase/firestore';
 import { auth, db as firestoreDb } from './firebase';
-import { cleanFirestoreUndefined } from './quotationVersionStorage';
+import { cleanFirestoreUndefined } from './quotationMasterCompact';
 
 export type QuotationOperationType =
   | 'SAVE_DRAFT'

@@ -8,6 +8,14 @@ import { canUserAccessB2BInventory } from '../services/permissionEngine';
 import { googleCalendarAutomation } from '../services/googleCalendarAutomationService';
 import { inventoryVisibilityService } from '../services/inventoryVisibilityService';
 import { analyzeQuotationDestinationEligibility } from '../services/destinationVisibility';
+import {
+  buildBookingItemFromQuoteItem,
+  computeQuoteDayItemSequenceMap,
+  extractAuthoritativeItineraryDays,
+  extractQuoteDayMaps,
+  extractQuoteNarrativeAndOverview
+} from '../services/bookingOperationsSyncService';
+import { sortItemsByQuotationSequence } from '../services/supplierAllocationEngine';
 import { 
   X, 
   ShieldCheck, 
@@ -248,62 +256,63 @@ export const BookingModal: React.FC<BookingModalProps> = ({
       let travelStartDate = travelDate;
       let travelEndDate = travelDate;
 
+      let extraBookingFields: Partial<Booking> = {};
       if (quotation) {
-        // Items from quotation
+        // Items from quotation via canonical booking operations builder
         const qItems = quotation.items || [];
-        bookingItems = qItems.map(item => {
-          const resolvedTierId =
-            item.ticketTierId ||
-            (item.calculation as any)?.selectedTicketTierId ||
-            item.selected_options?.ticketTierId ||
-            item.configuration_snapshot?.ticketTierId;
-          const resolvedTierName =
-            item.ticketTierName ||
-            (item.calculation as any)?.selectedTicketTierName ||
-            item.selected_options?.ticketTierName ||
-            item.configuration_snapshot?.ticketTierName;
-          const resolvedTierDescription =
-            item.ticketTierDescription ||
-            (item.calculation as any)?.selectedTicketTierDescription ||
-            item.selected_options?.ticketTierDescription ||
-            item.configuration_snapshot?.ticketTierDescription;
+        const quoteSeqResult = computeQuoteDayItemSequenceMap(quotation);
+        const quoteDayMaps = extractQuoteDayMaps(quotation);
+        const quoteItineraryDays = extractAuthoritativeItineraryDays(quotation);
+        const quoteNarrativeOverview = extractQuoteNarrativeAndOverview(quotation);
 
-          return {
-            id: `item-${Date.now()}-${Math.random().toString(36).substr(2, 6)}`,
-            productId: item.product.id,
-            productName: item.product.name,
-            productSku: item.product.sku,
-            destinationName: item.product.destinationName,
-            city: item.product.city,
-            category: item.product.category,
-            travelDate: item.travelDate,
-            adults: item.pax.adults,
-            children: item.pax.children,
-            infants: item.pax.infants,
-            totalPax: item.pax.adults + item.pax.children + item.pax.infants,
-            selectedAddonNames: item.selectedAddonIds?.map(aid => 
-              item.product.addons?.find(a => a.id === aid)?.name || aid
-            ),
-            ...(resolvedTierId ? { ticketTierId: resolvedTierId } : {}),
-            ...(resolvedTierName ? { ticketTierName: resolvedTierName } : {}),
-            ...(resolvedTierDescription ? { ticketTierDescription: resolvedTierDescription } : {}),
-            unitNetPrice: item.calculation.totalNetCost,
-            unitSellingPrice: item.calculation.finalTotalSellingPrice,
-            totalPrice: item.calculation.finalTotalSellingPrice,
-            currency: quotation.currency,
-            railJourneyDetails: item.railJourneyDetails,
-            japanRailJourneySnapshot: item.japanRailJourneySnapshot,
-            shinkansenJourneyPayload: (item as any).shinkansenJourneyPayload || (item as any).metadata?.shinkansenJourneyPayload,
-            serviceTime: item.serviceTime,
-            notes: item.notes
-          };
-        });
+        bookingItems = sortItemsByQuotationSequence(
+          qItems.map((item, idx) => {
+            const seqInfo =
+              (item.id ? quoteSeqResult.byItemId.get(item.id) : undefined) ||
+              quoteSeqResult.byIndex[idx];
+            const masterProd = item.product?.id ? db.getProductById(item.product.id) : undefined;
+            const masterHotel = (item as any).hotelId ? db.getHotelById((item as any).hotelId) : undefined;
+            const netCost = item.calculation?.totalNetCost ?? 0;
+            const finalSellingPrice =
+              (item as any).finalCustomerSellingPrice ??
+              item.calculation?.finalTotalSellingPrice ??
+              (item.calculation as any)?.sellingPriceFinal ??
+              0;
 
-        if (qItems.length > 0) {
+            return buildBookingItemFromQuoteItem({
+              item,
+              quote: quotation,
+              masterProduct: masterProd,
+              masterHotel,
+              finalSellingPrice,
+              netCost,
+              quotationSequence: seqInfo?.reliable ? seqInfo.quotationSequence : undefined,
+              daySequence: seqInfo?.reliable ? seqInfo.daySequence : undefined,
+              dayItemSequence: seqInfo?.reliable ? seqInfo.dayItemSequence : undefined
+            });
+          })
+        );
+
+        extraBookingFields = {
+          ...(quoteNarrativeOverview ? { itineraryOverview: quoteNarrativeOverview, bookingNarrative: quoteNarrativeOverview } : {}),
+          ...(quoteItineraryDays.length > 0 ? { itineraryDays: quoteItineraryDays } : {}),
+          ...(Object.keys(quoteDayMaps.dayOverviews).length > 0 ? { dayOverviews: quoteDayMaps.dayOverviews } : {}),
+          ...(Object.keys(quoteDayMaps.dayDescriptions).length > 0 ? { dayDescriptions: quoteDayMaps.dayDescriptions } : {}),
+          ...(Object.keys(quoteDayMaps.dayThemes).length > 0 ? { dayThemes: quoteDayMaps.dayThemes } : {}),
+          ...(Object.keys(quoteDayMaps.dayNotes).length > 0 ? { dayNotes: quoteDayMaps.dayNotes } : {})
+        };
+
+        if (quotation.travelStartDate) {
+          travelStartDate = quotation.travelStartDate;
+        }
+        if (quotation.travelEndDate) {
+          travelEndDate = quotation.travelEndDate;
+        }
+        if ((!quotation.travelStartDate || !quotation.travelEndDate) && qItems.length > 0) {
           const dates = qItems.map(i => i.travelDate).filter(Boolean).sort();
           if (dates.length > 0) {
-            travelStartDate = dates[0];
-            travelEndDate = dates[dates.length - 1];
+            if (!quotation.travelStartDate) travelStartDate = dates[0];
+            if (!quotation.travelEndDate) travelEndDate = dates[dates.length - 1];
           }
         }
       } else if (packageItem) {
@@ -363,6 +372,7 @@ export const BookingModal: React.FC<BookingModalProps> = ({
 
       // Create and dispatch the booking
       const newBooking = db.createBooking({
+        ...extraBookingFields,
         sourceType: quotation ? 'QUOTATION' : packageItem ? 'PACKAGE' : 'PRODUCT_DIRECT',
         quoteId: quotation?.id,
         quoteNumber: quotation?.quoteNumber,

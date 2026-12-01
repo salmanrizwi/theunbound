@@ -873,7 +873,11 @@
         "status": { "type": "string", "required": true, "enum": ["ACTIVE", "INACTIVE", "MAINTENANCE", "ARCHIVED"] },
         "notes": { "type": "string", "required": false },
         "createdAt": { "type": "string", "required": true },
-        "updatedAt": { "type": "string", "required": true }
+        "updatedAt": { "type": "string", "required": true },
+        "updatedBy": { "type": "string", "required": false },
+        "updatedByEmail": { "type": "string", "required": false },
+        "updatedByRole": { "type": "string", "required": false },
+        "isDeleted": { "type": "boolean", "required": false }
       }
     },
     "YachtMaster": {
@@ -896,7 +900,11 @@
         "status": { "type": "string", "required": true, "enum": ["ACTIVE", "INACTIVE", "MAINTENANCE", "ARCHIVED"] },
         "notes": { "type": "string", "required": false },
         "createdAt": { "type": "string", "required": true },
-        "updatedAt": { "type": "string", "required": true }
+        "updatedAt": { "type": "string", "required": true },
+        "updatedBy": { "type": "string", "required": false },
+        "updatedByEmail": { "type": "string", "required": false },
+        "updatedByRole": { "type": "string", "required": false },
+        "isDeleted": { "type": "boolean", "required": false }
       }
     },
     "FerryMaster": {
@@ -920,7 +928,11 @@
         "status": { "type": "string", "required": true, "enum": ["ACTIVE", "INACTIVE", "MAINTENANCE", "ARCHIVED"] },
         "notes": { "type": "string", "required": false },
         "createdAt": { "type": "string", "required": true },
-        "updatedAt": { "type": "string", "required": true }
+        "updatedAt": { "type": "string", "required": true },
+        "updatedBy": { "type": "string", "required": false },
+        "updatedByEmail": { "type": "string", "required": false },
+        "updatedByRole": { "type": "string", "required": false },
+        "isDeleted": { "type": "boolean", "required": false }
       }
     },
     "ImageMetadata": {
@@ -1789,6 +1801,62 @@
         "blockedReason": { "type": "string", "required": false, "maxLength": 2000 },
         "relatedReference": { "type": "string", "required": false, "maxLength": 256 },
         "idempotencyKey": { "type": "string", "required": false, "maxLength": 256 }
+      }
+    },
+    "BookingOrder": {
+      "collection": "booking_orders",
+      "fields": {
+        "id": { "type": "string", "required": true, "maxLength": 128 },
+        "orderNumber": { "type": "string", "required": true, "maxLength": 80 },
+        "version": { "type": "number", "required": true },
+        "parentOrderId": { "type": "string", "required": false, "maxLength": 128 },
+        "bookingId": { "type": "string", "required": true, "maxLength": 128 },
+        "bookingReference": { "type": "string", "required": true, "maxLength": 80 },
+        "status": { "type": "string", "required": true, "enum": ["DRAFT", "GENERATED", "SENT_TO_SUPPLIER", "AWAITING_CONFIRMATION", "CONFIRMED", "AMENDMENT_REQUIRED", "SUPERSEDED", "CANCELLED"] },
+        "allocationType": { "type": "string", "required": true, "enum": ["INDIVIDUAL", "CONSOLIDATED", "NONE"] },
+        "supplierAllocationId": { "type": "string", "required": false, "maxLength": 160 },
+        "supplierId": { "type": "string", "required": false, "maxLength": 128 },
+        "supplierName": { "type": "string", "required": true, "maxLength": 240 },
+        "supplierEmail": { "type": "string", "required": false, "maxLength": 200 },
+        "supplierPhone": { "type": "string", "required": false, "maxLength": 80 },
+        "supplierContactPerson": { "type": "string", "required": false, "maxLength": 160 },
+        "destination": { "type": "string", "required": false, "maxLength": 160 },
+        "travelStartDate": { "type": "string", "required": false, "maxLength": 32 },
+        "travelEndDate": { "type": "string", "required": false, "maxLength": 32 },
+        "leadTravelerName": { "type": "string", "required": false, "maxLength": 200 },
+        "totalBookingPax": { "type": "number", "required": false },
+        "quotationNarrativeOverview": { "type": "string", "required": false, "maxLength": 60000 },
+        "serviceItemIds": { "type": "array", "required": true },
+        "items": { "type": "array", "required": true },
+        "currency": { "type": "string", "required": true, "maxLength": 10 },
+        "totalNettPrice": { "type": "number", "required": true },
+        "consolidatedNettPrice": { "type": "number", "required": false },
+        "consolidatedOriginalNettPrice": { "type": "number", "required": false },
+        "consolidatedOriginalCurrency": { "type": "string", "required": false, "maxLength": 10 },
+        "useConsolidatedPrice": { "type": "boolean", "required": false },
+        "fxSnapshot": { "type": "object", "required": false },
+        "isPendingSupplierCost": { "type": "boolean", "required": true },
+        "hasCommercialMismatch": { "type": "boolean", "required": false },
+        "specialOperationalNotes": { "type": "string", "required": false, "maxLength": 10000 },
+        "supplierTermsNotes": { "type": "string", "required": false, "maxLength": 10000 },
+        "amendmentNotice": { "type": "string", "required": false, "maxLength": 5000 },
+        "supplierConfirmationRef": { "type": "string", "required": false, "maxLength": 160 },
+        "confirmedAt": { "type": "string", "required": false, "maxLength": 64 },
+        "confirmedBy": { "type": "string", "required": false, "maxLength": 128 },
+        "cancellationReason": { "type": "string", "required": false, "maxLength": 2000 },
+        "cancelledAt": { "type": "string", "required": false, "maxLength": 64 },
+        "cancelledBy": { "type": "string", "required": false, "maxLength": 128 },
+        "cancelledByName": { "type": "string", "required": false, "maxLength": 160 },
+        "versionHistory": { "type": "array", "required": true },
+        "documents": { "type": "array", "required": true },
+        "emailHistory": { "type": "array", "required": true },
+        "idempotencyKey": { "type": "string", "required": false, "maxLength": 256 },
+        "createdBy": { "type": "string", "required": true, "maxLength": 128 },
+        "createdByName": { "type": "string", "required": true, "maxLength": 160 },
+        "createdAt": { "type": "string", "required": true, "maxLength": 64 },
+        "updatedBy": { "type": "string", "required": true, "maxLength": 128 },
+        "updatedByName": { "type": "string", "required": true, "maxLength": 160 },
+        "updatedAt": { "type": "string", "required": true, "maxLength": 64 }
       }
     }
   }

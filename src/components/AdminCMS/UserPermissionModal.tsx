@@ -409,7 +409,15 @@ export const UserPermissionModal: React.FC<UserPermissionModalProps> = ({
         canAccessRoster: perms.cmsOperations?.rosterAndRoles ?? (role === 'SUPER_ADMIN' || role === 'ADMIN' || role === 'TEAM_MEMBER'),
         canAccessFinancials: perms.cmsFinance?.financials ?? (role === 'SUPER_ADMIN' || role === 'ADMIN'),
         canManageUsers: perms.cmsFinance?.accountManagement ?? (role === 'SUPER_ADMIN' || role === 'ADMIN'),
-        canManagePermissions: perms.cmsFinance?.userPermissionManagement ?? (role === 'SUPER_ADMIN' || role === 'ADMIN')
+        canManagePermissions: perms.cmsFinance?.userPermissionManagement ?? (role === 'SUPER_ADMIN' || role === 'ADMIN'),
+        canManageAgentCarts:
+          role === 'SUPER_ADMIN'
+            ? true
+            : role === 'ADMIN'
+            ? perms.canManageAgentCarts ?? true
+            : role === 'TEAM_MEMBER' || role === 'DMC_STAFF'
+            ? Boolean(perms.canManageAgentCarts)
+            : false
       },
       updatedAt: nowIso
     };
@@ -1298,6 +1306,23 @@ export const UserPermissionModal: React.FC<UserPermissionModalProps> = ({
                               className="rounded text-rose-600 w-3.5 h-3.5"
                             />
                             <span className="text-slate-800">Financial Audit & Invoicing</span>
+                          </label>
+
+                          <label className="flex items-center space-x-2 text-[11px] p-2 bg-white rounded-lg border border-slate-200 cursor-pointer">
+                            <input
+                              type="checkbox"
+                              checked={
+                                role === 'SUPER_ADMIN'
+                                  ? true
+                                  : role === 'ADMIN'
+                                  ? perms.canManageAgentCarts !== false
+                                  : Boolean(perms.canManageAgentCarts)
+                              }
+                              onChange={() => handleToggleTopPermission('canManageAgentCarts')}
+                              disabled={isMaster || role === 'SUPER_ADMIN'}
+                              className="rounded text-[#008972] w-3.5 h-3.5"
+                            />
+                            <span className="text-slate-800">Manage B2B Agent Carts (CMS)</span>
                           </label>
                         </div>
                       ) : (

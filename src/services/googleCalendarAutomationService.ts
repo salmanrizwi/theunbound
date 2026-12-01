@@ -1048,13 +1048,15 @@ CMS Portal: ${window.location.origin}/#cms-tasks`;
 
       const isSim = googleAuth.isSimulation(accessToken);
       if (accessToken && !isSim) {
-        const response = await fetch(targetUrl, {
+        const { fetchWithTimeout } = await import('../utils/networkTimeout');
+        const response = await fetchWithTimeout(targetUrl, {
           method,
           headers: {
             'Authorization': `Bearer ${accessToken}`,
             'Content-Type': 'application/json'
           },
-          body: JSON.stringify(eventPayload)
+          body: JSON.stringify(eventPayload),
+          timeoutMs: 10000
         });
 
         if (response.ok) {
@@ -1301,9 +1303,11 @@ CMS Portal: ${window.location.origin}/#cms-tasks`;
 
     if (accessToken && eventId && !googleAuth.isSimulation(accessToken) && !eventId.startsWith('theunbound-cal-')) {
       try {
-        await fetch(`https://www.googleapis.com/calendar/v3/calendars/${encodeURIComponent(calendarId)}/events/${encodeURIComponent(eventId)}`, {
+        const { fetchWithTimeout } = await import('../utils/networkTimeout');
+        await fetchWithTimeout(`https://www.googleapis.com/calendar/v3/calendars/${encodeURIComponent(calendarId)}/events/${encodeURIComponent(eventId)}`, {
           method: 'DELETE',
-          headers: { Authorization: `Bearer ${accessToken}` }
+          headers: { Authorization: `Bearer ${accessToken}` },
+          timeoutMs: 10000
         });
       } catch (e) {
         console.warn('Could not delete event from Google Calendar API:', e);
@@ -1467,8 +1471,10 @@ CMS Portal: ${window.location.origin}/#cms-tasks`;
     }
 
     try {
-      const res = await fetch('https://www.googleapis.com/calendar/v3/users/me/calendarList', {
-        headers: { Authorization: `Bearer ${accessToken}` }
+      const { fetchWithTimeout } = await import('../utils/networkTimeout');
+      const res = await fetchWithTimeout('https://www.googleapis.com/calendar/v3/users/me/calendarList', {
+        headers: { Authorization: `Bearer ${accessToken}` },
+        timeoutMs: 10000
       });
 
       if (!res.ok) {

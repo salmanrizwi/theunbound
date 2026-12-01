@@ -90,12 +90,44 @@ export class OperationalMasterInventoryService {
     return activeVehicles;
   }
 
+  public async refreshVehiclesAsync(): Promise<VehicleMaster[]> {
+    return this.db.fetchVehiclesFromFirestore();
+  }
+
+  public async refreshOperationalMastersAsync(force: boolean = true): Promise<void> {
+    return this.db.refreshOperationalAssetMastersAsync(force);
+  }
+
+  public getSyncError(collectionName: 'master_vehicles' | 'master_yachts' | 'master_ferries'): string | null {
+    return this.db.getOperationalAssetSyncError(collectionName);
+  }
+
+  public isHydrated(collectionName: 'master_vehicles' | 'master_yachts' | 'master_ferries'): boolean {
+    return this.db.isOperationalAssetCollectionHydrated(collectionName);
+  }
+
+  public async saveVehicleAsync(
+    vehicle: VehicleMaster,
+    user?: User | null,
+    options?: { isNew?: boolean }
+  ): Promise<VehicleMaster> {
+    const validation = this.validateVehicle(vehicle);
+    if (!validation.isValid) {
+      throw new Error(`Vehicle validation failed: ${validation.errors.join(', ')}`);
+    }
+    return this.db.saveVehicleAsync(vehicle, user, options);
+  }
+
   public saveVehicle(vehicle: VehicleMaster, user?: User | null): VehicleMaster {
     const validation = this.validateVehicle(vehicle);
     if (!validation.isValid) {
       throw new Error(`Vehicle validation failed: ${validation.errors.join(', ')}`);
     }
     return this.db.saveVehicle(vehicle, user);
+  }
+
+  public async deleteVehicleAsync(id: string, user?: User | null): Promise<boolean> {
+    return this.db.deleteVehicleAsync(id, user);
   }
 
   public deleteVehicle(id: string, user?: User | null): boolean {
@@ -155,12 +187,28 @@ export class OperationalMasterInventoryService {
     return activeYachts;
   }
 
+  public async saveYachtAsync(
+    yacht: YachtMaster,
+    user?: User | null,
+    options?: { isNew?: boolean }
+  ): Promise<YachtMaster> {
+    const validation = this.validateYacht(yacht);
+    if (!validation.isValid) {
+      throw new Error(`Yacht validation failed: ${validation.errors.join(', ')}`);
+    }
+    return this.db.saveYachtAsync(yacht, user, options);
+  }
+
   public saveYacht(yacht: YachtMaster, user?: User | null): YachtMaster {
     const validation = this.validateYacht(yacht);
     if (!validation.isValid) {
       throw new Error(`Yacht validation failed: ${validation.errors.join(', ')}`);
     }
     return this.db.saveYacht(yacht, user);
+  }
+
+  public async deleteYachtAsync(id: string, user?: User | null): Promise<boolean> {
+    return this.db.deleteYachtAsync(id, user);
   }
 
   public deleteYacht(id: string, user?: User | null): boolean {
@@ -230,6 +278,18 @@ export class OperationalMasterInventoryService {
     return activeVessels;
   }
 
+  public async saveFerryAsync(
+    ferry: FerryMaster,
+    user?: User | null,
+    options?: { isNew?: boolean }
+  ): Promise<FerryMaster> {
+    const validation = this.validateFerry(ferry);
+    if (!validation.isValid) {
+      throw new Error(`Ferry/Vessel validation failed: ${validation.errors.join(', ')}`);
+    }
+    return this.db.saveFerryAsync(ferry, user, options);
+  }
+
   public saveFerry(ferry: FerryMaster, user?: User | null): FerryMaster {
     const validation = this.validateFerry(ferry);
     if (!validation.isValid) {
@@ -240,6 +300,10 @@ export class OperationalMasterInventoryService {
 
   public saveVessel(vessel: FerryMaster, user?: User | null): FerryMaster {
     return this.saveFerry(vessel, user);
+  }
+
+  public async deleteFerryAsync(id: string, user?: User | null): Promise<boolean> {
+    return this.db.deleteFerryAsync(id, user);
   }
 
   public deleteFerry(id: string, user?: User | null): boolean {
@@ -259,11 +323,27 @@ export class OperationalMasterInventoryService {
     if (!vehicle.name || vehicle.name.trim().length === 0) {
       errors.push('Vehicle name is required.');
     }
-    if (!vehicle.seatingCapacity || vehicle.seatingCapacity < 1) {
-      errors.push('Seating capacity must be at least 1 passenger.');
+    if (!vehicle.model || vehicle.model.trim().length === 0) {
+      errors.push('Model specification is required.');
     }
-    if (!vehicle.status) {
-      errors.push('Status is required.');
+    if (
+      vehicle.seatingCapacity === undefined ||
+      vehicle.seatingCapacity === null ||
+      Number.isNaN(Number(vehicle.seatingCapacity)) ||
+      Number(vehicle.seatingCapacity) < 1 ||
+      Number(vehicle.seatingCapacity) > 200
+    ) {
+      errors.push('Seating capacity must be between 1 and 200 passengers.');
+    }
+    if (
+      vehicle.luggageCapacity !== undefined &&
+      vehicle.luggageCapacity !== null &&
+      (Number.isNaN(Number(vehicle.luggageCapacity)) || Number(vehicle.luggageCapacity) < 0)
+    ) {
+      errors.push('Luggage capacity cannot be negative.');
+    }
+    if (!vehicle.status || !['ACTIVE', 'INACTIVE', 'MAINTENANCE'].includes(vehicle.status)) {
+      errors.push('Operational status must be ACTIVE, INACTIVE, or MAINTENANCE.');
     }
     return {
       isValid: errors.length === 0,

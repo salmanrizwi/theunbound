@@ -48,6 +48,16 @@ async function runComprehensiveSystemAudit() {
   console.log('================================================================\n');
 
   const db = AppDatabase.getInstance();
+  if (db.getMasterRegions().length === 0 || db.getDestinations().length === 0 || db.getCityHubs().length === 0) {
+    const [{ INITIAL_MASTER_REGIONS }, { DESTINATIONS }, { INITIAL_CITY_HUBS }] = await Promise.all([
+      import('../data/initialRegions'),
+      import('../data/destinations'),
+      import('../data/initialCityHubs')
+    ]);
+    if (db.getMasterRegions().length === 0) (db as any).setItem('master_regions', INITIAL_MASTER_REGIONS, false);
+    if (db.getDestinations().length === 0) (db as any).setItem('destinations', DESTINATIONS, false);
+    if (db.getCityHubs().length === 0) (db as any).setItem('city_hubs', INITIAL_CITY_HUBS, false);
+  }
   const currencyEngine = CurrencyEngine.getInstance();
 
   const adminUser: User = {

@@ -357,16 +357,24 @@ export const BookingSubmissionModal: React.FC<BookingSubmissionModalProps> = ({
           supplierNotes = `Vehicle: ${itemAny.transferDetails.vehicleType || 'Sedan'} • Pickup: ${itemAny.transferDetails.pickupLocation || 'Airport'} • Dropoff: ${itemAny.transferDetails.dropoffLocation || 'Hotel'} • Flight: ${itemAny.transferDetails.flightNumber || 'TBA'}`;
         }
 
+        const contentSnap = (item.contentSnapshot || {}) as Record<string, any>;
+        const cfg = (item.configuration_snapshot || {}) as Record<string, any>;
+        const selOpts = (item.selected_options || {}) as Record<string, any>;
+
         return {
-          id: `item-${Date.now()}-${idx}-${Math.random().toString(36).substr(2, 5)}`,
+          id: item.id || `item-${Date.now()}-${idx}-${Math.random().toString(36).substr(2, 5)}`,
           productId: item.product.id,
           productName: item.product.name,
           productSku: item.product.sku || `TUB-${item.product.id.substring(0, 6).toUpperCase()}`,
+          destination: item.product.destinationName || destination || 'Global',
           destinationName: item.product.destinationName || destination || 'Global',
+          hub: item.product.city || itemAny.hubName || '',
+          cityHub: item.product.city || itemAny.hubName || '',
           city: item.product.city || item.product.destinationName || '',
           category,
           travelDate: serviceDate,
           serviceDate,
+          ...(item.serviceTime ? { serviceTime: item.serviceTime, startTime: item.serviceTime } : {}),
           adults: item.pax.adults || 1,
           children: item.pax.children || 0,
           infants: item.pax.infants || 0,
@@ -381,10 +389,31 @@ export const BookingSubmissionModal: React.FC<BookingSubmissionModalProps> = ({
           supplierStatus: 'WAITING_FOR_SUPPLIER',
           accommodationType: accommodationTypeVal,
           supplierNotes,
-          ticketTierId: item.ticketTierId || (item.calculation as any)?.selectedTicketTierId,
-          ticketTierName: item.ticketTierName || (item.calculation as any)?.selectedTicketTierName,
-          ticketTierDescription: item.ticketTierDescription || (item.calculation as any)?.selectedTicketTierDescription,
-          serviceTime: item.serviceTime,
+          serviceDescription: contentSnap.description || item.product.longDescription || item.product.description || undefined,
+          serviceNarrative: itemAny.serviceNarrative || contentSnap.narrative || item.product.narrative || undefined,
+          serviceOverview: itemAny.serviceOverview || contentSnap.overview || contentSnap.overviewSpecifications || item.product.overview || item.product.shortDescription || undefined,
+          inclusions: contentSnap.inclusions || item.product.inclusions,
+          exclusions: contentSnap.exclusions || item.product.exclusions,
+          meetingPoint: itemAny.meetingPoint || cfg.meetingPoint || item.product.meetingPoint,
+          pickupLocation: itemAny.transferDetails?.pickupLocation || itemAny.pickupLocation || cfg.pickupLocation || item.product.pickupPoint,
+          dropoffLocation: itemAny.transferDetails?.dropoffLocation || itemAny.dropoffLocation || cfg.dropoffLocation || item.product.dropoffLocation,
+          reportingTime: itemAny.reportingTime || cfg.reportingTime,
+          operationalInstructions: item.notes || itemAny.operationalInstructions || cfg.importantInstructions,
+          ...(isTransfer && (itemAny.transferDetails?.vehicleType || itemAny.vehicleType || item.vehicleTypeSnapshot || cfg.vehicleType)
+            ? { vehicleType: itemAny.transferDetails?.vehicleType || itemAny.vehicleType || item.vehicleTypeSnapshot || cfg.vehicleType }
+            : {}),
+          ...(item.ticketTierId || (item.calculation as any)?.selectedTicketTierId || selOpts.ticketTierId
+            ? { ticketTierId: item.ticketTierId || (item.calculation as any)?.selectedTicketTierId || selOpts.ticketTierId }
+            : {}),
+          ...(item.ticketTierName || (item.calculation as any)?.selectedTicketTierName || selOpts.ticketTierName
+            ? { ticketTierName: item.ticketTierName || (item.calculation as any)?.selectedTicketTierName || selOpts.ticketTierName }
+            : {}),
+          ...(item.ticketTierDescription || (item.calculation as any)?.selectedTicketTierDescription || selOpts.ticketTierDescription
+            ? { ticketTierDescription: item.ticketTierDescription || (item.calculation as any)?.selectedTicketTierDescription || selOpts.ticketTierDescription }
+            : {}),
+          ...(item.selected_options ? { selected_options: item.selected_options, selectedOptions: item.selected_options } : {}),
+          ...(item.configuration_snapshot ? { configuration_snapshot: item.configuration_snapshot } : {}),
+          ...(item.contentSnapshot ? { contentSnapshot: item.contentSnapshot } : {}),
           pricingSnapshot: item.pricing_snapshot || item.calculation
         } as any;
       });

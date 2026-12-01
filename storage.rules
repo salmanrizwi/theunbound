@@ -60,6 +60,26 @@ service firebase.storage {
       allow delete: if false; // Issued Proforma PDFs are immutable for audit compliance
     }
 
+    // Persisted Supplier Booking Order PDF & Excel (.xlsx) Artifacts:
+    // Path: bookings/{bookingId}/booking-orders/{orderId}/{fileName}
+    match /bookings/{bookingId}/booking-orders/{orderId}/{fileName} {
+      allow read: if isAuthenticated();
+
+      allow create, update: if isAuthenticated()
+        && request.resource != null
+        && request.resource.size > 0
+        && request.resource.size <= 15 * 1024 * 1024
+        && request.resource.contentType in [
+          'application/pdf',
+          'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+        ]
+        && request.resource.metadata != null
+        && request.resource.metadata.bookingId == bookingId
+        && request.resource.metadata.orderId == orderId;
+
+      allow delete: if false; // Versioned Supplier Booking Order artifacts are immutable
+    }
+
     // Default deny for all other storage paths
     match /{allPaths=**} {
       allow read, write: if false;

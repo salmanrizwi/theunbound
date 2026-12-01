@@ -1,7 +1,6 @@
-import { ref, uploadBytes, getBlob } from 'firebase/storage';
 import { Booking, BookingInvoice, CentralCompanyProfile, User } from '../types';
 import { AppDatabase } from './db';
-import { auth, getFirebaseStorage } from './firebase';
+import { auth, getFirebaseStorageAsync } from './firebase';
 import {
   ProformaPreflightError,
   validateProformaInvoicePreflight
@@ -10,7 +9,6 @@ import {
   buildDocumentIdempotencyKey,
   resolveAuthoritativeProformaAmount
 } from './bookingOperationsSyncService';
-import { generateProformaInvoicePDF } from './bookingDocumentPdfService';
 
 export interface ProformaPdfStorageAdapter {
   uploadPdf(params: {
@@ -53,7 +51,10 @@ export function buildProformaInvoiceStoragePath(params: {
 
 const defaultProformaPdfStorageAdapter: ProformaPdfStorageAdapter = {
   async uploadPdf({ storagePath, bytes, customMetadata }) {
-    const storageInstance = getFirebaseStorage();
+    const [storageInstance, { ref, uploadBytes }] = await Promise.all([
+      getFirebaseStorageAsync(),
+      import('firebase/storage')
+    ]);
     if (!storageInstance) {
       throw new Error('Firebase Storage is not initialized.');
     }
@@ -68,7 +69,10 @@ const defaultProformaPdfStorageAdapter: ProformaPdfStorageAdapter = {
     };
   },
   async downloadPdfBlob(storagePath: string) {
-    const storageInstance = getFirebaseStorage();
+    const [storageInstance, { ref, getBlob }] = await Promise.all([
+      getFirebaseStorageAsync(),
+      import('firebase/storage')
+    ]);
     if (!storageInstance) {
       throw new Error('Firebase Storage is not initialized.');
     }
@@ -166,6 +170,7 @@ export async function generateAndPersistProformaInvoice(
   let storagePersisted = false;
 
   try {
+    const { generateProformaInvoicePDF } = await import('./bookingDocumentPdfService');
     const pdfResult = generateProformaInvoicePDF(invoice, booking, companyProfile);
     const arrayBuffer = pdfResult.pdf.output('arraybuffer');
     pdfBytes = new Uint8Array(arrayBuffer);
@@ -261,7 +266,7 @@ export async function downloadProformaInvoiceDocument(
     invoice.pdfFileName ||
     `Proforma_Invoice_${invoice.invoiceNumber || invoice.id}_v${invoice.invoiceVersion || 1}.pdf`;
 
-  if (invoice.storagePath && (storageAdapter || getFirebaseStorage())) {
+  if (invoice.storagePath && (storageAdapter || (await getFirebaseStorageAsync()))) {
     try {
       const adapter = storageAdapter || defaultProformaPdfStorageAdapter;
       const blob = await adapter.downloadPdfBlob(invoice.storagePath);
@@ -285,6 +290,7 @@ export async function downloadProformaInvoiceDocument(
   }
 
   const profile = companyProfile || AppDatabase.getInstance().getCentralCompanyProfile();
+  const { generateProformaInvoicePDF } = await import('./bookingDocumentPdfService');
   const pdfRes = generateProformaInvoicePDF(invoice, booking, profile);
   if (typeof window !== 'undefined') {
     pdfRes.download();

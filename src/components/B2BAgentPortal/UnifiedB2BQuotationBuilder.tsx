@@ -63,6 +63,7 @@ import {
   Hotel, 
   CityHub, 
   TripRouteHub,
+  ItineraryDayMetadata,
   SUPPORTED_CURRENCIES,
   HotelRoomType,
   HotelRate,
@@ -78,7 +79,8 @@ import {
   QuotationOutputOptionKey,
   VisaProduct,
   AppliedPromotionSnapshot,
-  Booking
+  Booking,
+  User
 } from '../../types';
 import { useAuth } from '../../context/AuthContext';
 import { useQuotation } from '../../context/QuotationContext';
@@ -90,6 +92,8 @@ import { backgroundJobService, BackgroundJobRecord } from '../../services/backgr
 import { canonicalImageService } from '../../services/imageService';
 import { sanitizeImageUrl } from '../../utils/imageUtils';
 import { isRailProduct, isRailQuoteItem } from '../../services/rail/JapanRailJourneyDataService';
+import { japanRailJourneyService } from '../../services/rail/JapanRailJourneyService';
+import { resolveQuoteItemDayNumber, parseDayNumberFromDayId } from '../../utils/quoteDayResolution';
 import { 
   AUTHORITATIVE_PRODUCT_CATEGORIES, 
   AuthoritativeProductCategory, 
@@ -245,6 +249,8 @@ export interface UnifiedB2BQuotationBuilderProps {
   initialMode?: 'inspect' | 'edit' | 'clone' | 'readonly' | 'restore';
   isNewQuoteMode?: boolean;
   prefillLead?: TravelLead | null;
+  prefillAgent?: User | null;
+  prefillItems?: QuoteItem[] | null;
   destinations?: Destination[];
   products?: Product[];
   hotels?: Hotel[];
@@ -267,6 +273,8 @@ const UnifiedB2BQuotationBuilderBase: React.FC<UnifiedB2BQuotationBuilderProps> 
   initialMode = 'edit',
   isNewQuoteMode = false,
   prefillLead,
+  prefillAgent = null,
+  prefillItems = null,
   destinations = [],
   products = [],
   hotels: propHotels = [],
@@ -697,6 +705,86 @@ const UnifiedB2BQuotationBuilderBase: React.FC<UnifiedB2BQuotationBuilderProps> 
           }
         : item.manualHotelDetails;
 
+      // 0. Dynamic Japan Rail / Shinkansen items: recalculate via JapanRailJourneyService while strictly preserving day & position
+      const hasRailSnapshot = Boolean(
+        item.japanRailJourneySnapshot ||
+        (item as any).metadata?.journeySnapshot ||
+        item.railJourneyDetails
+      );
+      if (isRailQuoteItem(item) && hasRailSnapshot) {
+        const preservedDayNum =
+          (typeof item.dayNumber === 'number' && Number.isInteger(item.dayNumber) && item.dayNumber >= 1
+            ? item.dayNumber
+            : undefined) ??
+          (typeof (item as any).metadata?.dayNumber === 'number' && Number.isInteger((item as any).metadata.dayNumber) && (item as any).metadata.dayNumber >= 1
+            ? (item as any).metadata.dayNumber
+            : undefined) ??
+          parseDayNumberFromDayId(item.itineraryDayId || item.dayId) ??
+          1;
+        const preservedDayId = item.itineraryDayId || item.dayId || `day-${preservedDayNum}`;
+        try {
+          let restoredJourney = japanRailJourneyService.restoreJourneyFromSnapshot(
+            item,
+            user?.role || 'B2B_AGENT',
+            targetCurrency
+          );
+          if (restoredJourney) {
+            if (dateDiffDays !== 0) {
+              restoredJourney = {
+                ...restoredJourney,
+                startDate: shiftIsoDate(restoredJourney.startDate) || restoredJourney.startDate,
+                endDate: shiftIsoDate(restoredJourney.endDate) || restoredJourney.endDate,
+                segments: restoredJourney.segments.map(seg => ({
+                  ...seg,
+                  travelDate: shiftIsoDate(seg.travelDate) || seg.travelDate
+                }))
+              };
+            }
+            restoredJourney = japanRailJourneyService.updatePassengers(
+              restoredJourney,
+              { adults: nextAdults, children: nextChildren, infants: nextInfants },
+              user?.role || 'B2B_AGENT'
+            );
+            restoredJourney = japanRailJourneyService.setCurrency(
+              restoredJourney,
+              targetCurrency,
+              user?.role || 'B2B_AGENT'
+            );
+            const recalculatedRailItem = japanRailJourneyService.convertToQuoteItem(
+              restoredJourney,
+              preservedDayNum,
+              {
+                existingId: item.id,
+                quotationItemId: item.quotationItemId || item.id,
+                dayId: preservedDayId,
+                itineraryDayId: preservedDayId,
+                travelDate: nextTravelDate,
+                daySequence: item.daySequence ?? preservedDayNum,
+                dayItemSequence: item.dayItemSequence,
+                quotationSequence: item.quotationSequence
+              }
+            );
+            return {
+              ...item,
+              ...recalculatedRailItem,
+              id: item.id,
+              quotationItemId: item.quotationItemId || recalculatedRailItem.quotationItemId || item.id,
+              dayNumber: preservedDayNum,
+              daySequence: item.daySequence ?? preservedDayNum,
+              dayId: preservedDayId,
+              itineraryDayId: preservedDayId,
+              ...(item.dayItemSequence !== undefined ? { dayItemSequence: item.dayItemSequence } : {}),
+              ...(item.quotationSequence !== undefined ? { quotationSequence: item.quotationSequence } : {}),
+              ...(item.dayTheme !== undefined ? { dayTheme: item.dayTheme } : {}),
+              ...(item.dayNarrativeOverview !== undefined ? { dayNarrativeOverview: item.dayNarrativeOverview } : {}),
+              currency_snapshot: targetCurrency
+            };
+          }
+        } catch (railErr) {
+          console.warn('Japan Rail snapshot tariff recalculation fallback:', railErr);
+        }
+      }
+
       // 1. Retrieve current product Nett Prices and latest master records (O(1) lookup first)
       let effectiveProduct: Product = item.product;
       if ((item.isManualHotel || (item.product as any)?.accommodationType === 'manual') && nextManualDetails) {
@@ -1064,11 +1152,12 @@ const UnifiedB2BQuotationBuilderBase: React.FC<UnifiedB2BQuotationBuilderProps> 
   // Authoritative Quote Loading & Async Firestore Deep-Link Hydration (Respects Historical, Restore & Working States)
   useEffect(() => {
     let cancelled = false;
+    const prefillItemsKey = prefillItems && prefillItems.length > 0 ? prefillItems.map(i => i.id).join(',') : '';
     const sessionKey = targetQuoteId && !isNewQuoteMode
       ? `quote:${targetQuoteId}:v${targetQuoteVersion ?? 'latest'}:${initialMode}`
       : sourcePackageId
         ? `pkg:${sourcePackageId}`
-        : `new:${prefillLead?.id || 'blank'}`;
+        : `new:${prefillLead?.id || 'blank'}:${prefillAgent?.id || ''}:${prefillItemsKey}`;
 
     if (hydratedSessionKeyRef.current === sessionKey) {
       return;
@@ -1636,8 +1725,55 @@ const UnifiedB2BQuotationBuilderBase: React.FC<UnifiedB2BQuotationBuilderProps> 
         setContextQuotationDates(startDate, endDate);
         setSelectedLeadId('');
       }
+
+      if (prefillAgent) {
+        setQuoteAgentId(prefillAgent.firebaseUid || prefillAgent.id);
+        setQuoteAgentAgency(prefillAgent.agencyName || prefillAgent.companyName || '');
+        setQuoteCompanyId(prefillAgent.companyId || undefined);
+        if (!prefillLead) {
+          setClientCompany(prefillAgent.agencyName || prefillAgent.companyName || '');
+          setClientName(prefillAgent.name || '');
+          setClientEmail(prefillAgent.email || '');
+        }
+      }
+
+      if (prefillItems && prefillItems.length > 0) {
+        setItems(prefillItems);
+        setOptionsData(prev => ({
+          ...prev,
+          1: {
+            ...prev[1],
+            items: prefillItems
+          }
+        }));
+        const firstDatedItem = prefillItems.find(it => it.travelDate || it.checkInDate);
+        if (!prefillLead?.travelStartDate && firstDatedItem) {
+          const nextStart = firstDatedItem.travelDate || firstDatedItem.checkInDate;
+          if (nextStart) {
+            setStartDate(nextStart);
+            const startObj = new Date(nextStart);
+            if (!isNaN(startObj.getTime())) {
+              const endObj = new Date(startObj);
+              endObj.setDate(endObj.getDate() + 7);
+              const nextEnd = endObj.toISOString().split('T')[0];
+              setEndDate(nextEnd);
+              setContextQuotationDates(nextStart, nextEnd);
+            }
+          }
+        }
+        const firstDestItem = prefillItems.find(it => it.product?.destinationId || it.product?.destinationName);
+        if (!prefillLead?.destinationName && firstDestItem) {
+          const targetDestId = (firstDestItem.product?.destinationId || '').toLowerCase();
+          const targetDestName = (firstDestItem.product?.destinationName || '').toLowerCase();
+          const dMatch = activeB2BDestinations.find(d =>
+            (targetDestId && (d.id || '').toLowerCase() === targetDestId) ||
+            (targetDestName && (d.name || '').toLowerCase() === targetDestName)
+          );
+          if (dMatch) setCurrentDestination(dMatch);
+        }
+      }
     }
-  }, [targetQuoteId, isNewQuoteMode, prefillLead, sourcePackageId, quoteSource]);
+  }, [targetQuoteId, isNewQuoteMode, prefillLead, prefillAgent, prefillItems, sourcePackageId, quoteSource]);
 
   // Automatically execute live pricing calculation as soon as a Ready-Made Package is loaded
   useEffect(() => {
@@ -2170,6 +2306,7 @@ const UnifiedB2BQuotationBuilderBase: React.FC<UnifiedB2BQuotationBuilderProps> 
   const [quickAddCategory, setQuickAddCategory] = useState('ALL');
   const [filterByDayCityOnly, setFilterByDayCityOnly] = useState<boolean>(true);
   const [inspectingProduct, setInspectingProduct] = useState<Product | null>(null);
+  const [inspectingRailOptions, setInspectingRailOptions] = useState<{ dayNumber?: number; travelDate?: string } | null>(null);
   const [calculatorProduct, setCalculatorProduct] = useState<Product | null>(null);
   const [editingRailItem, setEditingRailItem] = useState<QuoteItem | null>(null);
 
@@ -2513,6 +2650,10 @@ const UnifiedB2BQuotationBuilderBase: React.FC<UnifiedB2BQuotationBuilderProps> 
 
     // Japan Rail / Shinkansen products MUST only use Shinkansen Dynamic Journey Configurator
     if (isRailProduct(product)) {
+      setInspectingRailOptions({
+        dayNumber: typeof options?.dayNumber === 'number' ? options.dayNumber : undefined,
+        travelDate: options?.travelDate
+      });
       setInspectingProduct(product);
       return;
     }
@@ -2612,8 +2753,8 @@ const UnifiedB2BQuotationBuilderBase: React.FC<UnifiedB2BQuotationBuilderProps> 
                Boolean(it.product.name?.toLowerCase().includes('visa') && it.product.name?.toLowerCase().includes('entry'));
       };
 
-      // Find items matching this day's date
-      const dayItems = items.filter(it => it.travelDate === calDay.dateString);
+      // Find items matching this day by authoritative dayNumber / dayId / travelDate
+      const dayItems = items.filter(it => resolveQuoteItemDayNumber(it, calendarDays) === calDay.dayNumber);
       const dayHotelItems = dayItems.filter(isHotelQuoteItem);
       const dayProductItems = dayItems.filter(it => !isHotelQuoteItem(it) && !isVisaQuoteItem(it));
 
@@ -2674,22 +2815,111 @@ const UnifiedB2BQuotationBuilderBase: React.FC<UnifiedB2BQuotationBuilderProps> 
   const visaItems = useMemo(() => items.filter(isVisaQuoteItem), [items]);
   const experienceItems = useMemo(() => items.filter(it => !isHotelQuoteItem(it) && !isVisaQuoteItem(it)), [items]);
 
-  const effectivePricedItems = useMemo(() => {
-    if (quotationScope === 'LAND_ONLY') {
-      return items.filter(it => !isHotelQuoteItem(it));
-    }
-    const noAccHubIds = new Set(
-      routeHubs
-        .filter(h => h.accommodationType === 'NO_ACCOMMODATION' || h.accommodationType === 'none')
-        .map(h => h.id)
-    );
-    if (noAccHubIds.size === 0) return items;
-    return items.filter(it => {
-      if (!isHotelQuoteItem(it)) return true;
-      const itemHubId = it.hubId || it.manualHotelDetails?.hubId;
-      return !(itemHubId && noAccHubIds.has(itemHubId));
+  // Canonical day-wise itinerary metadata persisted with every saved quotation version
+  const canonicalItineraryDays: ItineraryDayMetadata[] = useMemo(() => {
+    return daySlots.map((slot, idx) => {
+      const dayNumber = slot.dayNumber || idx + 1;
+      const stableDayId = `day-${dayNumber}`;
+      const rawTheme = (dayThemes[dayNumber] ?? '').trim();
+      const rawOverview = (dayOverviews[dayNumber] ?? dayDescriptions[dayNumber] ?? '').trim();
+      return {
+        itineraryDayId: stableDayId,
+        dayId: stableDayId,
+        dayNumber,
+        daySequence: idx + 1,
+        date: slot.dateString,
+        hubId: slot.hub?.hubId || slot.hub?.id,
+        hubName: slot.hub?.hubName,
+        destinationName: currentDestination?.name,
+        ...(rawTheme ? { theme: rawTheme } : {}),
+        ...(rawOverview ? { overview: rawOverview } : {})
+      };
     });
-  }, [items, quotationScope, routeHubs]);
+  }, [daySlots, dayThemes, dayOverviews, dayDescriptions, currentDestination?.name]);
+
+  const effectivePricedItems = useMemo(() => {
+    const filtered = (() => {
+      if (quotationScope === 'LAND_ONLY') {
+        return items.filter(it => !isHotelQuoteItem(it));
+      }
+      const noAccHubIds = new Set(
+        routeHubs
+          .filter(h => h.accommodationType === 'NO_ACCOMMODATION' || h.accommodationType === 'none')
+          .map(h => h.id)
+      );
+      if (noAccHubIds.size === 0) return items;
+      return items.filter(it => {
+        if (!isHotelQuoteItem(it)) return true;
+        const itemHubId = it.hubId || it.manualHotelDetails?.hubId;
+        return !(itemHubId && noAccHubIds.has(itemHubId));
+      });
+    })();
+
+    // Attach authoritative day-wise itinerary sequence:
+    // 1. Resolve each item's exact itinerary day (by travelDate -> calendarDays, explicit dayNumber, or dayId).
+    // 2. Preserve exact within-day item addition order (`dayItemSequence`: 1, 2, 3...) inside each day.
+    // 3. Order days ascending (`daySequence`: Day 1, Day 2, Day 3...) and assign contiguous 1-based `quotationSequence`.
+    // 4. Unassigned items remain at the bottom in their original order — never silently guessed into Day 1.
+    // Strictly source day narrative from dayOverviews/dayDescriptions for that exact day — NEVER Journey itineraryOverview.
+    const daySequenceByNumber = new Map<number, number>();
+    canonicalItineraryDays.forEach((d, idx) => {
+      daySequenceByNumber.set(d.dayNumber, d.daySequence || idx + 1);
+    });
+
+    const enriched = filtered.map((it, origIdx) => {
+      const resolvedDayNum = resolveQuoteItemDayNumber(it, calendarDays);
+
+      const resolvedDaySeq =
+        resolvedDayNum !== undefined
+          ? (daySequenceByNumber.get(resolvedDayNum) ?? resolvedDayNum)
+          : undefined;
+
+      return { it, origIdx, resolvedDayNum, resolvedDaySeq };
+    });
+
+    // Sort day-wise: Day 1 items (in exact addition order), Day 2 items (in exact addition order), ..., Unassigned last.
+    const dayWiseOrdered = [...enriched].sort((a, b) => {
+      const seqA = a.resolvedDaySeq ?? Number.MAX_SAFE_INTEGER;
+      const seqB = b.resolvedDaySeq ?? Number.MAX_SAFE_INTEGER;
+      if (seqA !== seqB) return seqA - seqB;
+      return a.origIdx - b.origIdx;
+    });
+
+    const perDayCounter = new Map<number, number>();
+
+    return dayWiseOrdered.map(({ it, resolvedDayNum, resolvedDaySeq }, globalIdx) => {
+      const quotationSequence = globalIdx + 1;
+      const quotationItemId = it.quotationItemId || it.id;
+
+      if (!resolvedDayNum || !resolvedDaySeq) {
+        return {
+          ...it,
+          quotationItemId,
+          quotationSequence
+        };
+      }
+
+      const dayItemSequence = (perDayCounter.get(resolvedDaySeq) || 0) + 1;
+      perDayCounter.set(resolvedDaySeq, dayItemSequence);
+
+      const stableDayId = it.itineraryDayId || it.dayId || `day-${resolvedDayNum}`;
+      const rawDayNarrative = (dayOverviews[resolvedDayNum] ?? dayDescriptions[resolvedDayNum] ?? '').trim();
+      const rawDayTheme = (dayThemes[resolvedDayNum] ?? '').trim();
+
+      return {
+        ...it,
+        quotationItemId,
+        quotationSequence,
+        dayNumber: resolvedDayNum,
+        daySequence: resolvedDaySeq,
+        dayItemSequence,
+        dayId: stableDayId,
+        itineraryDayId: stableDayId,
+        ...(rawDayTheme ? { dayTheme: rawDayTheme } : { dayTheme: undefined }),
+        ...(rawDayNarrative ? { dayNarrativeOverview: rawDayNarrative } : { dayNarrativeOverview: undefined })
+      };
+    });
+  }, [items, quotationScope, routeHubs, calendarDays, canonicalItineraryDays, dayOverviews, dayDescriptions, dayThemes]);
 
   const hasInsurance = useMemo(() => {
     return items.some(it => 
@@ -4245,6 +4475,7 @@ const UnifiedB2BQuotationBuilderBase: React.FC<UnifiedB2BQuotationBuilderProps> 
       leadId: selectedLeadId || '',
       linkedLeadId: selectedLeadId || undefined,
       routeHubs,
+      itineraryDays: canonicalItineraryDays,
       dayThemes,
       dayDescriptions,
       dayOverviews,
@@ -7407,18 +7638,41 @@ const UnifiedB2BQuotationBuilderBase: React.FC<UnifiedB2BQuotationBuilderProps> 
             product={editingRailItem?.product || inspectingProduct!}
             portalOrigin="B2B_QUOTE_BUILDER"
             existingQuoteItemId={editingRailItem?.id}
+            existingQuoteItem={editingRailItem}
             existingJourneySnapshot={editingRailItem?.japanRailJourneySnapshot || (editingRailItem as any)?.metadata?.journeySnapshot || (editingRailItem as any)?.railJourneyDetails}
             initialOriginStationId={editingRailItem?.railJourneyDetails?.originStationId || 'JP-ST-TOKYO'}
             initialDestinationStationId={editingRailItem?.railJourneyDetails?.destinationStationId || 'JP-ST-KYOTO'}
+            calendarDays={calendarDays}
+            initialDayNumber={
+              editingRailItem
+                ? resolveQuoteItemDayNumber(editingRailItem, calendarDays)
+                : (
+                    inspectingRailOptions?.dayNumber ??
+                    quickAddModalDay?.dayNum ??
+                    (inspectingRailOptions?.travelDate
+                      ? calendarDays.find(d => d.dateString === inspectingRailOptions.travelDate)?.dayNumber
+                      : undefined)
+                  )
+            }
+            initialTravelDate={
+              editingRailItem?.travelDate ||
+              inspectingRailOptions?.travelDate ||
+              quickAddModalDay?.dateString
+            }
+            initialAdults={editingRailItem?.pax?.adults ?? adultsCount}
+            initialChildren={editingRailItem?.pax?.children ?? childrenCount}
+            initialInfants={editingRailItem?.pax?.infants ?? infantsCount}
             onClose={() => {
               setInspectingProduct(null);
+              setInspectingRailOptions(null);
               setEditingRailItem(null);
             }}
             onAddToQuote={(item) => {
-              if (editingRailItem) {
+              if (editingRailItem && item?.id && editingRailItem.id !== item.id) {
                 removeProductFromQuote(editingRailItem.id);
               }
               setInspectingProduct(null);
+              setInspectingRailOptions(null);
               setEditingRailItem(null);
               showBuilderToast(editingRailItem ? `✓ Updated Shinkansen Journey in Quote` : `✓ Added Shinkansen Journey to Quote`, 'SUCCESS');
             }}
@@ -7437,6 +7691,8 @@ const UnifiedB2BQuotationBuilderBase: React.FC<UnifiedB2BQuotationBuilderProps> 
             portalOrigin="B2B_QUOTE_BUILDER"
             existingQuoteItemId={editingServiceItem.id}
             initialTravelDate={editingServiceItem.travelDate}
+            initialDayNumber={resolveQuoteItemDayNumber(editingServiceItem, calendarDays)}
+            calendarDays={calendarDays}
             initialAdults={editingServiceItem.pax?.adults || adultsCount}
             initialChildren={editingServiceItem.pax?.children || childrenCount}
             initialInfants={editingServiceItem.pax?.infants || infantsCount}
@@ -7458,6 +7714,8 @@ const UnifiedB2BQuotationBuilderBase: React.FC<UnifiedB2BQuotationBuilderProps> 
             itemOrProduct={configuringQuickAddProduct.product}
             portalOrigin="B2B_QUOTE_BUILDER"
             initialTravelDate={configuringQuickAddProduct.dateString}
+            initialDayNumber={configuringQuickAddProduct.dayNum}
+            calendarDays={calendarDays}
             initialAdults={adultsCount}
             initialChildren={childrenCount}
             initialInfants={infantsCount}
@@ -7491,6 +7749,13 @@ const UnifiedB2BQuotationBuilderBase: React.FC<UnifiedB2BQuotationBuilderProps> 
                 children: children || childrenCount,
                 infants: infantsCount,
                 travelDate: quickAddModalDay?.dateString || initialDate || startDate,
+                ...(quickAddModalDay?.dayNum
+                  ? {
+                      dayNumber: quickAddModalDay.dayNum,
+                      dayId: `day-${quickAddModalDay.dayNum}`,
+                      itineraryDayId: `day-${quickAddModalDay.dayNum}`
+                    }
+                  : {}),
                 openDrawer: false
               });
               setInspectingProduct(null);

@@ -17,7 +17,11 @@ import {
   ProformaGenerationSuccessModal 
 } from './ProformaGenerationModals';
 import { ProformaInvoiceModal } from '../leads/ProformaInvoiceModal';
-import { BookingOperationsDesk } from '../../Bookings/BookingOperationsDesk';
+import { lazyWithRetry } from '../../../utils/lazyWithRetry';
+import { GlobalErrorBoundary } from '../../common/GlobalErrorBoundary';
+import { InlineBrandedModuleLoader } from '../../common/BrandedLoader';
+
+const BookingOperationsDesk = lazyWithRetry(() => import('../../Bookings/BookingOperationsDesk').then(m => ({ default: m.BookingOperationsDesk })));
 import { 
   FileText, 
   UploadCloud, 
@@ -824,15 +828,19 @@ export const UnifiedInvoicesManager: React.FC = () => {
                 <X className="w-5 h-5" />
               </button>
             </div>
-            <BookingOperationsDesk
-              bookingId={selectedBookingForDesk.id}
-              currentUser={user}
-              onBack={() => {
-                setSelectedBookingForDesk(null);
-                refreshData();
-              }}
-              initialSection="PROFORMA_INVOICE"
-            />
+            <GlobalErrorBoundary scoped fallbackTitle="Booking Operations Desk Unavailable">
+              <React.Suspense fallback={<InlineBrandedModuleLoader label="Loading Booking Operations Desk..." />}>
+                <BookingOperationsDesk
+                  bookingId={selectedBookingForDesk.id}
+                  currentUser={user}
+                  onBack={() => {
+                    setSelectedBookingForDesk(null);
+                    refreshData();
+                  }}
+                  initialSection="PROFORMA_INVOICE"
+                />
+              </React.Suspense>
+            </GlobalErrorBoundary>
           </div>
         </div>
       )}

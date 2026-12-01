@@ -79,6 +79,7 @@ export interface NavGroupConfig {
 interface AdminSidebarProps {
   activeSection: CMSSection;
   activeSubTab: string;
+  activeOperationalAssetTab?: 'VEHICLES' | 'YACHTS' | 'FERRIES';
   onNavigate: (section: string, subTab?: string, recordId?: string) => void;
   isCollapsed: boolean;
   onToggleCollapse: () => void;
@@ -101,6 +102,7 @@ interface AdminSidebarProps {
 export const AdminSidebar: React.FC<AdminSidebarProps> = ({
   activeSection,
   activeSubTab,
+  activeOperationalAssetTab = 'VEHICLES',
   onNavigate,
   isCollapsed,
   onToggleCollapse,
@@ -122,6 +124,7 @@ export const AdminSidebar: React.FC<AdminSidebarProps> = ({
 
   const [expandedItems, setExpandedItems] = useState<Record<string, boolean>>({
     visa: true,
+    operational_master_inventory: true,
     promotions: true,
     pages: true
   });
@@ -199,9 +202,9 @@ export const AdminSidebar: React.FC<AdminSidebarProps> = ({
           subTab: 'OPERATIONAL_ASSETS',
           icon: Database,
           children: [
-            { id: 'master_vehicles', label: 'Vehicles', section: 'PRODUCT_MANAGEMENT', subTab: 'OPERATIONAL_ASSETS', icon: Car },
-            { id: 'master_yachts', label: 'Yachts', section: 'PRODUCT_MANAGEMENT', subTab: 'OPERATIONAL_ASSETS', icon: Ship },
-            { id: 'master_ferries', label: 'Ferries & Vessels', section: 'PRODUCT_MANAGEMENT', subTab: 'OPERATIONAL_ASSETS', icon: Anchor }
+            { id: 'master_vehicles', label: 'Vehicles', section: 'PRODUCT_MANAGEMENT', subTab: 'OPERATIONAL_ASSETS_VEHICLES', icon: Car },
+            { id: 'master_yachts', label: 'Yachts', section: 'PRODUCT_MANAGEMENT', subTab: 'OPERATIONAL_ASSETS_YACHTS', icon: Ship },
+            { id: 'master_ferries', label: 'Ferries & Vessels', section: 'PRODUCT_MANAGEMENT', subTab: 'OPERATIONAL_ASSETS_FERRIES', icon: Anchor }
           ]
         }
       ]
@@ -782,10 +785,15 @@ export const AdminSidebar: React.FC<AdminSidebarProps> = ({
                             {item.children!.map((child) => {
                               const ChildIcon = child.icon;
                               const isChildActive = activeSection === child.section && (
-                                activeSubTab === child.subTab || 
-                                (child.subTab === 'VISA_SERVICES' && (activeSubTab === 'VISAS' || activeSubTab === 'OVERVIEW' || activeSubTab === 'VISA_SERVICES')) ||
-                                (child.subTab === 'TRAVEL_PROTECTION' && (activeSubTab === 'TRAVEL_PROTECTION' || activeSubTab === 'PROTECTION')) ||
-                                (child.subTab === 'GROUND_CONNECTIVITY' && (activeSubTab === 'GROUND_CONNECTIVITY' || activeSubTab === 'GROUND' || activeSubTab === 'VIP'))
+                                (child.id === 'master_vehicles' && activeSubTab === 'OPERATIONAL_ASSETS' && activeOperationalAssetTab === 'VEHICLES') ||
+                                (child.id === 'master_yachts' && activeSubTab === 'OPERATIONAL_ASSETS' && activeOperationalAssetTab === 'YACHTS') ||
+                                (child.id === 'master_ferries' && activeSubTab === 'OPERATIONAL_ASSETS' && activeOperationalAssetTab === 'FERRIES') ||
+                                (child.id !== 'master_vehicles' && child.id !== 'master_yachts' && child.id !== 'master_ferries' && (
+                                  activeSubTab === child.subTab ||
+                                  (child.subTab === 'VISA_SERVICES' && (activeSubTab === 'VISAS' || activeSubTab === 'OVERVIEW' || activeSubTab === 'VISA_SERVICES')) ||
+                                  (child.subTab === 'TRAVEL_PROTECTION' && (activeSubTab === 'TRAVEL_PROTECTION' || activeSubTab === 'PROTECTION')) ||
+                                  (child.subTab === 'GROUND_CONNECTIVITY' && (activeSubTab === 'GROUND_CONNECTIVITY' || activeSubTab === 'GROUND' || activeSubTab === 'VIP'))
+                                ))
                               );
 
                               return (

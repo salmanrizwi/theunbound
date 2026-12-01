@@ -26,6 +26,8 @@ export interface AgencyPricingSettings {
   lastUpdatedBy?: string;
   lastUpdatedByName?: string;
   lastUpdatedAt?: string;
+  isMarginConfigValid?: boolean;
+  marginConfigError?: string;
 }
 
 export type DestinationRegion = 'EUROPE' | 'UNITED_KINGDOM' | 'JAPAN' | 'SOUTHEAST_ASIA' | 'MIDDLE_EAST' | 'USA' | 'AUSTRALIA';
@@ -349,6 +351,13 @@ export interface BookingOperationsPermissions {
   restore_booking?: boolean;
   delete_booking?: boolean;
   hard_delete_booking?: boolean;
+  // Supplier Booking Order Permissions (Strictly Internal Only)
+  view_booking_orders?: boolean;
+  create_booking_order?: boolean;
+  edit_booking_order?: boolean;
+  send_booking_order_email?: boolean;
+  cancel_booking_order?: boolean;
+  confirm_booking_order?: boolean;
 }
 
 export interface SupplierPermissions {
@@ -413,6 +422,7 @@ export interface UserPermissionAccess {
   canAccessFinancials?: boolean;
   canManageUsers?: boolean;
   canManagePermissions?: boolean;
+  canManageAgentCarts?: boolean;
   canDeleteRecords?: boolean;
   canDeleteProducts?: boolean;
   canDeleteHotels?: boolean;
@@ -538,6 +548,7 @@ export interface AgencyBrandingSnapshot {
 
 export interface User {
   id: string;
+  firebaseUid?: string;
   name: string;
   displayName?: string;
   userType?: string;
@@ -878,16 +889,67 @@ export interface ConsolidatedAllocationDocument {
   uploadedBy?: string;
 }
 
+export interface ServiceItemFxConversionSnapshot {
+  sourceAmount: number;
+  sourceCurrency: CurrencyCode;
+  targetCurrency: CurrencyCode;
+  appliedFxRate: number;
+  fxRateTimestamp: string;
+  fxSource: string;
+  convertedAmount: number;
+  roundingPrecision: number;
+  pricingSnapshotId?: string;
+}
+
+export interface OrderFxSnapshot {
+  targetCurrency: CurrencyCode;
+  fxSource: string;
+  fxRateTimestamp: string;
+  appliedRates: Record<string, number>;
+  roundingPrecision: number;
+  pricingSnapshotId?: string;
+}
+
+export interface ItineraryDayMetadata {
+  itineraryDayId: string;
+  id?: string;
+  dayId?: string;
+  dayNumber: number;
+  daySequence: number;
+  date?: string;
+  hubId?: string;
+  hubName?: string;
+  destinationName?: string;
+  theme?: string;
+  overview?: string;
+  narrativeOverview?: string;
+}
+
 export interface ConsolidatedAllocationItemDistribution {
   serviceItemId: string;
   productId: string;
   productName: string;
   categoryId: string;
   categoryLabel: string;
+  quotationId?: string;
+  quotationVersionId?: string;
+  quotationItemId?: string;
+  itineraryDayId?: string;
+  dayId?: string;
+  dayNumber?: number;
+  daySequence?: number;
+  dayItemSequence?: number;
+  quotationSequence?: number;
   destination?: string;
   hub?: string;
   serviceDate?: string;
   netCost: number;
+  originalNetCost?: number;
+  originalNetCurrency?: CurrencyCode;
+  appliedFxRate?: number;
+  fxRateTimestamp?: string;
+  fxSource?: string;
+  convertedNetCost?: number;
   sellingPrice: number;
   allocatedCommercialPrice: number;
   marginAmount: number;
@@ -928,6 +990,7 @@ export interface SupplierAllocationRecord {
   serviceDescription?: string;
   serviceNarrative?: string;
   serviceOverview?: string;
+  quotationNarrativeOverview?: string;
   serviceTime?: string;
   totalPax?: number;
   adults?: number;
@@ -946,6 +1009,8 @@ export interface SupplierAllocationRecord {
   totalMarginAmount?: number;
   totalMarginPercent?: number | null;
   currency?: CurrencyCode;
+  sourceCurrencies?: CurrencyCode[];
+  fxSnapshot?: OrderFxSnapshot;
   allocationMethod?: ConsolidatedPriceAllocationMethod;
   itemAllocations?: ConsolidatedAllocationItemDistribution[];
   internalNotes?: string;
@@ -960,6 +1025,201 @@ export interface SupplierAllocationRecord {
   }>;
   idempotencyKey?: string;
   version?: number;
+}
+
+export type BookingOrderStatus =
+  | 'DRAFT'
+  | 'GENERATED'
+  | 'SENT_TO_SUPPLIER'
+  | 'AWAITING_CONFIRMATION'
+  | 'CONFIRMED'
+  | 'AMENDMENT_REQUIRED'
+  | 'SUPERSEDED'
+  | 'CANCELLED';
+
+export type BookingOrderAllocationLinkType = 'INDIVIDUAL' | 'CONSOLIDATED' | 'NONE';
+
+export interface BookingOrderItem {
+  serviceItemId: string;
+  productId: string;
+  productName: string;
+  categoryId: string;
+  categoryLabel: string;
+  destination?: string;
+  cityHub?: string;
+  serviceDate?: string;
+  serviceTime?: string;
+  reportingTime?: string;
+  meetingPoint?: string;
+  pickupLocation?: string;
+  dropoffLocation?: string;
+  address?: string;
+  adults: number;
+  children: number;
+  infants: number;
+  totalPax: number;
+  vehicleType?: string;
+  vehicleCategory?: string;
+  vehicleSeaterCapacity?: number;
+  vehicleCount?: number;
+  luggageCapacity?: string;
+  ticketTierId?: string;
+  ticketTierName?: string;
+  ticketTierDescription?: string;
+  selectedOptionsSummary?: string;
+  quotationId?: string;
+  quotationVersionId?: string;
+  quotationItemId?: string;
+  dayNumber?: number;
+  dayId?: string;
+  itineraryDayId?: string;
+  daySequence?: number;
+  dayItemSequence?: number;
+  dayTheme?: string;
+  dayNarrativeOverview?: string;
+  productDescription?: string;
+  narrativeOverview?: string;
+  operationalOverview?: string;
+  inclusions?: string[];
+  exclusions?: string[];
+  operationalInstructions?: string;
+  pricingSnapshotId?: string;
+  quotationSequence?: number;
+  individualNettPrice: number;
+  quantity: number;
+  totalNettPrice: number;
+  currency: CurrencyCode;
+  originalNettPrice?: number;
+  originalCurrency?: CurrencyCode;
+  appliedFxRate?: number;
+  fxRateTimestamp?: string;
+  fxSource?: string;
+  roundingPrecision?: number;
+  isPendingSupplierCost: boolean;
+  supplierAllocationId?: string;
+  allocationType?: BookingOrderAllocationLinkType;
+  supplierConfirmationRef?: string;
+  orderItemNotes?: string;
+}
+
+export interface BookingOrderVersionSnapshot {
+  supplierId?: string;
+  supplierName: string;
+  supplierEmail?: string;
+  supplierPhone?: string;
+  supplierContactPerson?: string;
+  allocationType: BookingOrderAllocationLinkType;
+  supplierAllocationId?: string;
+  currency: CurrencyCode;
+  totalNettPrice: number;
+  consolidatedNettPrice?: number;
+  consolidatedOriginalNettPrice?: number;
+  consolidatedOriginalCurrency?: CurrencyCode;
+  useConsolidatedPrice?: boolean;
+  fxSnapshot?: OrderFxSnapshot;
+  isPendingSupplierCost: boolean;
+  quotationNarrativeOverview?: string;
+  specialOperationalNotes?: string;
+  supplierTermsNotes?: string;
+  amendmentNotice?: string;
+  items: BookingOrderItem[];
+}
+
+export interface BookingOrderVersionEntry {
+  version: number;
+  savedAt: string;
+  savedBy: string;
+  savedByName: string;
+  editReason?: string;
+  changeSummary: string[];
+  snapshot: BookingOrderVersionSnapshot;
+}
+
+export interface BookingOrderDocumentArtifact {
+  id: string;
+  format: 'PDF' | 'XLSX';
+  version: number;
+  filename: string;
+  mimeType: string;
+  sizeBytes: number;
+  storagePath?: string;
+  downloadUrl?: string;
+  storageBackend?: 'FIREBASE_STORAGE' | 'LOCAL_DOWNLOAD';
+  generatedAt: string;
+  generatedBy: string;
+  generatedByName: string;
+}
+
+export interface BookingOrderEmailRecord {
+  id: string;
+  version: number;
+  recipientEmail: string;
+  ccEmails?: string[];
+  subject: string;
+  htmlBodySummary?: string;
+  attachedFormats: Array<'PDF' | 'XLSX'>;
+  sentAt: string;
+  sentBy: string;
+  sentByName: string;
+  status: 'SENT' | 'ACCEPTED_RELAY' | 'FAILED';
+  provider?: string;
+  messageId?: string;
+  error?: string;
+  idempotencyKey?: string;
+}
+
+export interface BookingOrder {
+  id: string;
+  orderNumber: string;
+  version: number;
+  parentOrderId?: string;
+  bookingId: string;
+  bookingReference: string;
+  status: BookingOrderStatus;
+  allocationType: BookingOrderAllocationLinkType;
+  supplierAllocationId?: string;
+  supplierId?: string;
+  supplierName: string;
+  supplierEmail?: string;
+  supplierPhone?: string;
+  supplierContactPerson?: string;
+  destination?: string;
+  travelStartDate?: string;
+  travelEndDate?: string;
+  leadTravelerName?: string;
+  totalBookingPax?: number;
+  quotationNarrativeOverview?: string;
+  serviceItemIds: string[];
+  items: BookingOrderItem[];
+  currency: CurrencyCode;
+  totalNettPrice: number;
+  consolidatedNettPrice?: number;
+  consolidatedOriginalNettPrice?: number;
+  consolidatedOriginalCurrency?: CurrencyCode;
+  useConsolidatedPrice?: boolean;
+  fxSnapshot?: OrderFxSnapshot;
+  isPendingSupplierCost: boolean;
+  hasCommercialMismatch?: boolean;
+  specialOperationalNotes?: string;
+  supplierTermsNotes?: string;
+  amendmentNotice?: string;
+  supplierConfirmationRef?: string;
+  confirmedAt?: string;
+  confirmedBy?: string;
+  cancellationReason?: string;
+  cancelledAt?: string;
+  cancelledBy?: string;
+  cancelledByName?: string;
+  versionHistory: BookingOrderVersionEntry[];
+  documents: BookingOrderDocumentArtifact[];
+  emailHistory: BookingOrderEmailRecord[];
+  idempotencyKey?: string;
+  createdBy: string;
+  createdByName: string;
+  createdAt: string;
+  updatedBy: string;
+  updatedByName: string;
+  updatedAt: string;
 }
 
 export interface SupplierAllocationHistoryEntry {
@@ -2348,6 +2608,10 @@ export type QuoteItemSource = 'AI_PLANNER' | 'USER' | 'SYSTEM' | 'PACKAGE';
 
 export interface QuoteItemContentSnapshot {
   overviewSpecifications: string;
+  description?: string;
+  shortDescription?: string;
+  narrative?: string;
+  overview?: string;
   inclusions: string[];
   exclusions: string[];
   category?: string;
@@ -2361,6 +2625,7 @@ export interface QuoteItemContentSnapshot {
 
 export interface QuoteItem {
   id: string;
+  quotationItemId?: string;
   product: Product;
   productId?: string;
   customTitle?: string;
@@ -2376,6 +2641,14 @@ export interface QuoteItem {
   };
   travelDate: string;
   serviceTime?: string;
+  dayNumber?: number;
+  dayId?: string;
+  itineraryDayId?: string;
+  daySequence?: number;
+  dayItemSequence?: number;
+  dayTheme?: string;
+  dayNarrativeOverview?: string;
+  quotationSequence?: number;
   notes?: string;
   selectedAddonIds?: string[];
   selectedUpsellIds?: string[]; // Selected Master Upsell IDs
@@ -3023,6 +3296,7 @@ export interface Quotation {
   scope?: 'HOTEL_LAND' | 'LAND_ONLY' | 'HOTEL_ONLY' | 'FULL_PACKAGE';
   quotationScope?: 'HOTEL_LAND' | 'LAND_ONLY' | 'HOTEL_ONLY' | 'FULL_PACKAGE';
   routeHubs?: TripRouteHub[];
+  itineraryDays?: ItineraryDayMetadata[];
   dayThemes?: Record<number, string>;
   dayDescriptions?: Record<number, string>;
   dayOverviews?: Record<number, string>;
@@ -3634,6 +3908,7 @@ export type BookingActivityEventType =
   | 'PAYMENT_RECORDED'
   | 'STATUS_UPDATED'
   | 'BOOKING_STATUS_CHANGED'
+  | 'BOOKING_QUOTATION_CONTENT_SYNCED'
   | 'OTHER';
 
 export interface BookingActivityTimelineEvent {
@@ -3762,12 +4037,45 @@ export interface BookingItem {
   // Authoritative Synchronised Operational & Voucher Details
   // Authoritative Category Identity & Product Content Snapshot
   categoryId?: string;
+  productCategoryEnum?: string;
   sourceCategoryLabel?: string;
+  categorySnapshotLocked?: boolean;
+  categoryReviewRequired?: boolean;
+  categoryReviewReason?: string;
+  supplierEligibilityReviewRequired?: boolean;
+  supplierEligibilityReviewReason?: string;
+  // Authoritative Day-Wise Quotation Sequence Provenance (strict original quotation day + within-day order)
+  serviceItemId?: string;
+  quotationId?: string;
+  quotationVersionId?: string;
+  quotationItemId?: string;
+  quotationSequence?: number;
+  daySequence?: number;
+  dayItemSequence?: number;
+  sourceQuoteId?: string;
+  sourceQuoteVersion?: number;
+  sourceQuoteItemId?: string;
+  sequenceReviewRequired?: boolean;
+  sequenceReviewReason?: string;
   serviceDescription?: string;
   serviceNarrative?: string;
   serviceOverview?: string;
-  // Authoritative Net / Selling Pricing & Consolidated Allocation Link
+  dayNumber?: number;
+  dayId?: string;
+  itineraryDayId?: string;
+  dayTheme?: string;
+  dayNarrativeOverview?: string;
+  quotationNarrativeOverview?: string;
+  narrativeReviewRequired?: boolean;
+  narrativeReviewReason?: string;
+  selectedOptions?: Record<string, any>;
+  selected_options?: Record<string, any>;
+  bookingOrderIds?: string[];
+  // Authoritative Net / Selling Pricing, FX Traceability & Consolidated Allocation Link
   netPrice?: number;
+  originalNetPrice?: number;
+  originalNetCurrency?: CurrencyCode;
+  fxConversionSnapshot?: ServiceItemFxConversionSnapshot;
   sellingPrice?: number;
   consolidatedAllocationId?: string;
   allocatedCommercialPrice?: number;
@@ -4262,6 +4570,14 @@ export interface Booking {
   supplierAllocationStatus?: 'UNALLOCATED' | 'DISPATCHED_TO_SUPPLIERS' | 'PARTIALLY_CONFIRMED' | 'FULLY_CONFIRMED_BY_SUPPLIERS';
   supplierAllocations?: BookingSupplierAllocation[];
   consolidatedAllocations?: SupplierAllocationRecord[];
+  bookingOrderIds?: string[];
+  itineraryOverview?: string;
+  bookingNarrative?: string;
+  itineraryDays?: ItineraryDayMetadata[];
+  dayOverviews?: Record<number, string>;
+  dayDescriptions?: Record<number, string>;
+  dayThemes?: Record<number, string>;
+  dayNotes?: Record<number, string>;
   
   // Customer-Facing 15-Stage Workflow & Tracking
   customerProgressStage?: BookingProgressStage;
@@ -5302,7 +5618,10 @@ export type AuditAction =
   | 'USER_DELETED'
   | 'USER_ARCHIVED'
   | 'ADMIN_ADDED_CART_ITEM'
+  | 'ADMIN_UPDATED_AGENT_CART_ITEM'
   | 'ADMIN_REMOVED_AGENT_CART_ITEM'
+  | 'ADMIN_CLEARED_AGENT_CART'
+  | 'ADMIN_MOVED_AGENT_CART_TO_QUOTATION_DRAFT'
   | 'ADMIN_ARCHIVED_QUARANTINED_CART_ITEM'
   | 'BOOKING_DELETED'
   | 'TRANSFER_ROUTE_DELETED'
@@ -9604,6 +9923,7 @@ export type CommunicationEventType =
   | 'QUOTE_WHATSAPP_SHARED'
   | 'QUOTE_STATUS_CHANGED'
   | 'BOOKING_EMAIL_SENT'
+  | 'BOOKING_ORDER_EMAIL_SENT'
   | 'BOOKING_STATUS_UPDATED'
   | 'PAYMENT_NOTIFICATION_SENT'
   | 'PAYMENT_PROOF_SUBMITTED'

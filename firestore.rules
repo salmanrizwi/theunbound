@@ -32,28 +32,83 @@ service cloud.firestore {
         : '';
     }
 
+    function isEmailSuperAdmin() {
+      return isAuthenticated() &&
+        'email' in request.auth.token &&
+        request.auth.token.email is string &&
+        request.auth.token.email.lower() in [
+          'business@theunbound.in',
+          'admin@theunbound.com',
+          'marcus@theunbound.in'
+        ];
+    }
+
+    function userRoleOf(u) {
+      return u.get('role', u.get('userType', ''));
+    }
+
+    function isUserSuperAdminDoc(u) {
+      return u.get('role', '') == 'SUPER_ADMIN' || u.get('userType', '') == 'SUPER_ADMIN';
+    }
+
+    function isUserNotBuyerDoc(u) {
+      return u.get('role', '') != 'BUYER' && u.get('userType', '') != 'BUYER';
+    }
+
+    function isUserApprovedDoc(u) {
+      return isUserNotBuyerDoc(u) && (
+        isUserSuperAdminDoc(u) ||
+        u.get('approvalStatus', 'APPROVED') == 'APPROVED'
+      );
+    }
+
+    function isUserMasterAdminDoc(u) {
+      return isUserSuperAdminDoc(u) || (
+        (u.get('role', '') == 'ADMIN' || u.get('userType', '') == 'ADMIN') &&
+        u.get('approvalStatus', 'APPROVED') == 'APPROVED'
+      );
+    }
+
+    function userHasPermsMap(u) {
+      return ('permissions' in u) && u.permissions is map;
+    }
+
+    function userBookingOpsPerm(u, key, defaultVal) {
+      return userHasPermsMap(u) &&
+        ('bookingOperations' in u.permissions) &&
+        u.permissions.bookingOperations is map
+        ? u.permissions.bookingOperations.get(key, defaultVal) == true
+        : defaultVal;
+    }
+
+    function userHasCmsFinance(u) {
+      return userHasPermsMap(u) && (
+        u.permissions.get('canAccessFinancials', false) == true ||
+        (('cmsFinance' in u.permissions) && u.permissions.cmsFinance is map && (
+          u.permissions.cmsFinance.get('enabled', false) == true ||
+          u.permissions.cmsFinance.get('pricing', false) == true
+        ))
+      );
+    }
+
+    function userAdminFinancialRevoked(u) {
+      return userHasPermsMap(u) && (
+        u.permissions.get('canAccessFinancials', true) == false ||
+        (('cmsFinance' in u.permissions) && u.permissions.cmsFinance is map && u.permissions.cmsFinance.get('enabled', true) == false)
+      );
+    }
+
     // Super Admin (bootstrapped master email or explicit SUPER_ADMIN role)
     function isSuperAdmin() {
-      return isAuthenticated() && (
-        ('email' in request.auth.token && request.auth.token.email is string && (
-          request.auth.token.email.lower() == 'business@theunbound.in' ||
-          request.auth.token.email.lower() == 'admin@theunbound.com' ||
-          request.auth.token.email.lower() == 'marcus@theunbound.in'
-        )) ||
-        (hasUserDoc(request.auth.uid) && (
-          currentUserData().get('role', '') == 'SUPER_ADMIN' ||
-          currentUserData().get('userType', '') == 'SUPER_ADMIN'
-        ))
+      return isEmailSuperAdmin() || (
+        isAuthenticated() && hasUserDoc(request.auth.uid) && isUserSuperAdminDoc(currentUserData())
       );
     }
 
     // Master admin email or designated admin role (CEL null-safe)
     function isMasterAdmin() {
-      return isSuperAdmin() || (
-        isAuthenticated() && hasUserDoc(request.auth.uid) && (
-          currentUserData().get('role', '') == 'ADMIN' ||
-          currentUserData().get('userType', '') == 'ADMIN'
-        ) && currentUserData().get('approvalStatus', 'APPROVED') == 'APPROVED'
+      return isEmailSuperAdmin() || (
+        isAuthenticated() && hasUserDoc(request.auth.uid) && isUserMasterAdminDoc(currentUserData())
       );
     }
 
@@ -95,7 +150,7 @@ service cloud.firestore {
             'CANCELLED', 'Cancelled', 'COMPLETED', 'Completed', 'NEW', 'New',
             'CONTACTED', 'Contacted', 'PROPOSAL_SENT', 'Proposal Sent', 'NEGOTIATION', 'Negotiation',
             'WON', 'Won', 'LOST', 'Lost', 'QUALIFIED', 'Qualified', 'PENDING_APPROVAL', 'SUSPENDED',
-            'SYNCED', 'Synced', 'REVIEW', 'Review'
+            'SYNCED', 'Synced', 'REVIEW', 'Review', 'MAINTENANCE', 'Maintenance'
           ]
         ) &&
         (!('role' in request.resource.data) || (request.resource.data.role != 'B2B_AGENT' && request.resource.data.role != 'BUYER')) &&
@@ -104,39 +159,97 @@ service cloud.firestore {
       );
     }
 
+    function isOptStringOrNull(val, maxLen) {
+      return val == null || (val is string && val.size() <= maxLen);
+    }
+
+    function isValidVehicleMaster(data, vehicleId) {
+      return isValidId(vehicleId) &&
+        data.keys().hasAll(['id', 'name', 'model', 'seatingCapacity', 'status']) &&
+        data.keys().hasOnly([
+          'id', 'name', 'model', 'type', 'classification', 'manufacturer',
+          'seatingCapacity', 'luggageCapacity', 'destinationId', 'destinationName',
+          'hubId', 'hubName', 'supplierId', 'supplierName', 'status', 'notes',
+          'createdAt', 'updatedAt', 'updatedBy', 'updatedByEmail', 'updatedByRole', 'isDeleted'
+        ]) &&
+        data.id is string && data.id == vehicleId &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 160 &&
+        data.model is string && data.model.size() >= 1 && data.model.size() <= 160 &&
+        (!('type' in data) || isOptStringOrNull(data.type, 100)) &&
+        (!('classification' in data) || isOptStringOrNull(data.classification, 160)) &&
+        (!('manufacturer' in data) || isOptStringOrNull(data.manufacturer, 100)) &&
+        (data.seatingCapacity is int || data.seatingCapacity is float) &&
+        data.seatingCapacity >= 1 && data.seatingCapacity <= 200 &&
+        (!('luggageCapacity' in data) || data.luggageCapacity == null || ((data.luggageCapacity is int || data.luggageCapacity is float) && data.luggageCapacity >= 0 && data.luggageCapacity <= 500)) &&
+        (!('destinationId' in data) || isOptStringOrNull(data.destinationId, 128)) &&
+        (!('destinationName' in data) || isOptStringOrNull(data.destinationName, 160)) &&
+        (!('hubId' in data) || isOptStringOrNull(data.hubId, 128)) &&
+        (!('hubName' in data) || isOptStringOrNull(data.hubName, 160)) &&
+        (!('supplierId' in data) || isOptStringOrNull(data.supplierId, 128)) &&
+        (!('supplierName' in data) || isOptStringOrNull(data.supplierName, 160)) &&
+        data.status in ['ACTIVE', 'INACTIVE', 'MAINTENANCE', 'ARCHIVED'] &&
+        (!('notes' in data) || isOptStringOrNull(data.notes, 2000)) &&
+        (!('createdAt' in data) || isOptStringOrNull(data.createdAt, 64)) &&
+        (!('updatedAt' in data) || isOptStringOrNull(data.updatedAt, 64)) &&
+        (!('updatedBy' in data) || isOptStringOrNull(data.updatedBy, 128)) &&
+        (!('updatedByEmail' in data) || isOptStringOrNull(data.updatedByEmail, 160)) &&
+        (!('updatedByRole' in data) || isOptStringOrNull(data.updatedByRole, 64)) &&
+        (!('isDeleted' in data) || data.isDeleted is bool);
+    }
+
+    function isValidYachtMaster(data, yachtId) {
+      return isValidId(yachtId) &&
+        data.keys().hasAll(['id', 'name', 'capacity', 'status']) &&
+        data.keys().hasOnly([
+          'id', 'name', 'model', 'type', 'classification', 'capacity', 'length', 'dimensions',
+          'destinationId', 'destinationName', 'hubId', 'hubName', 'supplierId', 'supplierName',
+          'status', 'notes', 'createdAt', 'updatedAt', 'updatedBy', 'updatedByEmail', 'updatedByRole', 'isDeleted'
+        ]) &&
+        data.id is string && data.id == yachtId &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 160 &&
+        (data.capacity is int || data.capacity is float) &&
+        data.capacity >= 1 && data.capacity <= 500 &&
+        data.status in ['ACTIVE', 'INACTIVE', 'MAINTENANCE', 'ARCHIVED'] &&
+        (!('isDeleted' in data) || data.isDeleted is bool);
+    }
+
+    function isValidFerryMaster(data, ferryId) {
+      return isValidId(ferryId) &&
+        data.keys().hasAll(['id', 'name', 'capacity', 'status']) &&
+        data.keys().hasOnly([
+          'id', 'name', 'type', 'vesselClass', 'capacity', 'route', 'origin', 'destination', 'operator',
+          'destinationId', 'destinationName', 'hubId', 'hubName', 'supplierId', 'supplierName',
+          'status', 'notes', 'createdAt', 'updatedAt', 'updatedBy', 'updatedByEmail', 'updatedByRole', 'isDeleted'
+        ]) &&
+        data.id is string && data.id == ferryId &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 160 &&
+        (data.capacity is int || data.capacity is float) &&
+        data.capacity >= 1 && data.capacity <= 5000 &&
+        data.status in ['ACTIVE', 'INACTIVE', 'MAINTENANCE', 'ARCHIVED'] &&
+        (!('isDeleted' in data) || data.isDeleted is bool);
+    }
+
     // Active authorized business user check (Direct Buyers are forbidden from active operations)
     function isNotBuyer() {
-      return !hasUserDoc(request.auth.uid) || (
-        currentUserData().role != 'BUYER' &&
-        (!('userType' in currentUserData()) || currentUserData().userType != 'BUYER')
-      );
+      return !hasUserDoc(request.auth.uid) || isUserNotBuyerDoc(currentUserData());
     }
 
     // Active & approved user check
     function isApprovedUser() {
-      return isAuthenticated() && isNotBuyer() && (
-        isMasterAdmin() ||
-        (hasUserDoc(request.auth.uid) && (
-          currentUserData().approvalStatus == 'APPROVED' || 
-          !('approvalStatus' in currentUserData())
-        ))
+      return isEmailSuperAdmin() || (
+        isAuthenticated() && hasUserDoc(request.auth.uid) && isUserApprovedDoc(currentUserData())
       );
     }
 
     function isInternalUser() {
-      return isAuthenticated() && (
-        isMasterAdmin() ||
-        (hasUserDoc(request.auth.uid) && (
-          currentUserData().get('role', '') in ['SUPER_ADMIN', 'ADMIN', 'TEAM_MEMBER', 'DMC_STAFF'] ||
-          currentUserData().get('userType', '') in ['SUPER_ADMIN', 'ADMIN', 'TEAM_MEMBER', 'DMC_STAFF']
-        ))
+      return isEmailSuperAdmin() || (
+        isAuthenticated() && hasUserDoc(request.auth.uid) &&
+        userRoleOf(currentUserData()) in ['SUPER_ADMIN', 'ADMIN', 'TEAM_MEMBER', 'DMC_STAFF']
       );
     }
 
     function hasPerms() {
-      return hasUserDoc(request.auth.uid) &&
-        ('permissions' in currentUserData()) &&
-        currentUserData().permissions is map;
+      return hasUserDoc(request.auth.uid) && userHasPermsMap(currentUserData());
     }
 
     function userPerms() {
@@ -144,27 +257,42 @@ service cloud.firestore {
     }
 
     function hasBookingOpsPerm(key, defaultVal) {
-      return hasPerms() &&
-        ('bookingOperations' in userPerms()) &&
-        userPerms().bookingOperations is map
-        ? userPerms().bookingOperations.get(key, defaultVal) == true
-        : defaultVal;
+      return hasUserDoc(request.auth.uid) && userBookingOpsPerm(currentUserData(), key, defaultVal);
     }
 
     function hasCmsFinanceAccess() {
-      return hasPerms() && (
-        userPerms().get('canAccessFinancials', false) == true ||
-        (('cmsFinance' in userPerms()) && userPerms().cmsFinance is map && (
-          userPerms().cmsFinance.get('enabled', false) == true ||
-          userPerms().cmsFinance.get('pricing', false) == true
-        ))
-      );
+      return hasUserDoc(request.auth.uid) && userHasCmsFinance(currentUserData());
     }
 
     function adminFinancialRevoked() {
-      return hasPerms() && (
-        userPerms().get('canAccessFinancials', true) == false ||
-        (('cmsFinance' in userPerms()) && userPerms().cmsFinance is map && userPerms().cmsFinance.get('enabled', true) == false)
+      return hasUserDoc(request.auth.uid) && userAdminFinancialRevoked(currentUserData());
+    }
+
+    function canUserReadFinancialSnapshotsDoc(u) {
+      return isUserSuperAdminDoc(u) || (
+        isUserApprovedDoc(u) && (
+          (userRoleOf(u) == 'ADMIN' && (
+            (!userAdminFinancialRevoked(u) && (
+              userBookingOpsPerm(u, 'view_internal_margin', true) ||
+              userBookingOpsPerm(u, 'apply_manual_discount', false) ||
+              userBookingOpsPerm(u, 'view_discount_reports', false) ||
+              userHasCmsFinance(u)
+            )) ||
+            (userAdminFinancialRevoked(u) && (
+              userBookingOpsPerm(u, 'view_internal_margin', false) ||
+              userBookingOpsPerm(u, 'apply_manual_discount', false) ||
+              userBookingOpsPerm(u, 'view_discount_reports', false)
+            ))
+          )) ||
+          (userRoleOf(u) in ['TEAM_MEMBER', 'DMC_STAFF'] && (
+            userBookingOpsPerm(u, 'view_internal_margin', false) ||
+            userBookingOpsPerm(u, 'view_internal_financials', false) ||
+            userBookingOpsPerm(u, 'apply_manual_discount', false) ||
+            userBookingOpsPerm(u, 'apply_admin_coupon', false) ||
+            userBookingOpsPerm(u, 'view_discount_reports', false) ||
+            userHasCmsFinance(u)
+          ))
+        )
       );
     }
 
@@ -172,28 +300,31 @@ service cloud.firestore {
     // B2B Agents, Buyers, unapproved accounts, Admins with explicitly revoked financial access,
     // and Team Members without explicit financial/margin permissions are strictly denied.
     function canReadBookingFinancialSnapshots() {
-      return isSuperAdmin() || (
-        isApprovedUser() && hasUserDoc(request.auth.uid) && (
-          (currentRole() == 'ADMIN' && (
-            (!adminFinancialRevoked() && (
-              hasBookingOpsPerm('view_internal_margin', true) ||
-              hasBookingOpsPerm('apply_manual_discount', false) ||
-              hasBookingOpsPerm('view_discount_reports', false) ||
-              hasCmsFinanceAccess()
+      return isEmailSuperAdmin() || (
+        isAuthenticated() && hasUserDoc(request.auth.uid) &&
+        canUserReadFinancialSnapshotsDoc(currentUserData())
+      );
+    }
+
+    function canUserWriteFinancialSnapshotsDoc(u) {
+      return isUserSuperAdminDoc(u) || (
+        isUserApprovedDoc(u) && (
+          (userRoleOf(u) == 'ADMIN' && (
+            (!userAdminFinancialRevoked(u) && (
+              userBookingOpsPerm(u, 'apply_manual_discount', true) ||
+              userBookingOpsPerm(u, 'apply_admin_coupon', true) ||
+              userBookingOpsPerm(u, 'reverse_manual_discount', true)
             )) ||
-            (adminFinancialRevoked() && (
-              hasBookingOpsPerm('view_internal_margin', false) ||
-              hasBookingOpsPerm('apply_manual_discount', false) ||
-              hasBookingOpsPerm('view_discount_reports', false)
+            (userAdminFinancialRevoked(u) && (
+              userBookingOpsPerm(u, 'apply_manual_discount', false) ||
+              userBookingOpsPerm(u, 'apply_admin_coupon', false) ||
+              userBookingOpsPerm(u, 'reverse_manual_discount', false)
             ))
           )) ||
-          (currentRole() in ['TEAM_MEMBER', 'DMC_STAFF'] && (
-            hasBookingOpsPerm('view_internal_margin', false) ||
-            hasBookingOpsPerm('view_internal_financials', false) ||
-            hasBookingOpsPerm('apply_manual_discount', false) ||
-            hasBookingOpsPerm('apply_admin_coupon', false) ||
-            hasBookingOpsPerm('view_discount_reports', false) ||
-            hasCmsFinanceAccess()
+          (userRoleOf(u) in ['TEAM_MEMBER', 'DMC_STAFF'] && (
+            userBookingOpsPerm(u, 'apply_manual_discount', false) ||
+            userBookingOpsPerm(u, 'apply_admin_coupon', false) ||
+            userBookingOpsPerm(u, 'reverse_manual_discount', false)
           ))
         )
       );
@@ -201,24 +332,30 @@ service cloud.firestore {
 
     // Strict RBAC for creating immutable pricing snapshots & manual discount adjustments.
     function canWriteBookingFinancialSnapshots() {
-      return isSuperAdmin() || (
-        isApprovedUser() && hasUserDoc(request.auth.uid) && (
-          (currentRole() == 'ADMIN' && (
-            (!adminFinancialRevoked() && (
-              hasBookingOpsPerm('apply_manual_discount', true) ||
-              hasBookingOpsPerm('apply_admin_coupon', true) ||
-              hasBookingOpsPerm('reverse_manual_discount', true)
+      return isEmailSuperAdmin() || (
+        isAuthenticated() && hasUserDoc(request.auth.uid) &&
+        canUserWriteFinancialSnapshotsDoc(currentUserData())
+      );
+    }
+
+    function canUserManagePaymentSchedulesDoc(u) {
+      return isUserSuperAdminDoc(u) || (
+        isUserApprovedDoc(u) && (
+          (userRoleOf(u) == 'ADMIN' && (
+            (!userAdminFinancialRevoked(u) && (
+              userBookingOpsPerm(u, 'manage_payment_schedule', true) ||
+              userBookingOpsPerm(u, 'apply_manual_discount', true) ||
+              userHasCmsFinance(u)
             )) ||
-            (adminFinancialRevoked() && (
-              hasBookingOpsPerm('apply_manual_discount', false) ||
-              hasBookingOpsPerm('apply_admin_coupon', false) ||
-              hasBookingOpsPerm('reverse_manual_discount', false)
+            (userAdminFinancialRevoked(u) && (
+              userBookingOpsPerm(u, 'manage_payment_schedule', false) ||
+              userBookingOpsPerm(u, 'apply_manual_discount', false)
             ))
           )) ||
-          (currentRole() in ['TEAM_MEMBER', 'DMC_STAFF'] && (
-            hasBookingOpsPerm('apply_manual_discount', false) ||
-            hasBookingOpsPerm('apply_admin_coupon', false) ||
-            hasBookingOpsPerm('reverse_manual_discount', false)
+          (userRoleOf(u) in ['TEAM_MEMBER', 'DMC_STAFF'] && (
+            userBookingOpsPerm(u, 'manage_payment_schedule', false) ||
+            userBookingOpsPerm(u, 'apply_manual_discount', false) ||
+            userHasCmsFinance(u)
           ))
         )
       );
@@ -226,111 +363,108 @@ service cloud.firestore {
 
     // Strict RBAC for creating versioned Payment Schedules & Instalment Tranches.
     function canManageBookingPaymentSchedules() {
-      return isSuperAdmin() || (
-        isApprovedUser() && hasUserDoc(request.auth.uid) && (
-          (currentRole() == 'ADMIN' && (
-            (!adminFinancialRevoked() && (
-              hasBookingOpsPerm('manage_payment_schedule', true) ||
-              hasBookingOpsPerm('apply_manual_discount', true) ||
-              hasCmsFinanceAccess()
-            )) ||
-            (adminFinancialRevoked() && (
-              hasBookingOpsPerm('manage_payment_schedule', false) ||
-              hasBookingOpsPerm('apply_manual_discount', false)
-            ))
-          )) ||
-          (currentRole() in ['TEAM_MEMBER', 'DMC_STAFF'] && (
-            hasBookingOpsPerm('manage_payment_schedule', false) ||
-            hasBookingOpsPerm('apply_manual_discount', false) ||
-            hasCmsFinanceAccess()
-          ))
-        )
+      return isEmailSuperAdmin() || (
+        isAuthenticated() && hasUserDoc(request.auth.uid) &&
+        canUserManagePaymentSchedulesDoc(currentUserData())
       );
     }
 
     // 1. User & Account Management Access
     function canManageUserAccounts() {
-      return isMasterAdmin() || (
-        isApprovedUser() && hasUserDoc(request.auth.uid) && (
-          currentRole() in ['SUPER_ADMIN', 'ADMIN'] ||
-          (hasPerms() && (
-            userPerms().get('canManagePermissions', false) == true ||
-            (('cmsFinance' in userPerms()) && userPerms().cmsFinance is map && (
-              userPerms().cmsFinance.get('userAccounts', false) == true ||
-              userPerms().cmsFinance.get('accountManagement', false) == true
-            ))
-          ))
+      return isEmailSuperAdmin() || (
+        isAuthenticated() && hasUserDoc(request.auth.uid) && (
+          isUserMasterAdminDoc(currentUserData()) || (
+            isUserApprovedDoc(currentUserData()) && (
+              userRoleOf(currentUserData()) in ['SUPER_ADMIN', 'ADMIN'] ||
+              (userHasPermsMap(currentUserData()) && (
+                currentUserData().permissions.get('canManagePermissions', false) == true ||
+                (('cmsFinance' in currentUserData().permissions) && currentUserData().permissions.cmsFinance is map && (
+                  currentUserData().permissions.cmsFinance.get('userAccounts', false) == true ||
+                  currentUserData().permissions.cmsFinance.get('accountManagement', false) == true
+                ))
+              ))
+            )
+          )
         )
       );
     }
 
     // 2. CMS Operations Access (Products, Hotels, Packages, Bookings, Leads, Roster) — CEL null-safe
     function canAccessCMSOperations() {
-      return isMasterAdmin() || (
-        isApprovedUser() && hasUserDoc(request.auth.uid) && (
-          currentRole() in ['SUPER_ADMIN', 'ADMIN', 'TEAM_MEMBER', 'DMC_STAFF']
-        ) && (
-          !hasPerms() ||
-          !('cmsOperations' in userPerms()) ||
-          !(userPerms().cmsOperations is map) ||
-          userPerms().cmsOperations.get('enabled', true) != false
+      return isEmailSuperAdmin() || (
+        isAuthenticated() && hasUserDoc(request.auth.uid) && (
+          isUserMasterAdminDoc(currentUserData()) || (
+            isUserApprovedDoc(currentUserData()) &&
+            userRoleOf(currentUserData()) in ['SUPER_ADMIN', 'ADMIN', 'TEAM_MEMBER', 'DMC_STAFF'] && (
+              !userHasPermsMap(currentUserData()) ||
+              !('cmsOperations' in currentUserData().permissions) ||
+              !(currentUserData().permissions.cmsOperations is map) ||
+              currentUserData().permissions.cmsOperations.get('enabled', true) != false
+            )
+          )
         )
       );
     }
 
     // 3. CMS Content Access (Pages, Marketing, FAQ, Destinations, Media, Menus, Footers) — CEL null-safe
     function canAccessCMSContent() {
-      return isMasterAdmin() || (
-        isApprovedUser() && hasUserDoc(request.auth.uid) && (
-          currentRole() in ['SUPER_ADMIN', 'ADMIN', 'TEAM_MEMBER', 'DMC_STAFF']
-        ) && (
-          !hasPerms() ||
-          !('cmsContent' in userPerms()) ||
-          !(userPerms().cmsContent is map) ||
-          userPerms().cmsContent.get('enabled', true) != false
+      return isEmailSuperAdmin() || (
+        isAuthenticated() && hasUserDoc(request.auth.uid) && (
+          isUserMasterAdminDoc(currentUserData()) || (
+            isUserApprovedDoc(currentUserData()) &&
+            userRoleOf(currentUserData()) in ['SUPER_ADMIN', 'ADMIN', 'TEAM_MEMBER', 'DMC_STAFF'] && (
+              !userHasPermsMap(currentUserData()) ||
+              !('cmsContent' in currentUserData().permissions) ||
+              !(currentUserData().permissions.cmsContent is map) ||
+              currentUserData().permissions.cmsContent.get('enabled', true) != false
+            )
+          )
         )
       );
     }
 
     // 4. CMS Financial Access (Invoices, Ledgers, Vouchers, Financial Reporting) — CEL null-safe
     function canAccessCMSFinance() {
-      return isMasterAdmin() || (
-        isApprovedUser() && hasUserDoc(request.auth.uid) && (
-          currentRole() in ['SUPER_ADMIN', 'ADMIN'] ||
-          hasCmsFinanceAccess()
+      return isEmailSuperAdmin() || (
+        isAuthenticated() && hasUserDoc(request.auth.uid) && (
+          isUserMasterAdminDoc(currentUserData()) || (
+            isUserApprovedDoc(currentUserData()) && (
+              userRoleOf(currentUserData()) in ['SUPER_ADMIN', 'ADMIN'] ||
+              userHasCmsFinance(currentUserData())
+            )
+          )
         )
       );
     }
 
     // 5. CMS System Access (SLAs, Integrations, Audit Logs, Diagnostics)
     function canAccessCMSSystem() {
-      return isMasterAdmin() || (
-        isApprovedUser() && hasUserDoc(request.auth.uid) && (
-          currentUserData().role == 'ADMIN' ||
-          currentUserData().role == 'TEAM_MEMBER' ||
-          currentUserData().role == 'DMC_STAFF'
-        ) && (
-          !('permissions' in currentUserData()) ||
-          !('cmsSystem' in currentUserData().permissions) ||
-          currentUserData().permissions.cmsSystem.enabled != false
+      return isEmailSuperAdmin() || (
+        isAuthenticated() && hasUserDoc(request.auth.uid) && (
+          isUserMasterAdminDoc(currentUserData()) || (
+            isUserApprovedDoc(currentUserData()) &&
+            userRoleOf(currentUserData()) in ['ADMIN', 'TEAM_MEMBER', 'DMC_STAFF'] && (
+              !userHasPermsMap(currentUserData()) ||
+              !('cmsSystem' in currentUserData().permissions) ||
+              !(currentUserData().permissions.cmsSystem is map) ||
+              currentUserData().permissions.cmsSystem.get('enabled', true) != false
+            )
+          )
         )
       );
     }
 
     // 6. B2B Wholesale Inventory & Quote Builder Access (Strict B2B Agent, Agency Owner & Internal Staff Only)
     function canAccessB2BInventory() {
-      return isMasterAdmin() || (
-        isApprovedUser() && (
-          currentUserData().role == 'SUPER_ADMIN' ||
-          currentUserData().role == 'ADMIN' ||
-          currentUserData().role == 'TEAM_MEMBER' ||
-          currentUserData().role == 'DMC_STAFF' ||
-          currentUserData().role == 'AGENCY_OWNER' ||
-          currentUserData().role == 'B2B_AGENT' ||
-          currentUserData().role == 'AGENT'
-        ) && (
-          !('permissions' in currentUserData()) ||
-          currentUserData().permissions.b2bQuoteBuilderAccess != false
+      return isEmailSuperAdmin() || (
+        isAuthenticated() && hasUserDoc(request.auth.uid) && (
+          isUserMasterAdminDoc(currentUserData()) || (
+            isUserApprovedDoc(currentUserData()) &&
+            userRoleOf(currentUserData()) in ['SUPER_ADMIN', 'ADMIN', 'TEAM_MEMBER', 'DMC_STAFF', 'AGENCY_OWNER', 'B2B_AGENT', 'AGENT'] && (
+              !userHasPermsMap(currentUserData()) ||
+              currentUserData().permissions.get('b2bQuoteBuilderAccess', true) != false
+            )
+          )
         )
       );
     }
@@ -341,86 +475,90 @@ service cloud.firestore {
 
     // 7. System Analysis Access (User Analytics & Complete Journey Tracking)
     function canAccessSystemAnalysis() {
-      return isMasterAdmin() || (
-        isApprovedUser() && (
-          currentUserData().role == 'ADMIN' ||
-          currentUserData().role == 'TEAM_MEMBER' ||
-          (hasPerms() && (
-            userPerms().canAccessCMS == true && (
-              !('cmsSystemAnalysis' in userPerms()) ||
-              userPerms().cmsSystemAnalysis.view != false
+      return isEmailSuperAdmin() || (
+        isAuthenticated() && hasUserDoc(request.auth.uid) && (
+          isUserMasterAdminDoc(currentUserData()) || (
+            isUserApprovedDoc(currentUserData()) && (
+              userRoleOf(currentUserData()) in ['ADMIN', 'TEAM_MEMBER'] || (
+                userHasPermsMap(currentUserData()) &&
+                currentUserData().permissions.get('canAccessCMS', false) == true && (
+                  !('cmsSystemAnalysis' in currentUserData().permissions) ||
+                  !(currentUserData().permissions.cmsSystemAnalysis is map) ||
+                  currentUserData().permissions.cmsSystemAnalysis.get('view', true) != false
+                )
+              )
             )
-          ))
+          )
         )
       );
     }
 
     // 8. Tasks & Follow-Ups Access Control
     function canManageCalendarTasks() {
-      return isMasterAdmin() || (
-        isApprovedUser() && hasUserDoc(request.auth.uid) && (
-          currentUserData().role == 'ADMIN' ||
-          currentUserData().role == 'TEAM_MEMBER' ||
-          currentUserData().role == 'DMC_STAFF' ||
-          currentUserData().userType == 'ADMIN' ||
-          currentUserData().userType == 'TEAM_MEMBER'
-        ) && (
-          !hasPerms() ||
-          userPerms().tasksView != false
+      return isEmailSuperAdmin() || (
+        isAuthenticated() && hasUserDoc(request.auth.uid) && (
+          isUserMasterAdminDoc(currentUserData()) || (
+            isUserApprovedDoc(currentUserData()) &&
+            userRoleOf(currentUserData()) in ['ADMIN', 'TEAM_MEMBER', 'DMC_STAFF'] && (
+              !userHasPermsMap(currentUserData()) ||
+              currentUserData().permissions.get('tasksView', true) != false
+            )
+          )
         )
       );
     }
 
     function canCreateCalendarTasks() {
-      return isMasterAdmin() || (
-        isApprovedUser() && hasUserDoc(request.auth.uid) && (
-          currentUserData().role == 'ADMIN' ||
-          currentUserData().role == 'TEAM_MEMBER' ||
-          currentUserData().role == 'DMC_STAFF' ||
-          currentUserData().userType == 'ADMIN' ||
-          currentUserData().userType == 'TEAM_MEMBER'
-        ) && (
-          !hasPerms() ||
-          userPerms().tasksCreate != false
+      return isEmailSuperAdmin() || (
+        isAuthenticated() && hasUserDoc(request.auth.uid) && (
+          isUserMasterAdminDoc(currentUserData()) || (
+            isUserApprovedDoc(currentUserData()) &&
+            userRoleOf(currentUserData()) in ['ADMIN', 'TEAM_MEMBER', 'DMC_STAFF'] && (
+              !userHasPermsMap(currentUserData()) ||
+              currentUserData().permissions.get('tasksCreate', true) != false
+            )
+          )
         )
       );
     }
 
     function canEditCalendarTasks() {
-      return isMasterAdmin() || (
-        isApprovedUser() && hasUserDoc(request.auth.uid) && (
-          currentUserData().role == 'ADMIN' ||
-          currentUserData().role == 'TEAM_MEMBER' ||
-          currentUserData().role == 'DMC_STAFF' ||
-          currentUserData().userType == 'ADMIN' ||
-          currentUserData().userType == 'TEAM_MEMBER'
-        ) && (
-          !hasPerms() ||
-          userPerms().tasksEdit != false
+      return isEmailSuperAdmin() || (
+        isAuthenticated() && hasUserDoc(request.auth.uid) && (
+          isUserMasterAdminDoc(currentUserData()) || (
+            isUserApprovedDoc(currentUserData()) &&
+            userRoleOf(currentUserData()) in ['ADMIN', 'TEAM_MEMBER', 'DMC_STAFF'] && (
+              !userHasPermsMap(currentUserData()) ||
+              currentUserData().permissions.get('tasksEdit', true) != false
+            )
+          )
         )
       );
     }
 
     function canCompleteCalendarTasks() {
-      return isMasterAdmin() || (
-        isApprovedUser() && hasUserDoc(request.auth.uid) && (
-          currentUserData().role == 'ADMIN' ||
-          currentUserData().role == 'TEAM_MEMBER' ||
-          currentUserData().role == 'DMC_STAFF' ||
-          currentUserData().userType == 'ADMIN' ||
-          currentUserData().userType == 'TEAM_MEMBER'
-        ) && (
-          !hasPerms() ||
-          userPerms().tasksComplete != false
+      return isEmailSuperAdmin() || (
+        isAuthenticated() && hasUserDoc(request.auth.uid) && (
+          isUserMasterAdminDoc(currentUserData()) || (
+            isUserApprovedDoc(currentUserData()) &&
+            userRoleOf(currentUserData()) in ['ADMIN', 'TEAM_MEMBER', 'DMC_STAFF'] && (
+              !userHasPermsMap(currentUserData()) ||
+              currentUserData().permissions.get('tasksComplete', true) != false
+            )
+          )
         )
       );
     }
 
     function canDeleteCalendarTasks() {
-      return isMasterAdmin() || (
-        isApprovedUser() && hasUserDoc(request.auth.uid) && (
-          currentUserData().role == 'ADMIN' ||
-          (hasPerms() && userPerms().tasksDelete == true)
+      return isEmailSuperAdmin() || (
+        isAuthenticated() && hasUserDoc(request.auth.uid) && (
+          isUserMasterAdminDoc(currentUserData()) || (
+            isUserApprovedDoc(currentUserData()) && (
+              userRoleOf(currentUserData()) == 'ADMIN' ||
+              (userHasPermsMap(currentUserData()) && currentUserData().permissions.get('tasksDelete', false) == true)
+            )
+          )
         )
       );
     }
@@ -615,22 +753,22 @@ service cloud.firestore {
       allow delete: if canAccessCMSOperations() || isResourceAdminOwned();
     }
 
-    match /master_vehicles/{document=**} {
+    match /master_vehicles/{vehicleId} {
       allow read: if true;
-      allow create, update: if canAccessCMSOperations() || isValidAdminCMSData();
-      allow delete: if canAccessCMSOperations() || isResourceAdminOwned();
+      allow create, update: if canAccessCMSOperations() && isValidVehicleMaster(request.resource.data, vehicleId);
+      allow delete: if canAccessCMSOperations();
     }
 
-    match /master_yachts/{document=**} {
+    match /master_yachts/{yachtId} {
       allow read: if true;
-      allow create, update: if canAccessCMSOperations() || isValidAdminCMSData();
-      allow delete: if canAccessCMSOperations() || isResourceAdminOwned();
+      allow create, update: if canAccessCMSOperations() && isValidYachtMaster(request.resource.data, yachtId);
+      allow delete: if canAccessCMSOperations();
     }
 
-    match /master_ferries/{document=**} {
+    match /master_ferries/{ferryId} {
       allow read: if true;
-      allow create, update: if canAccessCMSOperations() || isValidAdminCMSData();
-      allow delete: if canAccessCMSOperations() || isResourceAdminOwned();
+      allow create, update: if canAccessCMSOperations() && isValidFerryMaster(request.resource.data, ferryId);
+      allow delete: if canAccessCMSOperations();
     }
 
     match /japan_rail_commercial_products/{document=**} {
@@ -2525,8 +2663,21 @@ service cloud.firestore {
       return isAuthenticated() && (
         isMasterAdmin() ||
         (hasUserDoc(request.auth.uid) &&
-          isApprovedUser() &&
-          (currentUserData().role == 'ADMIN' || currentUserData().role == 'SUPER_ADMIN'))
+          isApprovedUser() && (
+            (userRoleOf(currentUserData()) in ['ADMIN', 'SUPER_ADMIN'] && (
+              userRoleOf(currentUserData()) == 'SUPER_ADMIN' ||
+              !userHasPermsMap(currentUserData()) || (
+                currentUserData().permissions.get('canAccessCMS', true) != false &&
+                currentUserData().permissions.get('canManageAgentCarts', true) != false
+              )
+            )) ||
+            (userRoleOf(currentUserData()) in ['TEAM_MEMBER', 'DMC_STAFF'] &&
+              userHasPermsMap(currentUserData()) &&
+              currentUserData().permissions.get('canAccessCMS', true) != false &&
+              currentUserData().permissions.get('canManageAgentCarts', false) == true
+            )
+          )
+        )
       );
     }
 
@@ -2612,7 +2763,7 @@ service cloud.firestore {
       // Strictly isolated by Firebase Auth UID (ownerUid == userId).
       // Agency ID is NEVER used to grant access across users.
       allow get: if isAuthenticated() && isValidId(userId) && isValidId(cartItemId) && isNotBuyer() && (
-        (request.auth.uid == userId && isApprovedUser() && (resource == null || resource.data.ownerUid == request.auth.uid)) ||
+        (request.auth.uid == userId && isApprovedUser() && (resource == null || !('ownerUid' in resource.data) || resource.data.ownerUid == request.auth.uid)) ||
         isAuthorisedCartAdmin()
       );
 
@@ -2657,7 +2808,7 @@ service cloud.firestore {
         );
 
       allow delete: if isAuthenticated() && isValidId(userId) && isValidId(cartItemId) && isNotBuyer() && (
-        (isApprovedUser() && request.auth.uid == userId && resource.data.ownerUid == request.auth.uid) ||
+        (isApprovedUser() && request.auth.uid == userId && (resource == null || !('ownerUid' in resource.data) || resource.data.ownerUid == request.auth.uid)) ||
         isAuthorisedCartAdmin()
       );
     }
@@ -2688,6 +2839,80 @@ service cloud.firestore {
         request.resource.data.changedBy is string &&
         request.resource.data.timestamp is string;
       allow update, delete: if false;
+    }
+
+    // =========================================================================
+    // SUPPLIER BOOKING ORDERS (STRICTLY INTERNAL ADMIN / OPERATIONS ONLY)
+    // B2B Agents, Buyers, and unauthenticated users are strictly denied.
+    // =========================================================================
+
+    function isValidBookingOrder(data, expectedOrderId) {
+      return data != null &&
+        data.keys().hasAll([
+          'id', 'orderNumber', 'version', 'bookingId', 'bookingReference',
+          'status', 'allocationType', 'supplierName', 'serviceItemIds', 'items',
+          'currency', 'totalNettPrice', 'isPendingSupplierCost',
+          'versionHistory', 'documents', 'emailHistory',
+          'createdBy', 'createdByName', 'createdAt',
+          'updatedBy', 'updatedByName', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'orderNumber', 'version', 'parentOrderId', 'bookingId', 'bookingReference',
+          'status', 'allocationType', 'supplierAllocationId', 'supplierId', 'supplierName',
+          'supplierEmail', 'supplierPhone', 'supplierContactPerson',
+          'destination', 'travelStartDate', 'travelEndDate', 'leadTravelerName', 'totalBookingPax',
+          'quotationNarrativeOverview', 'serviceItemIds', 'items',
+          'currency', 'totalNettPrice', 'consolidatedNettPrice', 'consolidatedOriginalNettPrice',
+          'consolidatedOriginalCurrency', 'useConsolidatedPrice', 'fxSnapshot',
+          'isPendingSupplierCost', 'hasCommercialMismatch',
+          'specialOperationalNotes', 'supplierTermsNotes', 'amendmentNotice',
+          'supplierConfirmationRef', 'confirmedAt', 'confirmedBy',
+          'cancellationReason', 'cancelledAt', 'cancelledBy', 'cancelledByName',
+          'versionHistory', 'documents', 'emailHistory', 'idempotencyKey',
+          'createdBy', 'createdByName', 'createdAt',
+          'updatedBy', 'updatedByName', 'updatedAt'
+        ]) &&
+        data.id is string && data.id == expectedOrderId &&
+        data.orderNumber is string && data.orderNumber.size() > 0 && data.orderNumber.size() <= 80 &&
+        (data.version is int || data.version is float) && data.version >= 1 &&
+        data.bookingId is string && isValidId(data.bookingId) &&
+        data.bookingReference is string && data.bookingReference.size() > 0 && data.bookingReference.size() <= 80 &&
+        data.status in [
+          'DRAFT', 'GENERATED', 'SENT_TO_SUPPLIER', 'AWAITING_CONFIRMATION',
+          'CONFIRMED', 'AMENDMENT_REQUIRED', 'SUPERSEDED', 'CANCELLED'
+        ] &&
+        data.allocationType in ['INDIVIDUAL', 'CONSOLIDATED', 'NONE'] &&
+        data.supplierName is string && data.supplierName.size() > 0 && data.supplierName.size() <= 240 &&
+        data.serviceItemIds is list && data.serviceItemIds.size() > 0 && data.serviceItemIds.size() <= 100 &&
+        data.serviceItemIds[0] is string &&
+        data.items is list && data.items.size() > 0 && data.items.size() <= 100 &&
+        data.currency is string && data.currency.size() > 0 && data.currency.size() <= 10 &&
+        (data.totalNettPrice is int || data.totalNettPrice is float) && data.totalNettPrice >= 0 &&
+        data.isPendingSupplierCost is bool &&
+        data.versionHistory is list && data.versionHistory.size() <= 200 &&
+        data.documents is list && data.documents.size() <= 200 &&
+        data.emailHistory is list && data.emailHistory.size() <= 200 &&
+        data.createdBy is string && data.createdBy.size() > 0 && data.createdBy.size() <= 128 &&
+        data.createdAt is string && data.createdAt.size() > 0 && data.createdAt.size() <= 64 &&
+        data.updatedBy is string && data.updatedBy.size() > 0 && data.updatedBy.size() <= 128 &&
+        data.updatedAt is string && data.updatedAt.size() > 0 && data.updatedAt.size() <= 64;
+    }
+
+    match /booking_orders/{orderId} {
+      allow get: if isValidId(orderId) && isInternalUser();
+      allow list: if isInternalUser();
+      allow create: if isValidId(orderId) &&
+        isInternalUser() &&
+        isValidBookingOrder(request.resource.data, orderId);
+      allow update: if isValidId(orderId) &&
+        isInternalUser() &&
+        isValidBookingOrder(request.resource.data, orderId) &&
+        request.resource.data.id == resource.data.id &&
+        request.resource.data.bookingId == resource.data.bookingId &&
+        request.resource.data.orderNumber == resource.data.orderNumber &&
+        request.resource.data.createdBy == resource.data.createdBy &&
+        request.resource.data.createdAt == resource.data.createdAt;
+      allow delete: if isValidId(orderId) && isMasterAdmin();
     }
   }
 }

@@ -8,7 +8,9 @@ import {
   Quotation 
 } from '../../types';
 import { useQuotation } from '../../context/QuotationContext';
-import { formatCurrency, convertCurrency } from '../../services/pricingEngine';
+import { useAuth } from '../../context/AuthContext';
+import { formatCurrency, calculateDeliveredPriceForUser } from '../../services/pricingEngine';
+import { calculateHotelStayPrice } from '../../utils/hotelHelpers';
 import { 
   Home, 
   ChevronRight, 
@@ -65,6 +67,7 @@ export const DestinationHubsContextView: React.FC<DestinationHubsViewProps> = ({
   onOpenCalculator,
   onItemAddedToQuote
 }) => {
+  const { user } = useAuth();
   const { cartItems, addProductToQuote, currency } = useQuotation();
 
   // Configuration Modal States
@@ -393,12 +396,20 @@ export const DestinationHubsContextView: React.FC<DestinationHubsViewProps> = ({
                     <div className="pt-2 border-t border-slate-100 flex items-baseline justify-between">
                       <div>
                         <span className="text-[10px] text-slate-400 block font-bold uppercase tracking-wider">Final Selling Price</span>
-                        <div className="flex items-baseline space-x-1">
-                          <span className="text-sm font-extrabold text-slate-900 font-mono">
-                            {formatCurrency(convertCurrency(product.sellingPriceStartingFrom, product.currency || 'USD', currency), currency)}
-                          </span>
-                          <span className="text-[10px] text-slate-400">/ person</span>
-                        </div>
+                        {(() => {
+                          const pInfo = calculateDeliveredPriceForUser(product, user, currency);
+                          if (pInfo.isPriceAvailable === false || pInfo.deliveredPrice <= 0) {
+                            return <span className="text-xs font-bold text-amber-700">Price unavailable</span>;
+                          }
+                          return (
+                            <div className="flex items-baseline space-x-1">
+                              <span className="text-sm font-extrabold text-slate-900 font-mono">
+                                {formatCurrency(pInfo.deliveredPrice, currency)}
+                              </span>
+                              <span className="text-[10px] text-slate-400">{pInfo.isCapacityBased ? '/ group' : '/ person'}</span>
+                            </div>
+                          );
+                        })()}
                       </div>
                       <span className="text-[10px] font-bold text-emerald-700 bg-emerald-50 border border-emerald-200/60 px-2 py-0.5 rounded-md">
                         Authoritative
@@ -453,7 +464,19 @@ export const DestinationHubsContextView: React.FC<DestinationHubsViewProps> = ({
             {destinationHotels.slice(0, 3).map(hotel => {
               const inQuote = isHotelInQuote(hotel.id);
               const room = hotel.roomTypes?.[0];
-              const rateUSD = room?.rates?.[0]?.adultNettCost || room?.rates?.[0]?.doubleNetRate || 380;
+              const stayCalc = calculateHotelStayPrice({
+                hotel,
+                roomType: room,
+                rate: room?.rates?.[0],
+                nights: 1,
+                roomsCount: 1,
+                adults: 2,
+                children: 0,
+                extraBeds: 0,
+                targetCurrency: currency,
+                user
+              });
+              const hasHotelPrice = stayCalc.isPriceAvailable && stayCalc.pricePerNightSelling > 0;
               return (
                 <div
                   key={hotel.id}
@@ -488,12 +511,16 @@ export const DestinationHubsContextView: React.FC<DestinationHubsViewProps> = ({
                     <div className="pt-2 border-t border-slate-100 flex items-baseline justify-between">
                       <div>
                         <span className="text-[10px] text-slate-400 block font-bold uppercase tracking-wider">Final Selling Price</span>
-                        <div className="flex items-baseline space-x-1">
-                          <span className="text-sm font-extrabold text-slate-900 font-mono">
-                            {formatCurrency(convertCurrency(hotel.startingSellingPrice || Math.round(rateUSD * 1.25), hotel.currency || 'USD', currency), currency)}
-                          </span>
-                          <span className="text-[10px] text-slate-400">/ night</span>
-                        </div>
+                        {hasHotelPrice ? (
+                          <div className="flex items-baseline space-x-1">
+                            <span className="text-sm font-extrabold text-slate-900 font-mono">
+                              {formatCurrency(stayCalc.pricePerNightSelling, currency)}
+                            </span>
+                            <span className="text-[10px] text-slate-400">/ night</span>
+                          </div>
+                        ) : (
+                          <span className="text-xs font-bold text-amber-700">Price unavailable</span>
+                        )}
                       </div>
                       <span className="text-[10px] font-bold text-emerald-600 bg-emerald-50 px-2 py-0.5 rounded">
                         Instant SLA
@@ -588,6 +615,7 @@ export const HubProductsContextView: React.FC<HubProductsViewProps> = ({
   onOpenCalculator,
   onItemAddedToQuote
 }) => {
+  const { user } = useAuth();
   const { cartItems, addProductToQuote, currency } = useQuotation();
   const [searchQuery, setSearchQuery] = useState('');
   const [categoryFilter, setCategoryFilter] = useState<'ALL' | 'TOURS' | 'TRANSFERS' | 'DAY_TRIPS' | 'HOTELS'>('ALL');
@@ -698,15 +726,23 @@ export const HubProductsContextView: React.FC<HubProductsViewProps> = ({
     }
 
     if (sortBy === 'PRICE_LOW') {
-      prods = [...prods].sort((a, b) => a.adultNetPrice - b.adultNetPrice);
+      prods = [...prods].sort((a, b) => {
+        const pa = calculateDeliveredPriceForUser(a, user, currency).deliveredPrice;
+        const pb = calculateDeliveredPriceForUser(b, user, currency).deliveredPrice;
+        return pa - pb;
+      });
     } else if (sortBy === 'PRICE_HIGH') {
-      prods = [...prods].sort((a, b) => b.adultNetPrice - a.adultNetPrice);
+      prods = [...prods].sort((a, b) => {
+        const pa = calculateDeliveredPriceForUser(a, user, currency).deliveredPrice;
+        const pb = calculateDeliveredPriceForUser(b, user, currency).deliveredPrice;
+        return pb - pa;
+      });
     } else if (sortBy === 'NAME') {
       prods = [...prods].sort((a, b) => a.name.localeCompare(b.name));
     }
 
     return prods;
-  }, [hubProducts, categoryFilter, searchQuery, sortBy]);
+  }, [hubProducts, categoryFilter, searchQuery, sortBy, user, currency]);
 
   // Filtered Hotels
   const filteredHotels = useMemo(() => {
@@ -928,12 +964,20 @@ export const HubProductsContextView: React.FC<HubProductsViewProps> = ({
                       <div className="pt-2 border-t border-slate-100 flex items-baseline justify-between">
                         <div>
                           <span className="text-[10px] text-slate-400 block font-bold uppercase tracking-wider">Final Selling Price</span>
-                          <div className="flex items-baseline space-x-1">
-                            <span className="text-sm font-extrabold text-slate-900 font-mono">
-                              {formatCurrency(convertCurrency(product.sellingPriceStartingFrom, product.currency || 'USD', currency), currency)}
-                            </span>
-                            <span className="text-[10px] text-slate-400">/ person</span>
-                          </div>
+                          {(() => {
+                            const pInfo = calculateDeliveredPriceForUser(product, user, currency);
+                            if (pInfo.isPriceAvailable === false || pInfo.deliveredPrice <= 0) {
+                              return <span className="text-xs font-bold text-amber-700">Price unavailable</span>;
+                            }
+                            return (
+                              <div className="flex items-baseline space-x-1">
+                                <span className="text-sm font-extrabold text-slate-900 font-mono">
+                                  {formatCurrency(pInfo.deliveredPrice, currency)}
+                                </span>
+                                <span className="text-[10px] text-slate-400">{pInfo.isCapacityBased ? '/ group' : '/ person'}</span>
+                              </div>
+                            );
+                          })()}
                         </div>
                         <span className="text-[10px] font-bold text-emerald-700 bg-emerald-50 border border-emerald-200/60 px-2 py-0.5 rounded-md">
                           Authoritative
@@ -981,7 +1025,19 @@ export const HubProductsContextView: React.FC<HubProductsViewProps> = ({
               {filteredHotels.map(hotel => {
                 const inQuote = isHotelInQuote(hotel.id);
                 const room = hotel.roomTypes?.[0];
-                const rateUSD = room?.rates?.[0]?.adultNettCost || room?.rates?.[0]?.doubleNetRate || 380;
+                const stayCalc = calculateHotelStayPrice({
+                  hotel,
+                  roomType: room,
+                  rate: room?.rates?.[0],
+                  nights: 1,
+                  roomsCount: 1,
+                  adults: 2,
+                  children: 0,
+                  extraBeds: 0,
+                  targetCurrency: currency,
+                  user
+                });
+                const hasHotelPrice = stayCalc.isPriceAvailable && stayCalc.pricePerNightSelling > 0;
                 return (
                   <div
                     key={hotel.id}
@@ -1016,12 +1072,16 @@ export const HubProductsContextView: React.FC<HubProductsViewProps> = ({
                       <div className="pt-2 border-t border-slate-100 flex items-baseline justify-between">
                         <div>
                           <span className="text-[10px] text-slate-400 block font-bold uppercase tracking-wider">Final Selling Price</span>
-                          <div className="flex items-baseline space-x-1">
-                            <span className="text-sm font-extrabold text-slate-900 font-mono">
-                              {formatCurrency(convertCurrency(hotel.startingSellingPrice || Math.round(rateUSD * 1.25), hotel.currency || 'USD', currency), currency)}
-                            </span>
-                            <span className="text-[10px] text-slate-400">/ night</span>
-                          </div>
+                          {hasHotelPrice ? (
+                            <div className="flex items-baseline space-x-1">
+                              <span className="text-sm font-extrabold text-slate-900 font-mono">
+                                {formatCurrency(stayCalc.pricePerNightSelling, currency)}
+                              </span>
+                              <span className="text-[10px] text-slate-400">/ night</span>
+                            </div>
+                          ) : (
+                            <span className="text-xs font-bold text-amber-700">Price unavailable</span>
+                          )}
                         </div>
                         <span className="text-[10px] font-bold text-emerald-600 bg-emerald-50 px-2 py-0.5 rounded">
                           Instant SLA

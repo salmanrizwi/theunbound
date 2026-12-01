@@ -15,6 +15,7 @@ import {
   distributeConsolidatedCommercialPrice,
   isItemEligibleForNewConsolidatedAllocation,
   roundCurrency,
+  sortItemsByQuotationSequence,
   validateSupplierEligibilityForItems
 } from '../src/services/supplierAllocationEngine';
 import { fromFirestoreDocument, toFirestoreFields } from './marginGovernanceService';
@@ -292,7 +293,9 @@ export function createAdminSupplierAllocationRouter(
       const hotelMap = new Map<string, Hotel>(allHotels.filter(h => h?.id).map(h => [h.id, h]));
       const bookingAllocations = allAllocations.filter(a => a.bookingId === booking.id);
 
-      const selectedItems = (booking.items || []).filter(it => serviceItemIds.includes(it.id));
+      const selectedItems = sortItemsByQuotationSequence(
+        (booking.items || []).filter(it => serviceItemIds.includes(it.id))
+      );
       if (selectedItems.length !== serviceItemIds.length) {
         return res.status(400).json({ error: 'One or more selected Service Items do not exist on this booking.' });
       }
@@ -315,7 +318,8 @@ export function createAdminSupplierAllocationRouter(
         allocationMethod: allocationMethod as ConsolidatedPriceAllocationMethod,
         manualAllocations,
         authorizedCommonCurrency: authorizedCommonCurrency as CurrencyCode | undefined,
-        authorizedFxRates
+        authorizedFxRates,
+        useCentralFxEngine: Boolean(authorizedCommonCurrency)
       });
 
       return res.json({
@@ -424,10 +428,13 @@ export function createAdminSupplierAllocationRouter(
       }
 
       const bookingAllocations = allAllocations.filter(a => a.bookingId === booking.id);
-      const selectedItems = (booking.items || []).filter(it => uniqueItemIds.includes(it.id));
+      const selectedItems = sortItemsByQuotationSequence(
+        (booking.items || []).filter(it => uniqueItemIds.includes(it.id))
+      );
       if (selectedItems.length !== uniqueItemIds.length) {
         return res.status(400).json({ error: 'One or more selected Service Items were not found on this booking.' });
       }
+      const orderedItemIds = selectedItems.map(i => i.id);
 
       // Duplicate active allocation guard
       for (const item of selectedItems) {
@@ -462,7 +469,8 @@ export function createAdminSupplierAllocationRouter(
         allocationMethod: allocationMethod as ConsolidatedPriceAllocationMethod,
         manualAllocations,
         authorizedCommonCurrency: authorizedCommonCurrency as CurrencyCode | undefined,
-        authorizedFxRates
+        authorizedFxRates,
+        useCentralFxEngine: Boolean(authorizedCommonCurrency)
       });
 
       if (!dist.valid) {
@@ -507,8 +515,8 @@ export function createAdminSupplierAllocationRouter(
         supplierNameSnapshot: supplier.name,
         bookingId: booking.id,
         bookingReference: booking.bookingReference,
-        serviceItemId: uniqueItemIds[0],
-        serviceItemIds: uniqueItemIds,
+        serviceItemId: orderedItemIds[0],
+        serviceItemIds: orderedItemIds,
         productIds: Array.from(new Set(selectedItems.map(i => i.productId).filter(Boolean))),
         serviceName: `${selectedItems.length} Consolidated Services (${selectedItems.map(i => i.productName).slice(0, 2).join(', ')}${selectedItems.length > 2 ? ` +${selectedItems.length - 2} more` : ''})`,
         customerName: booking.customer?.leadTravelerName || booking.customer?.name || 'Guest',
@@ -525,6 +533,8 @@ export function createAdminSupplierAllocationRouter(
         totalMarginAmount: dist.totalMarginAmount,
         totalMarginPercent: dist.totalMarginPercent,
         currency: dist.currency,
+        sourceCurrencies: dist.sourceCurrencies,
+        ...(dist.fxSnapshot ? { fxSnapshot: dist.fxSnapshot } : {}),
         allocationMethod: dist.allocationMethod,
         itemAllocations: finalItemAllocations,
         internalNotes: internalNotes ? String(internalNotes).trim() : undefined,
@@ -536,7 +546,7 @@ export function createAdminSupplierAllocationRouter(
             status: normalizedStatus,
             actorId: auth.caller.uid,
             actorName: auth.caller.name,
-            note: `Consolidated allocation created across ${uniqueItemIds.length} Service Items (${dist.allocationMethod}).`
+            note: `Consolidated allocation created across ${orderedItemIds.length} Service Items (${dist.allocationMethod}).`
           }
         ],
         idempotencyKey: idempotencyKey ? String(idempotencyKey) : undefined,
@@ -545,7 +555,7 @@ export function createAdminSupplierAllocationRouter(
 
       const allocationByItemId = new Map(finalItemAllocations.map(a => [a.serviceItemId, a]));
 
-      // Link individual Service Items WITHOUT duplicating, merging, or overwriting customer selling prices
+      // Link individual Service Items WITHOUT duplicating, merging, overwriting original source nett costs, or overwriting customer selling prices
       const updatedItems = (booking.items || []).map(item => {
         const distItem = allocationByItemId.get(item.id);
         if (!distItem) return item;
@@ -574,7 +584,9 @@ export function createAdminSupplierAllocationRouter(
           consolidatedAllocationId: allocationId,
           allocationMethod: dist.allocationMethod,
           allocatedCommercialPrice: distItem.allocatedCommercialPrice,
-          netPrice: item.netPrice !== undefined ? item.netPrice : distItem.netCost,
+          originalNetPrice: item.originalNetPrice ?? distItem.originalNetCost ?? item.netPrice,
+          originalNetCurrency: item.originalNetCurrency ?? distItem.originalNetCurrency ?? item.supplierCurrency ?? item.currency,
+          netPrice: item.netPrice !== undefined ? item.netPrice : distItem.originalNetCost ?? distItem.netCost,
           supplierId: supplier.id,
           supplierName: supplier.name,
           supplierNameSnapshot: supplier.name,

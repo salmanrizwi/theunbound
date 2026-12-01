@@ -17,6 +17,7 @@ import {
   normalizePromotionCode,
   PromotionEvaluationItem
 } from './promotionEngine';
+import { fetchWithTimeout } from '../utils/networkTimeout';
 
 async function getBearerToken(): Promise<string | null> {
   try {
@@ -64,7 +65,7 @@ export async function validatePromotionCodeAsync(
   const token = await getBearerToken();
   if (token) {
     try {
-      const response = await fetch('/api/promotions/validate', {
+      const response = await fetchWithTimeout('/api/promotions/validate', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -86,7 +87,8 @@ export async function validatePromotionCodeAsync(
           items: req.items || [],
           totalPax: req.totalPax || 1,
           existingQuotationPromotionId: req.existingQuotationPromotionId
-        })
+        }),
+        timeoutMs: 8000
       });
 
       const data = await response.json().catch(() => null);
@@ -164,7 +166,7 @@ export async function reservePromotionForBookingAsync(params: {
   const token = await getBearerToken();
   if (token) {
     try {
-      const response = await fetch('/api/promotions/reserve', {
+      const response = await fetchWithTimeout('/api/promotions/reserve', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -184,7 +186,8 @@ export async function reservePromotionForBookingAsync(params: {
           items: params.items || [],
           totalPax: params.totalPax || 1,
           existingQuotationPromotionId: params.existingQuotationPromotionId
-        })
+        }),
+        timeoutMs: 10000
       });
       const data = await response.json().catch(() => null);
       if (data && typeof data.ok === 'boolean' && response.status < 500) {
@@ -275,7 +278,7 @@ export async function confirmPromotionRedemptionAsync(params: {
   const token = await getBearerToken();
   if (token) {
     try {
-      const response = await fetch('/api/promotions/confirm-redemption', {
+      const response = await fetchWithTimeout('/api/promotions/confirm-redemption', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -299,7 +302,8 @@ export async function confirmPromotionRedemptionAsync(params: {
           items: params.items || [],
           totalPax: params.totalPax || 1,
           appliedStage: params.appliedStage
-        })
+        }),
+        timeoutMs: 10000
       });
       const data = await response.json().catch(() => null);
       if (data && typeof data.ok === 'boolean' && response.status < 500) {
@@ -374,13 +378,14 @@ export async function releasePromotionReservationAsync(
   const token = await getBearerToken();
   if (!token) return;
   try {
-    await fetch('/api/promotions/release-reservation', {
+    await fetchWithTimeout('/api/promotions/release-reservation', {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
         Authorization: `Bearer ${token}`
       },
-      body: JSON.stringify({ reservationId, reason })
+      body: JSON.stringify({ reservationId, reason }),
+      timeoutMs: 8000
     });
   } catch {
     // Best-effort release
@@ -396,8 +401,9 @@ export async function fetchAdminPromotionReportAsync(): Promise<{
   const token = await getBearerToken();
   if (token) {
     try {
-      const response = await fetch('/api/admin/promotions/report', {
-        headers: { Authorization: `Bearer ${token}` }
+      const response = await fetchWithTimeout('/api/admin/promotions/report', {
+        headers: { Authorization: `Bearer ${token}` },
+        timeoutMs: 10000
       });
       if (response.ok) {
         const data = await response.json();

@@ -5,12 +5,21 @@ import {
   ConsolidatedPriceAllocationMethod,
   CurrencyCode,
   Hotel,
+  ItineraryDayMetadata,
+  OrderFxSnapshot,
   Product,
+  ServiceItemFxConversionSnapshot,
   Supplier,
   SupplierAllocationRecord,
   SupplierAllocationStatus,
   SupplierCategory
 } from '../types';
+import { currencyEngine } from './currencyEngine';
+import { currencyConversionService } from './currencyConversionService';
+import {
+  DISPLAY_TO_CATEGORY_ENUM,
+  ProductCategoryEnum
+} from './configuratorRegistry';
 
 // ============================================================================
 // DECIMAL-SAFE CURRENCY ARITHMETIC & MARGIN ENGINE
@@ -21,6 +30,19 @@ export function roundCurrency(value: number): number {
   return Math.round((value + Number.EPSILON) * 100) / 100;
 }
 
+export function roundCurrencyForCode(value: number, currency: CurrencyCode | string = 'USD'): number {
+  if (!Number.isFinite(value)) return 0;
+  const cur = String(currency || 'USD').toUpperCase();
+  const zeroDec = ['JPY', 'THB', 'IDR', 'KRW', 'VND'].includes(cur);
+  const factor = zeroDec ? 1 : 100;
+  return Math.round((value + Number.EPSILON) * factor) / factor;
+}
+
+export function getCurrencyPrecision(currency: CurrencyCode | string = 'USD'): number {
+  const cur = String(currency || 'USD').toUpperCase();
+  return ['JPY', 'THB', 'IDR', 'KRW', 'VND'].includes(cur) ? 0 : 2;
+}
+
 export function toCents(value: number): number {
   if (!Number.isFinite(value)) return 0;
   return Math.round((value + Number.EPSILON) * 100);
@@ -28,6 +50,396 @@ export function toCents(value: number): number {
 
 export function fromCents(cents: number): number {
   return Math.round(cents) / 100;
+}
+
+// ============================================================================
+// AUTHORITATIVE CENTRAL FX CONVERSION ADAPTER (NO DUPLICATE FX ENGINE)
+// ============================================================================
+
+export interface ServiceFxConversionResult {
+  valid: boolean;
+  error?: string;
+  originalAmount: number;
+  sourceCurrency: CurrencyCode;
+  targetCurrency: CurrencyCode;
+  convertedAmount: number;
+  appliedFxRate: number;
+  fxRateTimestamp: string;
+  fxSource: string;
+  roundingPrecision: number;
+  snapshot?: ServiceItemFxConversionSnapshot;
+}
+
+/**
+ * Converts a monetary amount strictly through the existing central FX engine
+ * (`currencyEngine` / `currencyConversionService`).
+ * - Same-currency identity returns the exact original amount with rate = 1 and zero drift.
+ * - Different currencies strictly require an active, positive, approved FX rate.
+ * - Missing or paused FX pairs fail cleanly with diagnostic logging and NEVER default to rate = 1.
+ */
+export function convertServiceAmountWithCentralFx(
+  amount: number,
+  sourceCurrency: CurrencyCode,
+  targetCurrency: CurrencyCode,
+  options?: {
+    snapshotRateOverride?: number;
+    pricingSnapshotId?: string;
+    contextLabel?: string;
+  }
+): ServiceFxConversionResult {
+  const safeAmount = Number.isFinite(amount) ? amount : 0;
+  const from = (sourceCurrency || 'USD') as CurrencyCode;
+  const to = (targetCurrency || from) as CurrencyCode;
+  const precision = getCurrencyPrecision(to);
+  const now = new Date().toISOString();
+
+  if (from === to) {
+    const exact = roundCurrencyForCode(safeAmount, to);
+    const snapshot: ServiceItemFxConversionSnapshot = {
+      sourceAmount: exact,
+      sourceCurrency: from,
+      targetCurrency: to,
+      appliedFxRate: 1,
+      fxRateTimestamp: now,
+      fxSource: 'IDENTITY',
+      convertedAmount: exact,
+      roundingPrecision: precision,
+      ...(options?.pricingSnapshotId ? { pricingSnapshotId: options.pricingSnapshotId } : {})
+    };
+    return {
+      valid: true,
+      originalAmount: exact,
+      sourceCurrency: from,
+      targetCurrency: to,
+      convertedAmount: exact,
+      appliedFxRate: 1,
+      fxRateTimestamp: now,
+      fxSource: 'IDENTITY',
+      roundingPrecision: precision,
+      snapshot
+    };
+  }
+
+  // If caller supplies an explicit approved snapshot rate override (e.g. authorizedFxRates)
+  if (
+    typeof options?.snapshotRateOverride === 'number' &&
+    Number.isFinite(options.snapshotRateOverride) &&
+    options.snapshotRateOverride > 0
+  ) {
+    const conv = currencyEngine.convertWithMetadata(safeAmount, from, to, options.snapshotRateOverride);
+    const convertedAmount = roundCurrencyForCode(conv.convertedAmount, to);
+    const snapshot: ServiceItemFxConversionSnapshot = {
+      sourceAmount: roundCurrencyForCode(safeAmount, from),
+      sourceCurrency: from,
+      targetCurrency: to,
+      appliedFxRate: conv.exchangeRate,
+      fxRateTimestamp: conv.conversionTimestamp || now,
+      fxSource: conv.fxSource || 'AUTHORIZED_SNAPSHOT',
+      convertedAmount,
+      roundingPrecision: precision,
+      ...(options?.pricingSnapshotId ? { pricingSnapshotId: options.pricingSnapshotId } : {})
+    };
+    return {
+      valid: true,
+      originalAmount: roundCurrencyForCode(safeAmount, from),
+      sourceCurrency: from,
+      targetCurrency: to,
+      convertedAmount,
+      appliedFxRate: conv.exchangeRate,
+      fxRateTimestamp: snapshot.fxRateTimestamp,
+      fxSource: snapshot.fxSource,
+      roundingPrecision: precision,
+      snapshot
+    };
+  }
+
+  // Strictly validate active pair in central FX engine (never silently default to 1)
+  const validation = currencyEngine.validateConversion(from, to);
+  if (!validation.isValid) {
+    const errMsg =
+      validation.error ||
+      `Approved FX rate unavailable for ${from} -> ${to}. Update Exchange Rates in Admin CMS before converting.`;
+    currencyConversionService.logDiagnostic({
+      configurator: options?.contextLabel || 'SERVICE_ITEMS_SUPPLIER_ALLOCATION',
+      sourceCurrency: from,
+      targetCurrency: to,
+      requestedPair: `${from}_${to}`,
+      rateLookupStatus: 'UNAVAILABLE',
+      cacheStatus: 'MISSING',
+      errorDetails: `${options?.contextLabel ? `[${options.contextLabel}] ` : ''}${errMsg}`
+    });
+    return {
+      valid: false,
+      error: errMsg,
+      originalAmount: roundCurrencyForCode(safeAmount, from),
+      sourceCurrency: from,
+      targetCurrency: to,
+      convertedAmount: NaN,
+      appliedFxRate: NaN,
+      fxRateTimestamp: now,
+      fxSource: 'UNAVAILABLE',
+      roundingPrecision: precision
+    };
+  }
+
+  try {
+    const conv = currencyEngine.convertWithMetadata(safeAmount, from, to);
+    if (!conv.isValid || !Number.isFinite(conv.exchangeRate) || conv.exchangeRate <= 0 || !Number.isFinite(conv.convertedAmount)) {
+      throw new Error(conv.error || `Invalid FX conversion result for ${from} -> ${to}`);
+    }
+    const convertedAmount = roundCurrencyForCode(conv.convertedAmount, to);
+    const snapshot: ServiceItemFxConversionSnapshot = {
+      sourceAmount: roundCurrencyForCode(safeAmount, from),
+      sourceCurrency: from,
+      targetCurrency: to,
+      appliedFxRate: conv.exchangeRate,
+      fxRateTimestamp: conv.conversionTimestamp || now,
+      fxSource: conv.fxSource || 'CENTRAL_FX_ENGINE',
+      convertedAmount,
+      roundingPrecision: precision,
+      ...(options?.pricingSnapshotId ? { pricingSnapshotId: options.pricingSnapshotId } : {})
+    };
+    return {
+      valid: true,
+      originalAmount: roundCurrencyForCode(safeAmount, from),
+      sourceCurrency: from,
+      targetCurrency: to,
+      convertedAmount,
+      appliedFxRate: conv.exchangeRate,
+      fxRateTimestamp: snapshot.fxRateTimestamp,
+      fxSource: snapshot.fxSource,
+      roundingPrecision: precision,
+      snapshot
+    };
+  } catch (err: any) {
+    const errMsg =
+      err?.message ||
+      `FX conversion failed for ${from} -> ${to}. Cannot display converted price without an approved FX rate.`;
+    currencyConversionService.logDiagnostic({
+      configurator: options?.contextLabel || 'SERVICE_ITEMS_SUPPLIER_ALLOCATION',
+      sourceCurrency: from,
+      targetCurrency: to,
+      requestedPair: `${from}_${to}`,
+      rateLookupStatus: 'UNAVAILABLE',
+      cacheStatus: 'MISSING',
+      errorDetails: `${options?.contextLabel ? `[${options.contextLabel}] ` : ''}${errMsg}`
+    });
+    return {
+      valid: false,
+      error: errMsg,
+      originalAmount: roundCurrencyForCode(safeAmount, from),
+      sourceCurrency: from,
+      targetCurrency: to,
+      convertedAmount: NaN,
+      appliedFxRate: NaN,
+      fxRateTimestamp: now,
+      fxSource: 'ERROR',
+      roundingPrecision: precision
+    };
+  }
+}
+
+// ============================================================================
+// AUTHORITATIVE DAY-WISE QUOTATION SEQUENCE ORDERING (NEVER ALPHABETICAL / CLICK)
+// ============================================================================
+
+export interface DayWiseSequenceableItem {
+  daySequence?: number;
+  dayNumber?: number;
+  dayItemSequence?: number;
+  quotationSequence?: number;
+  itineraryDayId?: string;
+  dayId?: string;
+  serviceDate?: string;
+  travelDate?: string;
+  hub?: string;
+  city?: string;
+  destination?: string;
+  destinationName?: string;
+  dayTheme?: string;
+  sequenceReviewRequired?: boolean;
+}
+
+/**
+ * Extracts the authoritative 1-based itinerary day order from a service/order item.
+ * Returns null if the item has no reliable day association (never guesses Day 1).
+ */
+export function resolveAuthoritativeDayOrder(item: DayWiseSequenceableItem | null | undefined): number | null {
+  if (!item) return null;
+  if (typeof item.daySequence === 'number' && Number.isFinite(item.daySequence) && item.daySequence >= 1) {
+    return Math.floor(item.daySequence);
+  }
+  if (typeof item.dayNumber === 'number' && Number.isFinite(item.dayNumber) && item.dayNumber >= 1) {
+    return Math.floor(item.dayNumber);
+  }
+  const rawDayId = item.itineraryDayId || item.dayId;
+  if (typeof rawDayId === 'string') {
+    const match = rawDayId.trim().match(/^day[-_\s]?(\d+)$/i);
+    if (match) {
+      const parsed = Number(match[1]);
+      if (Number.isFinite(parsed) && parsed >= 1) return Math.floor(parsed);
+    }
+  }
+  return null;
+}
+
+/**
+ * Deterministically orders Service Items / Order Items strictly by their authoritative
+ * original quotation itinerary structure:
+ *   1. Itinerary day sequence (`daySequence` / `dayNumber`: Day 1 → Day 2 → Day 3 ...; unassigned last)
+ *   2. Within each day, original quotation item sequence (`dayItemSequence` → `quotationSequence`)
+ *   3. Original global `quotationSequence`
+ *   4. Original relative array index (stable tie-breaker)
+ * Never sorts alphabetically, by product category, by supplier, by creation timestamp, by ID, or by click order.
+ */
+export function sortItemsByQuotationSequence<T extends DayWiseSequenceableItem>(items: T[]): T[] {
+  if (!Array.isArray(items) || items.length <= 1) return Array.isArray(items) ? [...items] : [];
+  return items
+    .map((item, idx) => ({ item, idx }))
+    .sort((a, b) => {
+      const dayA = resolveAuthoritativeDayOrder(a.item) ?? Number.MAX_SAFE_INTEGER;
+      const dayB = resolveAuthoritativeDayOrder(b.item) ?? Number.MAX_SAFE_INTEGER;
+      if (dayA !== dayB) return dayA - dayB;
+
+      const withinA =
+        typeof a.item.dayItemSequence === 'number' &&
+        Number.isFinite(a.item.dayItemSequence) &&
+        a.item.dayItemSequence >= 1
+          ? a.item.dayItemSequence
+          : typeof a.item.quotationSequence === 'number' &&
+              Number.isFinite(a.item.quotationSequence) &&
+              a.item.quotationSequence >= 1
+            ? a.item.quotationSequence
+            : Number.MAX_SAFE_INTEGER;
+      const withinB =
+        typeof b.item.dayItemSequence === 'number' &&
+        Number.isFinite(b.item.dayItemSequence) &&
+        b.item.dayItemSequence >= 1
+          ? b.item.dayItemSequence
+          : typeof b.item.quotationSequence === 'number' &&
+              Number.isFinite(b.item.quotationSequence) &&
+              b.item.quotationSequence >= 1
+            ? b.item.quotationSequence
+            : Number.MAX_SAFE_INTEGER;
+      if (withinA !== withinB) return withinA - withinB;
+
+      const seqA =
+        typeof a.item.quotationSequence === 'number' &&
+        Number.isFinite(a.item.quotationSequence) &&
+        a.item.quotationSequence >= 1
+          ? a.item.quotationSequence
+          : Number.MAX_SAFE_INTEGER;
+      const seqB =
+        typeof b.item.quotationSequence === 'number' &&
+        Number.isFinite(b.item.quotationSequence) &&
+        b.item.quotationSequence >= 1
+          ? b.item.quotationSequence
+          : Number.MAX_SAFE_INTEGER;
+      if (seqA !== seqB) return seqA - seqB;
+
+      return a.idx - b.idx;
+    })
+    .map(entry => entry.item);
+}
+
+export interface ItineraryDayGroup<T> {
+  groupKey: string;
+  dayNumber?: number;
+  daySequence?: number;
+  itineraryDayId?: string;
+  label: string;
+  date?: string;
+  hubName?: string;
+  destinationName?: string;
+  theme?: string;
+  isUnassigned: boolean;
+  items: T[];
+}
+
+/**
+ * Groups Service Items / Order Items strictly by itinerary day (`DAY 1`, `DAY 2`, `DAY 3`, ...)
+ * while preserving exact within-day quotation sequence.
+ * Repeated destinations/hubs across different days ALWAYS stay in their own separate day sections.
+ * Items lacking reliable day association are placed in an explicit bottom review section — never guessed into Day 1.
+ */
+export function groupItemsByItineraryDay<T extends DayWiseSequenceableItem>(
+  items: T[],
+  itineraryDays?: ItineraryDayMetadata[]
+): ItineraryDayGroup<T>[] {
+  const ordered = sortItemsByQuotationSequence(items);
+  if (ordered.length === 0) return [];
+
+  const metaByOrder = new Map<number, ItineraryDayMetadata>();
+  const metaById = new Map<string, ItineraryDayMetadata>();
+  if (Array.isArray(itineraryDays)) {
+    itineraryDays.forEach((d, idx) => {
+      const seq = typeof d.daySequence === 'number' && d.daySequence >= 1
+        ? Math.floor(d.daySequence)
+        : typeof d.dayNumber === 'number' && d.dayNumber >= 1
+          ? Math.floor(d.dayNumber)
+          : idx + 1;
+      if (!metaByOrder.has(seq)) metaByOrder.set(seq, d);
+      if (d.itineraryDayId) metaById.set(d.itineraryDayId, d);
+      if (d.dayId) metaById.set(d.dayId, d);
+    });
+  }
+
+  const groups: ItineraryDayGroup<T>[] = [];
+  const groupIndexByKey = new Map<string, number>();
+
+  for (const item of ordered) {
+    const dayOrder = resolveAuthoritativeDayOrder(item);
+    const isUnassigned = dayOrder === null;
+    const groupKey = isUnassigned ? 'unassigned' : `day-${dayOrder}`;
+
+    let groupIdx = groupIndexByKey.get(groupKey);
+    if (groupIdx === undefined) {
+      const meta = !isUnassigned
+        ? (item.itineraryDayId ? metaById.get(item.itineraryDayId) : undefined) ||
+          (item.dayId ? metaById.get(item.dayId) : undefined) ||
+          metaByOrder.get(dayOrder)
+        : undefined;
+      const resolvedDayNum = !isUnassigned ? (meta?.dayNumber ?? item.dayNumber ?? dayOrder) : undefined;
+      const resolvedDaySeq = !isUnassigned ? (meta?.daySequence ?? item.daySequence ?? dayOrder) : undefined;
+      const resolvedDayId = !isUnassigned
+        ? (meta?.itineraryDayId || meta?.dayId || item.itineraryDayId || item.dayId || `day-${resolvedDayNum}`)
+        : undefined;
+
+      const group: ItineraryDayGroup<T> = {
+        groupKey,
+        dayNumber: resolvedDayNum,
+        daySequence: resolvedDaySeq,
+        itineraryDayId: resolvedDayId,
+        label: isUnassigned ? 'UNASSIGNED / DAY MAPPING REVIEW REQUIRED' : `DAY ${resolvedDayNum}`,
+        date: meta?.date || item.serviceDate || item.travelDate,
+        hubName: meta?.hubName || item.hub || item.city,
+        destinationName: meta?.destinationName || item.destination || item.destinationName,
+        theme: meta?.theme || item.dayTheme,
+        isUnassigned,
+        items: []
+      };
+      groupIdx = groups.length;
+      groups.push(group);
+      groupIndexByKey.set(groupKey, groupIdx);
+    }
+
+    const targetGroup = groups[groupIdx];
+    targetGroup.items.push(item);
+    if (!targetGroup.date && (item.serviceDate || item.travelDate)) {
+      targetGroup.date = item.serviceDate || item.travelDate;
+    }
+    if (!targetGroup.hubName && (item.hub || item.city)) {
+      targetGroup.hubName = item.hub || item.city;
+    }
+    if (!targetGroup.destinationName && (item.destination || item.destinationName)) {
+      targetGroup.destinationName = item.destination || item.destinationName;
+    }
+    if (!targetGroup.theme && item.dayTheme) {
+      targetGroup.theme = item.dayTheme;
+    }
+  }
+
+  return groups;
 }
 
 export interface MarginMetrics {
@@ -104,13 +516,19 @@ export function resolveServiceItemFinancials(
   // Authoritative Net Price (internal supplier/product cost)
   let rawNet = 0;
   let hasNetPrice = false;
-  let netCurrency: CurrencyCode = (item.supplierCurrency || bookingCurrency) as CurrencyCode;
+  let netCurrency: CurrencyCode = (item.originalNetCurrency || item.supplierCurrency || bookingCurrency) as CurrencyCode;
 
-  if (typeof item.netPrice === 'number' && item.netPrice > 0) {
+  if (typeof item.originalNetPrice === 'number' && item.originalNetPrice > 0 && item.originalNetCurrency && !item.netPrice) {
+    rawNet = item.originalNetPrice;
+    netCurrency = item.originalNetCurrency;
+    hasNetPrice = true;
+  } else if (typeof item.netPrice === 'number' && item.netPrice > 0) {
     rawNet = item.netPrice;
+    netCurrency = (item.originalNetCurrency || item.supplierCurrency || bookingCurrency) as CurrencyCode;
     hasNetPrice = true;
   } else if (typeof item.supplierTotalCost === 'number' && item.supplierTotalCost > 0) {
     rawNet = item.supplierTotalCost;
+    netCurrency = (item.supplierCurrency || item.originalNetCurrency || bookingCurrency) as CurrencyCode;
     hasNetPrice = true;
   } else if (typeof item.supplierPrice === 'number' && item.supplierPrice > 0) {
     const paxCount = Math.max(1, item.totalPax || (item.adults || 0) + (item.children || 0) || 1);
@@ -118,11 +536,13 @@ export function resolveServiceItemFinancials(
       item.supplierPriceType === 'Per Person'
         ? roundCurrency(item.supplierPrice * paxCount)
         : item.supplierPrice;
+    netCurrency = (item.supplierCurrency || item.originalNetCurrency || bookingCurrency) as CurrencyCode;
     hasNetPrice = true;
   } else if (typeof item.unitNetPrice === 'number' && item.unitNetPrice > 0) {
     // unitNetPrice in quote-to-booking conversion often already stores totalNetCost for the item;
     // preserve it directly if it's <= sellingPrice (or no sellingPrice), never inflate arbitrarily
     rawNet = item.unitNetPrice;
+    netCurrency = (item.originalNetCurrency || item.supplierCurrency || bookingCurrency) as CurrencyCode;
     hasNetPrice = true;
   } else if (productRecord) {
     const adults = Math.max(0, item.adults ?? 0);
@@ -137,7 +557,7 @@ export function resolveServiceItemFinancials(
         : adultNet * Math.max(1, item.totalPax || 1);
     if (computedFromProduct > 0) {
       rawNet = roundCurrency(computedFromProduct);
-      netCurrency = (productRecord.currency || bookingCurrency) as CurrencyCode;
+      netCurrency = (productRecord.nativeCurrency || productRecord.currency || bookingCurrency) as CurrencyCode;
       hasNetPrice = true;
     }
   } else if (hotelRecord && hotelRecord.startingNetPrice > 0) {
@@ -146,7 +566,7 @@ export function resolveServiceItemFinancials(
     hasNetPrice = true;
   }
 
-  const netPrice = roundCurrency(rawNet);
+  const netPrice = roundCurrencyForCode(rawNet, netCurrency);
   const metrics = calculateMarginMetrics(netPrice, sellingPrice);
 
   let allocatedCommercialMarginAmount: number | undefined;
@@ -272,62 +692,149 @@ export function normalizeRawCategoryToCanonicalId(raw?: string | null): Canonica
   return 'OTHER';
 }
 
+export function resolveProductCategoryEnum(raw?: string | null): ProductCategoryEnum | undefined {
+  const trimmed = String(raw || '').trim();
+  if (!trimmed) return undefined;
+  if (trimmed in DISPLAY_TO_CATEGORY_ENUM) {
+    return DISPLAY_TO_CATEGORY_ENUM[trimmed as keyof typeof DISPLAY_TO_CATEGORY_ENUM];
+  }
+  const lower = trimmed.toLowerCase();
+  for (const [label, enumVal] of Object.entries(DISPLAY_TO_CATEGORY_ENUM)) {
+    if (label.toLowerCase() === lower) return enumVal;
+  }
+  if (lower.includes('private tour')) return 'PRIVATE_TOURS';
+  if (lower.includes('group tour')) return 'GROUP_TOURS';
+  if (lower.includes('ticket')) return 'TICKETS';
+  if (lower.includes('transfer')) return 'TRANSFERS';
+  if (lower.includes('guide')) return 'GUIDES';
+  if (lower.includes('restaurant') || lower.includes('lunch') || lower.includes('dinner')) return 'RESTAURANT';
+  if (lower.includes('yacht')) return 'PRIVATE_YACHT';
+  if (lower.includes('ferr')) return 'FERRIES';
+  if (lower.includes('shinkansen') || lower.includes('rail')) return 'RAIL';
+  if (lower.includes('hotel') || lower.includes('accommodation')) return 'HOTELS';
+  if (lower.includes('visa') || lower.includes('ancillary')) return 'VISA_ANCILLARY';
+  return undefined;
+}
+
 export interface ResolvedCategoryIdentity {
   categoryId: CanonicalCategoryId;
+  /** Exact authoritative Product Management / Hotel Management display category (e.g. "Private Tours", "Tickets", "Transfers") */
   categoryLabel: string;
   sourceCategoryLabel: string;
+  productCategoryEnum?: ProductCategoryEnum;
   source: 'HOTEL_MANAGEMENT' | 'PRODUCT_MANAGEMENT' | 'SERVICE_ITEM_SNAPSHOT';
+  categoryDriftDetected?: boolean;
+  liveProductCategory?: string;
+  liveProductCategoryId?: CanonicalCategoryId;
+}
+
+export interface ResolveCategoryOptions {
+  bookingStatus?: string;
+  respectConfirmedSnapshot?: boolean;
 }
 
 /**
- * Resolves stable Category ID and display label strictly from authoritative Hotel Management
- * or Product Management records (via stable IDs), falling back to preserved item snapshot.
- * Never derives category from product names or supplier names.
+ * Resolves stable Category ID and exact Product Management display category strictly from
+ * authoritative Hotel Management or Product Management records (via stable IDs), while preserving
+ * locked confirmed-booking category snapshots and surfacing live category drift when the master
+ * product's category is later updated in Product Management.
+ * Never derives category from product names, descriptions, narratives, or supplier names.
  */
 export function resolveAuthoritativeCategory(
   item: BookingItem,
   productRecord?: Product | null,
-  hotelRecord?: Hotel | null
+  hotelRecord?: Hotel | null,
+  options?: ResolveCategoryOptions
 ): ResolvedCategoryIdentity {
   // 1. Separate Hotel Management Architecture takes precedence for hotel records
   if (hotelRecord || item.hotelId || item.isHotel || item.isManualHotel || item.manualHotelDetails || item.serviceHotelDetails) {
-    const rawLabel = hotelRecord?.category || item.sourceCategoryLabel || 'Hotels';
+    const rawLabel = (hotelRecord?.category || item.sourceCategoryLabel || 'Hotels').trim();
     return {
       categoryId: 'HOTEL',
-      categoryLabel: CATEGORY_LABEL_MAP.get('HOTEL') || 'Hotel / Accommodation',
-      sourceCategoryLabel: rawLabel,
+      categoryLabel: rawLabel || 'Hotels',
+      sourceCategoryLabel: rawLabel || 'Hotels',
+      productCategoryEnum: 'HOTELS',
       source: 'HOTEL_MANAGEMENT'
     };
   }
 
-  // 2. Authoritative Product Management record via stable productId
-  if (productRecord && productRecord.category) {
-    const id = normalizeRawCategoryToCanonicalId(productRecord.category);
+  const bookingStatusUpper = String(options?.bookingStatus || '').toUpperCase();
+  const isConfirmedBooking =
+    bookingStatusUpper === 'CONFIRMED' ||
+    bookingStatusUpper === 'COMPLETED' ||
+    bookingStatusUpper === 'IN_PROGRESS';
+
+  const hasLockedSnapshot = Boolean(
+    item.categorySnapshotLocked &&
+      (item.sourceCategoryLabel || item.category) &&
+      String(item.sourceCategoryLabel || item.category).trim().length > 0
+  );
+
+  // 2. Preserve historical category snapshot on confirmed bookings when snapshot is locked,
+  // while still detecting live Product Management drift for Admin review / supplier eligibility checks.
+  if (hasLockedSnapshot && (options?.respectConfirmedSnapshot !== false || isConfirmedBooking)) {
+    const snapLabel = String(item.sourceCategoryLabel || item.category).trim();
+    const snapCanonicalId = item.categoryId
+      ? normalizeRawCategoryToCanonicalId(item.categoryId)
+      : normalizeRawCategoryToCanonicalId(snapLabel);
+    const snapEnum = (item.productCategoryEnum as ProductCategoryEnum | undefined) || resolveProductCategoryEnum(snapLabel);
+
+    const liveCat = productRecord?.category ? productRecord.category.trim() : undefined;
+    const liveCanonicalId = liveCat ? normalizeRawCategoryToCanonicalId(liveCat) : undefined;
+    const categoryDriftDetected = Boolean(
+      liveCat && liveCat.toLowerCase() !== snapLabel.toLowerCase()
+    );
+
+    return {
+      categoryId: snapCanonicalId,
+      categoryLabel: snapLabel,
+      sourceCategoryLabel: snapLabel,
+      productCategoryEnum: snapEnum,
+      source: 'SERVICE_ITEM_SNAPSHOT',
+      ...(categoryDriftDetected
+        ? {
+            categoryDriftDetected: true,
+            liveProductCategory: liveCat,
+            liveProductCategoryId: liveCanonicalId
+          }
+        : {})
+    };
+  }
+
+  // 3. Authoritative Product Management record via stable productId (exact category label preserved!)
+  if (productRecord && productRecord.category && productRecord.category.trim().length > 0) {
+    const exactLabel = productRecord.category.trim();
+    const id = normalizeRawCategoryToCanonicalId(exactLabel);
     return {
       categoryId: id,
-      categoryLabel: CATEGORY_LABEL_MAP.get(id) || productRecord.category,
-      sourceCategoryLabel: productRecord.category,
+      categoryLabel: exactLabel,
+      sourceCategoryLabel: exactLabel,
+      productCategoryEnum: resolveProductCategoryEnum(exactLabel),
       source: 'PRODUCT_MANAGEMENT'
     };
   }
 
-  // 3. Preserved Service Item category snapshot (categoryId -> category -> productType -> service_type)
+  // 4. Preserved Service Item category snapshot (sourceCategoryLabel -> category -> categoryId -> productType -> service_type)
+  const rawSnap = (item.sourceCategoryLabel || item.category || item.productType || item.service_type || '').trim();
   if (item.categoryId) {
     const id = normalizeRawCategoryToCanonicalId(item.categoryId);
+    const displayLabel = rawSnap || CATEGORY_LABEL_MAP.get(id) || 'Other Travel Service';
     return {
       categoryId: id,
-      categoryLabel: CATEGORY_LABEL_MAP.get(id) || item.sourceCategoryLabel || item.category || 'Other Travel Service',
-      sourceCategoryLabel: item.sourceCategoryLabel || item.category || CATEGORY_LABEL_MAP.get(id) || 'Other',
+      categoryLabel: displayLabel,
+      sourceCategoryLabel: displayLabel,
+      productCategoryEnum: (item.productCategoryEnum as ProductCategoryEnum | undefined) || resolveProductCategoryEnum(displayLabel),
       source: 'SERVICE_ITEM_SNAPSHOT'
     };
   }
 
-  const rawSnap = item.sourceCategoryLabel || item.category || item.productType || item.service_type || '';
   const id = normalizeRawCategoryToCanonicalId(rawSnap);
+  const displayLabel = rawSnap || CATEGORY_LABEL_MAP.get(id) || 'Other Travel Service';
   return {
     categoryId: id,
-    categoryLabel: CATEGORY_LABEL_MAP.get(id) || rawSnap || 'Other Travel Service',
-    sourceCategoryLabel: rawSnap || CATEGORY_LABEL_MAP.get(id) || 'Other',
+    categoryLabel: displayLabel,
+    sourceCategoryLabel: displayLabel,
+    productCategoryEnum: (item.productCategoryEnum as ProductCategoryEnum | undefined) || resolveProductCategoryEnum(displayLabel),
     source: 'SERVICE_ITEM_SNAPSHOT'
   };
 }
@@ -336,10 +843,15 @@ export function matchesCategoryFilter(
   item: BookingItem,
   selectedCategoryId: string,
   productRecord?: Product | null,
-  hotelRecord?: Hotel | null
+  hotelRecord?: Hotel | null,
+  options?: ResolveCategoryOptions
 ): boolean {
   if (!selectedCategoryId || selectedCategoryId === 'ALL') return true;
-  const resolved = resolveAuthoritativeCategory(item, productRecord, hotelRecord);
+  const resolved = resolveAuthoritativeCategory(item, productRecord, hotelRecord, options);
+  // Support exact Product Management label match as well as canonical category ID match
+  if (resolved.categoryLabel.toLowerCase() === selectedCategoryId.trim().toLowerCase()) {
+    return true;
+  }
   const targetCanonical = normalizeRawCategoryToCanonicalId(selectedCategoryId);
   return resolved.categoryId === targetCanonical;
 }
@@ -386,7 +898,7 @@ const CATEGORY_TO_ELIGIBLE_SUPPLIER_CATEGORIES: Record<CanonicalCategoryId, Supp
   GUIDE: ['GUIDE', 'TOUR', 'SIGHTSEEING', 'DMC_GROUND'],
   VISA: ['VISA', 'INSURANCE', 'ESIM', 'DMC_GROUND'],
   HOTEL: ['HOTEL', 'DMC_GROUND'],
-  YACHT: ['YACHT', 'CRUISE', 'ACTIVITY', 'DMC_GROUND'],
+  YACHT: ['YACHT', 'CRUISE', 'DMC_GROUND'],
   FERRY: ['CRUISE', 'TRANSPORT', 'TRANSFER', 'DMC_GROUND'],
   RESTAURANT: ['RESTAURANT', 'DMC_GROUND'],
   PACKAGE: ['TOUR', 'ACTIVITY', 'SIGHTSEEING', 'DMC_GROUND'],
@@ -502,6 +1014,114 @@ export function validateSupplierEligibilityForItems(
   };
 }
 
+export interface SupplierEligibilityRevalidationResult {
+  changed: boolean;
+  flaggedItemIds: string[];
+  updatedBooking: Booking;
+}
+
+/**
+ * Revalidates existing supplier assignments on a Booking when a source product's category
+ * changes in Admin CMS -> Product Management.
+ * - Preserves confirmed booking category snapshots & confirmation history untouched.
+ * - Updates unfinalised (DRAFT/PENDING) unlocked items to the updated category.
+ * - Flags `supplierEligibilityReviewRequired: true` whenever an assigned supplier is no longer
+ *   eligible for the updated product category (NEVER silently reassigns supplier).
+ */
+export function revalidateBookingSupplierEligibilityForProduct(
+  booking: Booking,
+  updatedProduct: Product,
+  suppliers: Supplier[] = [],
+  productMap?: Map<string, Product>,
+  hotelMap?: Map<string, Hotel>
+): SupplierEligibilityRevalidationResult {
+  if (!booking || !Array.isArray(booking.items) || !updatedProduct?.id) {
+    return { changed: false, flaggedItemIds: [], updatedBooking: booking };
+  }
+
+  const supplierMap = new Map<string, Supplier>();
+  suppliers.forEach(s => { if (s?.id) supplierMap.set(s.id, s); });
+
+  const isConfirmedOrFinal = ['CONFIRMED', 'COMPLETED', 'IN_PROGRESS'].includes(
+    String(booking.status || '').toUpperCase()
+  );
+  const nextCanonicalId = normalizeRawCategoryToCanonicalId(updatedProduct.category);
+  const nextEnum = resolveProductCategoryEnum(updatedProduct.category);
+  const nextExactLabel = (updatedProduct.category || '').trim();
+
+  let changed = false;
+  const flaggedItemIds: string[] = [];
+
+  const nextItems = booking.items.map(item => {
+    if (item.productId !== updatedProduct.id || item.isCancelled) return item;
+
+    const patched: BookingItem = { ...item };
+    let itemChanged = false;
+
+    // For unfinalised unlocked bookings, sync category directly to updated Product Management category.
+    // For confirmed bookings or locked snapshots, preserve historical category snapshot intact.
+    if (!isConfirmedOrFinal && !item.categorySnapshotLocked && nextExactLabel) {
+      if (patched.category !== nextExactLabel || patched.sourceCategoryLabel !== nextExactLabel || patched.categoryId !== nextCanonicalId) {
+        patched.category = nextExactLabel;
+        patched.sourceCategoryLabel = nextExactLabel;
+        patched.categoryId = nextCanonicalId;
+        if (nextEnum) patched.productCategoryEnum = nextEnum;
+        itemChanged = true;
+      }
+    }
+
+    // Revalidate assigned supplier eligibility against the updated Product Management category
+    if (item.supplierId) {
+      const assignedSupplier = supplierMap.get(item.supplierId);
+      if (assignedSupplier) {
+        const tempProductMap = new Map(productMap || []);
+        tempProductMap.set(updatedProduct.id, updatedProduct);
+        // Evaluate strictly against the updated live product category (bypassing snapshot lock)
+        const evalItem: BookingItem = {
+          ...item,
+          category: nextExactLabel || item.category,
+          sourceCategoryLabel: nextExactLabel || item.sourceCategoryLabel,
+          categoryId: nextCanonicalId,
+          categorySnapshotLocked: false
+        };
+        const check = validateSupplierEligibilityForItems(assignedSupplier, [evalItem], tempProductMap, hotelMap);
+        if (!check.eligible) {
+          const reason = `Product category updated to "${nextExactLabel}" in Product Management. Existing supplier "${assignedSupplier.name}" is no longer eligible (${check.warnings.join(' ')}). Admin review required — supplier was NOT silently reassigned.`;
+          if (!patched.supplierEligibilityReviewRequired || patched.supplierEligibilityReviewReason !== reason) {
+            patched.supplierEligibilityReviewRequired = true;
+            patched.supplierEligibilityReviewReason = reason;
+            itemChanged = true;
+          }
+          flaggedItemIds.push(item.id);
+        } else if (patched.supplierEligibilityReviewRequired) {
+          delete patched.supplierEligibilityReviewRequired;
+          delete patched.supplierEligibilityReviewReason;
+          itemChanged = true;
+        }
+      }
+    }
+
+    if (itemChanged) {
+      changed = true;
+      return patched;
+    }
+    return item;
+  });
+
+  if (!changed) {
+    return { changed: false, flaggedItemIds, updatedBooking: booking };
+  }
+
+  return {
+    changed: true,
+    flaggedItemIds,
+    updatedBooking: {
+      ...booking,
+      items: nextItems
+    }
+  };
+}
+
 // ============================================================================
 // CONSOLIDATED CURRENCY VALIDATION & EXACT PRICE DISTRIBUTION
 // ============================================================================
@@ -510,12 +1130,14 @@ export interface ConsolidatedCurrencyValidation {
   valid: boolean;
   currency: CurrencyCode;
   detectedCurrencies: CurrencyCode[];
+  appliedFxRates?: Record<string, number>;
+  fxSnapshot?: OrderFxSnapshot;
   error?: string;
 }
 
 /**
- * Ensures all selected items share an identical currency before consolidated pricing.
- * Never assumes an exchange rate of 1 when currencies differ.
+ * Ensures all selected items share an identical currency or have an approved FX conversion basis
+ * before consolidated pricing. Never assumes an exchange rate of 1 when currencies differ.
  */
 export function validateConsolidatedCurrency(
   items: BookingItem[],
@@ -523,7 +1145,8 @@ export function validateConsolidatedCurrency(
   productMap?: Map<string, Product>,
   hotelMap?: Map<string, Hotel>,
   authorizedCommonCurrency?: CurrencyCode,
-  authorizedFxRates?: Record<string, number>
+  authorizedFxRates?: Record<string, number>,
+  useCentralFxEngine: boolean = false
 ): ConsolidatedCurrencyValidation {
   const detectedSet = new Set<CurrencyCode>();
 
@@ -537,40 +1160,79 @@ export function validateConsolidatedCurrency(
   }
 
   const detectedCurrencies = Array.from(detectedSet);
-  const fallbackCurrency = (authorizedCommonCurrency || detectedCurrencies[0] || booking?.currency || 'USD') as CurrencyCode;
+  const targetCurrency = (authorizedCommonCurrency || detectedCurrencies[0] || booking?.currency || 'USD') as CurrencyCode;
 
-  if (detectedCurrencies.length > 1) {
-    // Allow ONLY if an explicit authorized common currency + valid positive FX conversion rate is supplied for every non-matching currency
-    const hasCompleteFxBasis = Boolean(
-      authorizedCommonCurrency &&
-      authorizedFxRates &&
-      detectedCurrencies.every(cur =>
-        cur === authorizedCommonCurrency ||
-        (typeof authorizedFxRates[`${cur}_${authorizedCommonCurrency}`] === 'number' &&
-          authorizedFxRates[`${cur}_${authorizedCommonCurrency}`] > 0)
-      )
-    );
+  // Check if any item currency differs from targetCurrency (including single-currency JPY -> selected INR!)
+  const needsConversion = detectedCurrencies.some(cur => cur !== targetCurrency);
 
-    if (!hasCompleteFxBasis) {
+  if (!needsConversion) {
+    return {
+      valid: true,
+      currency: targetCurrency,
+      detectedCurrencies,
+      appliedFxRates: {}
+    };
+  }
+
+  // If explicit authorizedFxRates supplied, verify completeness first
+  const appliedRates: Record<string, number> = {};
+  const missingPairs: string[] = [];
+  let fxTimestamp = new Date().toISOString();
+  let fxSource = 'AUTHORIZED_SNAPSHOT';
+
+  for (const cur of detectedCurrencies) {
+    if (cur === targetCurrency) continue;
+    const pairKey = `${cur}_${targetCurrency}`;
+    const explicitRate = authorizedFxRates?.[pairKey];
+    if (typeof explicitRate === 'number' && Number.isFinite(explicitRate) && explicitRate > 0) {
+      appliedRates[pairKey] = explicitRate;
+      continue;
+    }
+
+    if (useCentralFxEngine && authorizedCommonCurrency) {
+      const conv = convertServiceAmountWithCentralFx(1, cur, targetCurrency, {
+        contextLabel: 'ConsolidatedSupplierAllocation'
+      });
+      if (conv.valid && Number.isFinite(conv.appliedFxRate) && conv.appliedFxRate > 0) {
+        appliedRates[pairKey] = conv.appliedFxRate;
+        fxTimestamp = conv.fxRateTimestamp;
+        fxSource = conv.fxSource;
+        continue;
+      }
       return {
         valid: false,
-        currency: fallbackCurrency,
+        currency: targetCurrency,
         detectedCurrencies,
-        error: `Currency mismatch detected across selected Service Items (${detectedCurrencies.join(', ')}). Establish an authorised common currency and FX conversion rate before consolidated pricing.`
+        error:
+          conv.error ||
+          `Approved FX rate unavailable for ${cur} -> ${targetCurrency}. Configure Exchange Rates before converting consolidated pricing.`
       };
     }
 
+    missingPairs.push(`${cur} -> ${targetCurrency}`);
+  }
+
+  if (missingPairs.length > 0) {
     return {
-      valid: true,
-      currency: authorizedCommonCurrency!,
-      detectedCurrencies
+      valid: false,
+      currency: targetCurrency,
+      detectedCurrencies,
+      error: `Currency mismatch detected across selected Service Items (${detectedCurrencies.join(', ')}). Establish an authorised common currency and FX conversion rate (${missingPairs.join(', ')}) before consolidated pricing.`
     };
   }
 
   return {
     valid: true,
-    currency: detectedCurrencies[0] || fallbackCurrency,
-    detectedCurrencies
+    currency: targetCurrency,
+    detectedCurrencies,
+    appliedFxRates: appliedRates,
+    fxSnapshot: {
+      targetCurrency,
+      fxSource,
+      fxRateTimestamp: fxTimestamp,
+      appliedRates,
+      roundingPrecision: getCurrencyPrecision(targetCurrency)
+    }
   };
 }
 
@@ -584,12 +1246,16 @@ export interface DistributeConsolidatedPriceInput {
   manualAllocations?: Record<string, number>;
   authorizedCommonCurrency?: CurrencyCode;
   authorizedFxRates?: Record<string, number>;
+  /** When true and authorizedCommonCurrency is provided, converts item source currencies via central FX engine */
+  useCentralFxEngine?: boolean;
 }
 
 export interface ConsolidatedDistributionResult {
   valid: boolean;
   errors: string[];
   currency: CurrencyCode;
+  sourceCurrencies: CurrencyCode[];
+  fxSnapshot?: OrderFxSnapshot;
   allocationMethod: ConsolidatedPriceAllocationMethod;
   totalNetCost: number;
   totalSellingPrice: number;
@@ -605,6 +1271,7 @@ export interface ConsolidatedDistributionResult {
  * Supports ONLY two explicit methods:
  *   1. PROPORTIONAL_NET_COST: Individual = Consolidated * (Individual Net / Total Net) with cent-exact largest-remainder reconciliation.
  *   2. MANUAL: Admin specifies each individual amount; sum must reconcile exactly (0.00 delta) with consolidated price.
+ * Strictly preserves exact quotation sequence order (`quotationSequence`) and central FX conversion audit metadata.
  */
 export function distributeConsolidatedCommercialPrice(
   input: DistributeConsolidatedPriceInput
@@ -618,20 +1285,23 @@ export function distributeConsolidatedCommercialPrice(
     allocationMethod,
     manualAllocations,
     authorizedCommonCurrency,
-    authorizedFxRates
+    authorizedFxRates,
+    useCentralFxEngine = false
   } = input;
 
+  const orderedItems = sortItemsByQuotationSequence(items);
   const errors: string[] = [];
   const currCheck = validateConsolidatedCurrency(
-    items,
+    orderedItems,
     booking,
     productMap,
     hotelMap,
     authorizedCommonCurrency,
-    authorizedFxRates
+    authorizedFxRates,
+    useCentralFxEngine
   );
 
-  if (items.length === 0) {
+  if (orderedItems.length === 0) {
     errors.push('At least one Service Item must be selected for consolidated allocation.');
   }
 
@@ -648,32 +1318,61 @@ export function distributeConsolidatedCommercialPrice(
   }
 
   const targetCurrency = currCheck.currency;
+  const resolvedRates = currCheck.appliedFxRates || authorizedFxRates || {};
+  const fxSnap = currCheck.fxSnapshot;
   const normalizedTargetCents = toCents(Math.max(0, Number.isFinite(consolidatedCommercialPrice) ? consolidatedCommercialPrice : 0));
   const normalizedConsolidatedPrice = fromCents(normalizedTargetCents);
 
-  // Resolve each item's net cost (converting via explicit FX rate only if authorized) & selling price
-  const prepared = items.map(item => {
+  // Resolve each item's net cost (converting from immutable source currency via central FX or explicit approved rate) & selling price
+  const prepared = orderedItems.map(item => {
     const prod = item.productId && productMap ? productMap.get(item.productId) || null : null;
     const hotel = (item.hotelId || item.productId) && hotelMap
       ? hotelMap.get(item.hotelId || item.productId) || null
       : null;
     const fin = resolveServiceItemFinancials(item, booking, prod, hotel);
-    const cat = resolveAuthoritativeCategory(item, prod, hotel);
+    const cat = resolveAuthoritativeCategory(item, prod, hotel, {
+      bookingStatus: booking?.status,
+      respectConfirmedSnapshot: true
+    });
 
-    let effectiveNet = fin.netPrice;
-    if (fin.hasNetPrice && fin.netCurrency !== targetCurrency && authorizedFxRates) {
-      const rate = authorizedFxRates[`${fin.netCurrency}_${targetCurrency}`];
-      if (rate && rate > 0) {
-        effectiveNet = roundCurrency(fin.netPrice * rate);
+    const originalNetCurrency = fin.hasNetPrice ? fin.netCurrency : fin.currency;
+    const originalNetCost = roundCurrencyForCode(fin.netPrice, originalNetCurrency);
+    let effectiveNet = originalNetCost;
+    let appliedFxRate = 1;
+    let fxRateTimestamp = fxSnap?.fxRateTimestamp;
+    let fxSource = fxSnap?.fxSource;
+
+    if (fin.hasNetPrice && originalNetCurrency !== targetCurrency) {
+      const rate = resolvedRates[`${originalNetCurrency}_${targetCurrency}`];
+      if (typeof rate === 'number' && Number.isFinite(rate) && rate > 0) {
+        appliedFxRate = rate;
+        effectiveNet = roundCurrencyForCode(originalNetCost * rate, targetCurrency);
+      }
+    }
+
+    // Also convert selling price into targetCurrency if needed for consistent margin calculation
+    let effectiveSelling = fin.sellingPrice;
+    if (fin.hasSellingPrice && fin.currency !== targetCurrency) {
+      const sellingConv = convertServiceAmountWithCentralFx(fin.sellingPrice, fin.currency, targetCurrency, {
+        snapshotRateOverride: resolvedRates[`${fin.currency}_${targetCurrency}`],
+        contextLabel: 'ConsolidatedSellingPreview'
+      });
+      if (sellingConv.valid) {
+        effectiveSelling = sellingConv.convertedAmount;
       }
     }
 
     return {
       item,
       cat,
+      originalNetCost,
+      originalNetCurrency,
+      appliedFxRate,
+      fxRateTimestamp,
+      fxSource,
       netCost: roundCurrency(effectiveNet),
       netCostCents: toCents(effectiveNet),
-      sellingPrice: fin.sellingPrice
+      sellingPrice: roundCurrency(effectiveSelling)
     };
   });
 
@@ -696,10 +1395,10 @@ export function distributeConsolidatedCommercialPrice(
         return { id: p.item.id, idx, floorCents, remainder };
       });
 
-      let distributedCents = exactShares.reduce((sum, s) => sum + s.floorCents, 0);
+      const distributedCents = exactShares.reduce((sum, s) => sum + s.floorCents, 0);
       let remainingCents = normalizedTargetCents - distributedCents;
 
-      // Sort by largest fractional remainder descending, breaking ties deterministically by original index
+      // Sort by largest fractional remainder descending, breaking ties deterministically by quotation order index
       const byRemainder = [...exactShares].sort((a, b) => {
         if (Math.abs(b.remainder - a.remainder) > 1e-12) return b.remainder - a.remainder;
         return a.idx - b.idx;
@@ -745,10 +1444,28 @@ export function distributeConsolidatedCommercialPrice(
       productName: p.item.productName,
       categoryId: p.cat.categoryId,
       categoryLabel: p.cat.categoryLabel,
+      ...(p.item.quotationId ? { quotationId: p.item.quotationId } : {}),
+      ...(p.item.quotationVersionId ? { quotationVersionId: p.item.quotationVersionId } : {}),
+      ...(p.item.quotationItemId || p.item.sourceQuoteItemId ? { quotationItemId: p.item.quotationItemId || p.item.sourceQuoteItemId } : {}),
+      ...(p.item.itineraryDayId || p.item.dayId ? { itineraryDayId: p.item.itineraryDayId || p.item.dayId, dayId: p.item.dayId || p.item.itineraryDayId } : {}),
+      ...(p.item.dayNumber !== undefined ? { dayNumber: p.item.dayNumber } : {}),
+      ...(p.item.daySequence !== undefined ? { daySequence: p.item.daySequence } : {}),
+      ...(p.item.dayItemSequence !== undefined ? { dayItemSequence: p.item.dayItemSequence } : {}),
+      ...(p.item.quotationSequence !== undefined ? { quotationSequence: p.item.quotationSequence } : {}),
       destination: p.item.destination || p.item.destinationName || booking?.destination,
       hub: p.item.hub || p.item.city,
       serviceDate: p.item.serviceDate || p.item.travelDate || booking?.travelStartDate,
       netCost: p.netCost,
+      originalNetCost: p.originalNetCost,
+      originalNetCurrency: p.originalNetCurrency,
+      ...(p.originalNetCurrency !== targetCurrency
+        ? {
+            appliedFxRate: p.appliedFxRate,
+            fxRateTimestamp: p.fxRateTimestamp,
+            fxSource: p.fxSource,
+            convertedNetCost: p.netCost
+          }
+        : {}),
       sellingPrice: p.sellingPrice,
       allocatedCommercialPrice: allocatedPrice,
       marginAmount: m.marginAmount,
@@ -767,6 +1484,8 @@ export function distributeConsolidatedCommercialPrice(
     valid: errors.length === 0 && reconciliationDelta === 0,
     errors,
     currency: targetCurrency,
+    sourceCurrencies: currCheck.detectedCurrencies,
+    ...(fxSnap ? { fxSnapshot: fxSnap } : {}),
     allocationMethod,
     totalNetCost,
     totalSellingPrice,

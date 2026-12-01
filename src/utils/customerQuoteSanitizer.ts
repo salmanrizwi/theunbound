@@ -1121,6 +1121,7 @@ export function sanitizeBookingForAgent(b: Booking): Booking {
   delete (clone as any).supplierTotalCost;
   delete clone.supplierAllocations;
   delete clone.consolidatedAllocations;
+  delete clone.bookingOrderIds;
   delete clone.supplierRequests;
   delete clone.operationalConfirmationOverride;
   delete (clone as any).internalNotes;
@@ -1169,6 +1170,7 @@ export function sanitizeBookingForAgent(b: Booking): Booking {
       delete it.supplierAllocatedBy;
       delete it.allocationHistory;
       delete it.consolidatedAllocationId;
+      delete it.bookingOrderIds;
       delete it.allocationMethod;
       delete (it as any).allocatedSupplierId;
       delete (it as any).allocatedSupplierName;

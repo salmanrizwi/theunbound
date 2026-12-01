@@ -547,13 +547,36 @@ export class DashboardMetricsService {
       : (currentTotalBookingValue > 0 ? 100 : 0);
 
     // 6. Active B2B Agents (Strict separation: Direct Buyers are NEVER counted as B2B Agents)
-    const allAgents = users.filter(u => u.role === 'B2B_AGENT');
-    const totalActiveAgents = allAgents.filter(u => u.approvalStatus === 'APPROVED').length;
-    const newlyVerifiedAgents = allAgents.filter(u => 
-      u.approvalStatus === 'APPROVED' && this.isDateInRange(u.createdAt, currentRange)
+    const allAgents = users.filter(u =>
+      (u.role === 'B2B_AGENT' || u.role === 'AGENT' || u.role === 'AGENCY_OWNER') &&
+      (u as any).isDeleted !== true &&
+      (u as any).status !== 'DELETED'
+    );
+    const totalActiveAgents = allAgents.filter(u =>
+      u.approvalStatus === 'APPROVED' &&
+      (u as any).isDeactivated !== true &&
+      (u as any).isActive !== false &&
+      (u as any).disabled !== true &&
+      (u as any).status !== 'DISABLED' &&
+      (u as any).status !== 'INACTIVE' &&
+      (u as any).status !== 'SUSPENDED'
+    ).length;
+    const newlyVerifiedAgents = allAgents.filter(u =>
+      u.approvalStatus === 'APPROVED' &&
+      (u as any).isDeactivated !== true &&
+      (u as any).isActive !== false &&
+      this.isDateInRange(u.createdAt, currentRange)
     ).length;
     const pendingVerificationAgents = allAgents.filter(u => u.approvalStatus === 'PENDING').length;
-    const suspendedAgents = allAgents.filter(u => u.approvalStatus === 'REJECTED' || (u.approvalStatus as string) === 'DISABLED').length;
+    const suspendedAgents = allAgents.filter(u =>
+      u.approvalStatus === 'REJECTED' ||
+      (u.approvalStatus as string) === 'DISABLED' ||
+      (u as any).isDeactivated === true ||
+      (u as any).isActive === false ||
+      (u as any).disabled === true ||
+      (u as any).status === 'DISABLED' ||
+      (u as any).status === 'SUSPENDED'
+    ).length;
 
     // 7. Pending Payments (derived strictly from authoritative revised booking financials & verified payments)
     const bookingsWithPendingPayments = bookings.filter(b => {

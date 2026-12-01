@@ -7,12 +7,11 @@ import { sanitizeProductForAgent } from '../utils/customerQuoteSanitizer';
 import { AppDatabase } from '../services/db';
 import { campaignAnalytics } from '../services/campaignAnalyticsService';
 import { useAuth } from './AuthContext';
-import { createQuoteItemContentSnapshot } from '../utils/b2bQuotationHelpers';
-import { isRailQuoteItem } from '../services/rail/JapanRailJourneyDataService';
-import { japanRailJourneyService } from '../services/rail/JapanRailJourneyService';
+import { createQuoteItemContentSnapshot } from '../utils/quoteContentSnapshot';
 import { canUserViewInternalCostBreakdown } from '../services/permissionEngine';
 import { COMMERCIAL_QUOTATION_TERMS_PLAIN_TEXT } from '../constants/commercialQuotationTerms';
 import { shouldExcludeHotelItemByNoAccommodation } from '../utils/hubStayMatching';
+import { parseDayNumberFromDayId } from '../utils/quoteDayResolution';
 import {
   buildDestinationVisibilityIndex,
   resolveDestinationIdToken,
@@ -23,15 +22,34 @@ import {
 import { inventoryVisibilityService } from '../services/inventoryVisibilityService';
 import { auth } from '../services/firebase';
 import {
-  userCartService,
   resolveAuthenticatedCartUid,
   resolveSecondaryAgencyId,
   isAuthorisedCartAdmin,
   cartDocumentToVerifiedQuoteItem,
   readUidNamespacedCartCache,
   clearUidNamespacedCartCache,
-  clearAllUidCartCachesFromDevice
-} from '../services/userCartService';
+  clearAllUidCartCachesFromDevice,
+  extractReadableCartErrorMessage
+} from '../services/userCartCore';
+import type { UserCartService } from '../services/userCartService';
+
+let cachedUserCartService: UserCartService | null = null;
+let userCartServiceLoadPromise: Promise<UserCartService> | null = null;
+function loadUserCartService(): Promise<UserCartService> {
+  if (cachedUserCartService) return Promise.resolve(cachedUserCartService);
+  if (!userCartServiceLoadPromise) {
+    userCartServiceLoadPromise = import('../services/userCartService')
+      .then((mod) => {
+        cachedUserCartService = mod.userCartService;
+        return mod.userCartService;
+      })
+      .catch((err) => {
+        userCartServiceLoadPromise = null;
+        throw err;
+      });
+  }
+  return userCartServiceLoadPromise;
+}
 
 interface QuotationContextType {
   items: QuoteItem[];
@@ -42,6 +60,7 @@ interface QuotationContextType {
   cartOwnerUid: string | null;
   isCartVerified: boolean;
   isCartMutating: boolean;
+  isClearingCart: boolean;
   cartError: string | null;
   clearCartError: () => void;
   retryLastCartAction: () => Promise<boolean>;
@@ -97,6 +116,11 @@ interface QuotationContextType {
       ticketTierId?: string;
       ticketTierName?: string;
       ticketTierDescription?: string;
+      dayNumber?: number;
+      dayId?: string;
+      itineraryDayId?: string;
+      dayTheme?: string;
+      dayNarrativeOverview?: string;
     }
   ) => void;
   removeProductFromQuote: (itemId: string) => void;
@@ -116,6 +140,9 @@ interface QuotationContextType {
       ticketTierId?: string;
       ticketTierName?: string;
       ticketTierDescription?: string;
+      dayNumber?: number;
+      dayId?: string;
+      itineraryDayId?: string;
     }
   ) => void;
   updateQuoteItem: (
@@ -301,6 +328,101 @@ export type QuotationActionsContextType = Pick<
 
 const STORAGE_KEY_SAVED_QUOTES = 'theunbound_saved_quotes';
 
+const NON_RAIL_CATEGORIES_LITE = new Set([
+  'transfers', 'transfer', 'transport', 'transports',
+  'private tours', 'private tour', 'private_tours',
+  'group tours', 'group tour', 'group_tours',
+  'day trips', 'day trip', 'tours', 'tour',
+  'tickets', 'ticket', 'activities', 'activity',
+  'attractions', 'attraction', 'private yacht', 'private_yacht',
+  'yacht', 'boat', 'ferries', 'ferry', 'guides', 'guide',
+  'interpreter', 'hotels', 'hotel', 'accommodation', 'accommodations',
+  'visa & ancillary services', 'visa_ancillary', 'visa', 'visas',
+  'ancillary', 'travel services', 'lunch / dinner restaurant',
+  'lunch_dinner_restaurant', 'restaurant', 'restaurants', 'dining'
+]);
+
+const isRailProductLite = (product: any): boolean => {
+  if (!product) return false;
+  if (
+    product.isTransfer === true ||
+    product.isManualHotel === true ||
+    product.isVisa === true ||
+    Boolean(product.vehicleConfig) ||
+    Boolean(product.hotelDetails) ||
+    Boolean(product.manualHotelDetails)
+  ) {
+    return false;
+  }
+  const rawCategory = String(
+    product.category || product.productCategory || product.product_category || product.category_id || ''
+  ).trim().toLowerCase();
+  const productType = String(product.productType || '').trim().toLowerCase();
+  const subcategory = String(product.subcategory || '').trim().toLowerCase();
+  const id = String(product.id || '').trim().toUpperCase();
+  const sku = String(product.sku || '').trim().toUpperCase();
+  const code = String(product.supplierProductCode || product.productCode || '').trim().toUpperCase();
+  if (
+    NON_RAIL_CATEGORIES_LITE.has(rawCategory) ||
+    rawCategory.includes('transfer') ||
+    productType.includes('transfer') ||
+    subcategory.includes('transfer') ||
+    subcategory.includes('chauffeur') ||
+    id.startsWith('TRF-') ||
+    sku.startsWith('TRF-') ||
+    id.includes('TRANSFER') ||
+    sku.startsWith('HTL-') ||
+    sku.startsWith('VSA-') ||
+    sku.startsWith('VISA-') ||
+    sku.startsWith('YCH-') ||
+    sku.startsWith('FRY-') ||
+    sku.startsWith('GDE-') ||
+    sku.startsWith('RST-') ||
+    sku.startsWith('TCK-')
+  ) {
+    return false;
+  }
+  return (
+    rawCategory === 'rail' ||
+    rawCategory === 'rail / shinkansen' ||
+    rawCategory === 'rail_shinkansen' ||
+    rawCategory === 'shinkansen' ||
+    rawCategory === 'japan_rail' ||
+    productType === 'rail' ||
+    productType === 'shinkansen' ||
+    id.startsWith('RAIL-JP') ||
+    sku.startsWith('RAIL-JP') ||
+    sku.startsWith('JP-SHINKANSEN') ||
+    code.startsWith('RAIL-JP') ||
+    code === 'ORDINARY_RESERVED' ||
+    code === 'GREEN_RESERVED'
+  );
+};
+
+const isRailQuoteItemLite = (item: any): boolean => {
+  if (!item) return false;
+  const rawItemCategory = String(
+    item.category || item.productCategory || item.product_category || item.product?.category || item.product?.productCategory || ''
+  ).trim().toLowerCase();
+  if (
+    item.isTransfer === true ||
+    item.product?.isTransfer === true ||
+    NON_RAIL_CATEGORIES_LITE.has(rawItemCategory) ||
+    rawItemCategory.includes('transfer') ||
+    String(item.product?.productType || '').toLowerCase().includes('transfer') ||
+    String(item.id || '').toUpperCase().startsWith('TRF-') ||
+    String(item.product?.sku || '').toUpperCase().startsWith('TRF-')
+  ) {
+    return false;
+  }
+  if (item.railJourneyDetails || item.japanRailJourneySnapshot || item.shinkansenJourneyPayload || item.isCustomRail) return true;
+  if (rawItemCategory === 'rail' || rawItemCategory === 'rail / shinkansen' || rawItemCategory === 'shinkansen') return true;
+  if (item.product && isRailProductLite(item.product)) return true;
+  if (typeof item.id === 'string' && (item.id.startsWith('quote-rail-') || item.id.startsWith('RAIL-JP'))) return true;
+  if (typeof item.productId === 'string' && item.productId.startsWith('RAIL-JP')) return true;
+  return false;
+};
+
 const QuotationContext = createContext<QuotationContextType | undefined>(undefined);
 const QuotationActionsContext = createContext<QuotationActionsContextType | undefined>(undefined);
 
@@ -324,12 +446,15 @@ export const QuotationProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   const [cartOwnerUid, setCartOwnerUid] = useState<string | null>(null);
   const [isCartVerified, setIsCartVerified] = useState<boolean>(false);
   const [isCartMutating, setIsCartMutating] = useState<boolean>(false);
+  const [isClearingCart, setIsClearingCart] = useState<boolean>(false);
   const [cartError, setCartError] = useState<string | null>(null);
 
   const activeCartUidRef = useRef<string | null>(null);
   const prevAuthenticatedUidRef = useRef<string | null>(null);
   const cartUnsubscribeRef = useRef<(() => void) | null>(null);
   const isEditingSavedQuoteRef = useRef<boolean>(false);
+  const isClearingCartRef = useRef<boolean>(false);
+  const activeClearPromiseRef = useRef<Promise<boolean> | null>(null);
   const latestUserRef = useRef(user);
   latestUserRef.current = user;
   const cartItemsRef = useRef<QuoteItem[]>([]);
@@ -349,10 +474,11 @@ export const QuotationProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     return retryFn();
   }, []);
 
+  const firebaseAuthUid = auth?.currentUser?.uid ?? null;
   const authenticatedCartUid = useMemo(() => {
     if (authState !== 'AUTHENTICATED_READY' || !user) return null;
     return resolveAuthenticatedCartUid(user, auth?.currentUser || null);
-  }, [authState, user]);
+  }, [authState, user, firebaseAuthUid]);
 
   const isInsideB2BQuoteBuilder = useCallback((): boolean => {
     if (typeof window === 'undefined' || typeof document === 'undefined') return false;
@@ -442,6 +568,9 @@ export const QuotationProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       setCartOwnerUid(null);
       setIsCartVerified(false);
       setIsCartMutating(false);
+      isClearingCartRef.current = false;
+      activeClearPromiseRef.current = null;
+      setIsClearingCart(false);
       setCartError(null);
       setItems([]);
       setIsQuoteDrawerOpenState(false);
@@ -465,6 +594,9 @@ export const QuotationProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       setCartOwnerUid(null);
       setIsCartVerified(false);
       setIsCartMutating(false);
+      isClearingCartRef.current = false;
+      activeClearPromiseRef.current = null;
+      setIsClearingCart(false);
       setCartError(null);
       setIsQuoteDrawerOpenState(false);
       isEditingSavedQuoteRef.current = false;
@@ -473,14 +605,18 @@ export const QuotationProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     prevAuthenticatedUidRef.current = authenticatedCartUid;
     activeCartUidRef.current = authenticatedCartUid;
 
+    let isEffectCancelled = false;
+
     // 4. Safe idempotent quarantine/migration of any legacy shared legacy records on this browser
     //    Ensures unowned legacy shared items NEVER leak into this authenticated agent's cart.
-    void userCartService
-      .migrateOrQuarantineLegacyCartRecords({
-        actor: currentUser,
-        actorFirebaseUid: authenticatedCartUid,
-        verifiedKnownUids: new Set([authenticatedCartUid])
-      })
+    void loadUserCartService()
+      .then((cartSvc) =>
+        cartSvc.migrateOrQuarantineLegacyCartRecords({
+          actor: currentUser,
+          actorFirebaseUid: authenticatedCartUid,
+          verifiedKnownUids: new Set([authenticatedCartUid])
+        })
+      )
       .catch((err) => {
         console.warn('[QuotationContext] Legacy cart quarantine check note:', err);
       });
@@ -500,34 +636,59 @@ export const QuotationProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     }
 
     // 6. Attach authoritative real-time Firestore listener scoped strictly to users/{authenticatedCartUid}/cart
-    const unsub = userCartService.subscribeToOwnCart(
-      currentUser,
-      authenticatedCartUid,
-      (docs) => {
-        // Stale closure guard: ignore any snapshot for a different UID
-        if (activeCartUidRef.current !== authenticatedCartUid) return;
-        const verifiedItems = docs
-          .map((d) => cartDocumentToVerifiedQuoteItem(d, authenticatedCartUid))
-          .filter((it): it is QuoteItem => Boolean(it));
-        setCartItems(verifiedItems);
-        setCartOwnerUid(authenticatedCartUid);
-        setIsCartVerified(true);
-      },
-      () => {
-        if (activeCartUidRef.current !== authenticatedCartUid) return;
-        setCartOwnerUid(authenticatedCartUid);
-        setIsCartVerified(true);
-      }
-    );
-
-    cartUnsubscribeRef.current = unsub;
+    let activeUnsub: (() => void) | null = null;
+    void loadUserCartService()
+      .then((cartSvc) => {
+        if (isEffectCancelled || activeCartUidRef.current !== authenticatedCartUid) return;
+        const unsub = cartSvc.subscribeToOwnCart(
+          currentUser,
+          authenticatedCartUid,
+          (docs) => {
+            if (isEffectCancelled || activeCartUidRef.current !== authenticatedCartUid) return;
+            const verifiedItems = docs
+              .map((d) => cartDocumentToVerifiedQuoteItem(d, authenticatedCartUid))
+              .filter((it): it is QuoteItem => Boolean(it));
+            setCartItems(verifiedItems);
+            setCartOwnerUid(authenticatedCartUid);
+            setIsCartVerified(true);
+          },
+          (errInfo) => {
+            if (isEffectCancelled || activeCartUidRef.current !== authenticatedCartUid) return;
+            console.error('[QuotationContext] Real-time cart listener error:', errInfo);
+            setCartError(
+              extractReadableCartErrorMessage(
+                errInfo?.error,
+                'Unable to sync your cart from Firebase. Please refresh or retry.'
+              )
+            );
+            setCartOwnerUid(authenticatedCartUid);
+            setIsCartVerified(true);
+          }
+        );
+        if (isEffectCancelled) {
+          try {
+            unsub();
+          } catch {}
+          return;
+        }
+        activeUnsub = unsub;
+        cartUnsubscribeRef.current = unsub;
+      })
+      .catch((err) => {
+        if (!isEffectCancelled) {
+          console.warn('[QuotationContext] Deferred userCartService load failed:', err);
+        }
+      });
 
     return () => {
-      try {
-        unsub();
-      } catch {}
-      if (cartUnsubscribeRef.current === unsub) {
-        cartUnsubscribeRef.current = null;
+      isEffectCancelled = true;
+      if (activeUnsub) {
+        try {
+          activeUnsub();
+        } catch {}
+        if (cartUnsubscribeRef.current === activeUnsub) {
+          cartUnsubscribeRef.current = null;
+        }
       }
     };
   }, [authenticatedCartUid, authState]);
@@ -584,11 +745,18 @@ export const QuotationProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   const pricingTier = user && user.role !== 'PUBLIC' ? 'B2B' : 'B2C';
 
   const calculateItemPrice = useCallback((prod: Product, params: any) => {
+    const enrichedParams = {
+      ...(params || {}),
+      user: params?.user !== undefined ? params.user : user,
+      userRole: params?.userRole || user?.role || 'B2B_AGENT',
+      companyId: params?.companyId || user?.companyId,
+      agencyName: params?.agencyName || user?.agencyName || user?.companyName
+    };
     if (!canViewInternalCosts) {
-      return calculateProductPriceForAgent(prod, params) as any;
+      return calculateProductPriceForAgent(prod, enrichedParams) as any;
     }
-    return calculateProductPrice(prod, params);
-  }, [canViewInternalCosts]);
+    return calculateProductPrice(prod, enrichedParams);
+  }, [canViewInternalCosts, user]);
 
   const buildCommercialPricingSnapshot = (
     prod: Product,
@@ -599,7 +767,7 @@ export const QuotationProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   ) => {
     const applied = calc?.appliedSurcharges || [];
     const validity = resolveInventoryValidity(prod);
-    return {
+    const snapshot: any = {
       ...(customSnapshot || {}),
       ...calc,
       inventoryId: prod.id,
@@ -615,6 +783,25 @@ export const QuotationProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       validitySnapshot: (validity.validFrom || validity.validTo) ? validity : undefined,
       capturedAt: new Date().toISOString()
     };
+    if (!canViewInternalCosts) {
+      delete snapshot.totalNetCost;
+      delete snapshot.totalStayNetCost;
+      delete snapshot.roomsTotalNetCost;
+      delete snapshot.extraBedsTotalNetCost;
+      delete snapshot.childrenTotalNetCost;
+      delete snapshot.nightlyBaseNetRate;
+      delete snapshot.nightlyExtraBedNetRate;
+      delete snapshot.nightlyChildNetRate;
+      delete snapshot.b2bWholesaleMarkupRate;
+      delete snapshot.markupAmount;
+      delete snapshot.markupPercent;
+      delete snapshot.internalMarginAmount;
+      delete snapshot.internalAppliedMarkupPercent;
+      delete snapshot.embassyFee;
+      delete snapshot.serviceFee;
+      delete snapshot.commercialSnapshot;
+    }
+    return snapshot;
   };
 
   const [savedQuotes, setSavedQuotes] = useState<Quotation[]>(() => {
@@ -676,8 +863,13 @@ export const QuotationProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     };
   }, []);
 
+  const railJourneyServiceRef = useRef<any>(null);
+  const [railServiceTick, setRailServiceTick] = useState(0);
+
   // Recalculate all items whenever currency or user pricingTier changes (preserve locked/issued snapshots if currency unchanged)
   useEffect(() => {
+    let needsRailModuleLoad = false;
+
     const recalcList = (prevItems: QuoteItem[], respectLock: boolean): QuoteItem[] => {
       if (prevItems.length === 0) return prevItems;
       let anyChanged = false;
@@ -686,19 +878,45 @@ export const QuotationProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           return item;
         }
 
-        // Authoritative Rail Journey Snapshot Recalculation
-        if (isRailQuoteItem(item) && (item.japanRailJourneySnapshot || (item as any).metadata?.journeySnapshot)) {
+        // Authoritative Rail Journey Snapshot Recalculation (lazy-loaded only when rail snapshot exists)
+        if (isRailQuoteItemLite(item) && (item.japanRailJourneySnapshot || (item as any).metadata?.journeySnapshot)) {
+          const loadedRailService = railJourneyServiceRef.current;
+          if (!loadedRailService) {
+            needsRailModuleLoad = true;
+            return item;
+          }
           const snapshot = item.japanRailJourneySnapshot || (item as any).metadata?.journeySnapshot;
-          const restored = japanRailJourneyService.restoreJourneyFromSnapshot(snapshot, user?.role, currency);
+          const restored = loadedRailService.restoreJourneyFromSnapshot(snapshot, user?.role, currency);
           if (restored && restored.pricing.isPriceAvailable) {
-            const refreshedItem = japanRailJourneyService.convertToQuoteItem(
+            const preservedDayNum =
+              (typeof item.dayNumber === 'number' && Number.isInteger(item.dayNumber) && item.dayNumber >= 1
+                ? item.dayNumber
+                : undefined) ??
+              (typeof (item as any).metadata?.dayNumber === 'number' && (item as any).metadata.dayNumber >= 1
+                ? (item as any).metadata.dayNumber
+                : undefined) ??
+              parseDayNumberFromDayId(item.itineraryDayId || item.dayId) ??
+              1;
+            const refreshedItem = loadedRailService.convertToQuoteItem(
               restored,
-              (item as any).metadata?.dayNumber || 1
+              preservedDayNum,
+              {
+                existingId: item.id,
+                quotationItemId: item.quotationItemId,
+                dayId: item.dayId,
+                itineraryDayId: item.itineraryDayId,
+                travelDate: item.travelDate || restored.startDate,
+                daySequence: item.daySequence,
+                dayItemSequence: item.dayItemSequence,
+                quotationSequence: item.quotationSequence
+              }
             );
             anyChanged = true;
             return {
               ...refreshedItem,
               id: item.id,
+              ...(item.dayTheme ? { dayTheme: item.dayTheme } : {}),
+              ...(item.dayNarrativeOverview ? { dayNarrativeOverview: item.dayNarrativeOverview } : {}),
               notes: item.notes || refreshedItem.notes
             };
           }
@@ -760,7 +978,21 @@ export const QuotationProvider: React.FC<{ children: React.ReactNode }> = ({ chi
 
     setItems(prev => recalcList(prev, true));
     setCartItems(prev => recalcList(prev, false));
-  }, [currency, pricingTier, isAgent, isLocked, fxRateTick, calculateItemPrice, resolveItemTierFields, user?.role]);
+
+    if (needsRailModuleLoad && !railJourneyServiceRef.current) {
+      let active = true;
+      void import('../services/rail/JapanRailJourneyService')
+        .then((mod) => {
+          if (!active) return;
+          railJourneyServiceRef.current = mod.japanRailJourneyService;
+          setRailServiceTick(t => t + 1);
+        })
+        .catch(() => {});
+      return () => {
+        active = false;
+      };
+    }
+  }, [currency, pricingTier, isAgent, isLocked, fxRateTick, railServiceTick, calculateItemPrice, resolveItemTierFields, user?.role]);
 
   const addProductToQuote = useCallback((
     product: Product,
@@ -807,6 +1039,11 @@ export const QuotationProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       ticketTierId?: string;
       ticketTierName?: string;
       ticketTierDescription?: string;
+      dayNumber?: number;
+      dayId?: string;
+      itineraryDayId?: string;
+      dayTheme?: string;
+      dayNarrativeOverview?: string;
     }
   ) => {
     // Enforce active destination check when adding new products in B2B Quote / Cart
@@ -891,6 +1128,15 @@ export const QuotationProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       pax: { adults, children, infants },
       travelDate,
       serviceTime,
+      ...(options?.dayNumber !== undefined ? { dayNumber: options.dayNumber } : options?.metadata?.dayNumber !== undefined ? { dayNumber: Number(options.metadata.dayNumber) } : {}),
+      ...(options?.dayId || options?.itineraryDayId || options?.metadata?.dayId || options?.metadata?.itineraryDayId || (options?.dayNumber !== undefined ? `day-${options.dayNumber}` : undefined)
+        ? {
+            dayId: options?.dayId || options?.itineraryDayId || options?.metadata?.dayId || options?.metadata?.itineraryDayId || `day-${options?.dayNumber}`,
+            itineraryDayId: options?.itineraryDayId || options?.dayId || options?.metadata?.itineraryDayId || options?.metadata?.dayId || `day-${options?.dayNumber}`
+          }
+        : {}),
+      ...(options?.dayTheme ? { dayTheme: options.dayTheme } : {}),
+      ...(options?.dayNarrativeOverview ? { dayNarrativeOverview: options.dayNarrativeOverview } : {}),
       notes,
       selectedAddonIds,
       selectedUpsellIds,
@@ -977,6 +1223,10 @@ export const QuotationProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       // Strictly Quote Builder workspace: never mutate or overwrite persistent UID cart
       setItems(prev => [...prev, newItem]);
     } else if (authenticatedCartUid && user) {
+      if (isClearingCartRef.current || cachedUserCartService?.isClearingCart(authenticatedCartUid)) {
+        setCartError('Please wait for cart clearing to finish before adding items.');
+        return;
+      }
       // Strictly standalone UID-owned Cart: never mutate Quote Builder draft workspace
       const prevCartSnapshot = cartItemsRef.current;
       setCartError(null);
@@ -987,7 +1237,8 @@ export const QuotationProvider: React.FC<{ children: React.ReactNode }> = ({ chi
 
       const persistAdd = async (): Promise<boolean> => {
         try {
-          await userCartService.upsertOwnCartItem({
+          const cartSvc = await loadUserCartService();
+          await cartSvc.upsertOwnCartItem({
             actor: user,
             actorFirebaseUid: authenticatedCartUid,
             quoteItem: newItem
@@ -999,7 +1250,9 @@ export const QuotationProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           console.warn('[QuotationContext] Failed to persist cart item to Firestore:', err);
           if (activeCartUidRef.current === authenticatedCartUid) {
             setCartItems(prevCartSnapshot);
-            setCartError(err?.message || 'Unable to save item to your cart. Please retry.');
+            setCartError(
+              extractReadableCartErrorMessage(err, 'Unable to save item to your cart. Please retry.')
+            );
           }
           return false;
         } finally {
@@ -1027,6 +1280,10 @@ export const QuotationProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       setCartError('Please sign in to remove items from your cart.');
       return false;
     }
+    if (isClearingCartRef.current || cachedUserCartService?.isClearingCart(authenticatedCartUid)) {
+      setCartError('Your cart is currently being cleared. Please wait for it to finish.');
+      return false;
+    }
 
     const prevCartSnapshot = cartItemsRef.current;
     setCartError(null);
@@ -1035,7 +1292,8 @@ export const QuotationProvider: React.FC<{ children: React.ReactNode }> = ({ chi
 
     const executeRemove = async (): Promise<boolean> => {
       try {
-        await userCartService.removeCartItem({
+        const cartSvc = await loadUserCartService();
+        await cartSvc.removeCartItem({
           actor: user,
           actorFirebaseUid: authenticatedCartUid,
           cartItemId: itemId
@@ -1047,7 +1305,9 @@ export const QuotationProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         console.warn('[QuotationContext] Failed to remove item from user cart:', err);
         if (activeCartUidRef.current === authenticatedCartUid) {
           setCartItems(prevCartSnapshot);
-          setCartError(err?.message || 'Could not remove item from your cart. Please retry.');
+          setCartError(
+            extractReadableCartErrorMessage(err, 'Could not remove item from your cart. Please retry.')
+          );
           lastFailedCartActionRef.current = () => removeFromCart(itemId);
         }
         return false;
@@ -1082,13 +1342,18 @@ export const QuotationProvider: React.FC<{ children: React.ReactNode }> = ({ chi
 
   const persistUpdatedStandaloneCartItem = useCallback((updatedItem: QuoteItem, prevItemSnapshot?: QuoteItem) => {
     if (!authenticatedCartUid || !user) return;
+    if (isClearingCartRef.current || cachedUserCartService?.isClearingCart(authenticatedCartUid)) {
+      setCartError('Please wait for cart clearing to finish before updating items.');
+      return;
+    }
     setCartError(null);
     setIsCartMutating(true);
     setCartItems(prev => prev.map(i => (i.id === updatedItem.id ? updatedItem : i)));
 
     const executePersist = async (): Promise<boolean> => {
       try {
-        await userCartService.upsertOwnCartItem({
+        const cartSvc = await loadUserCartService();
+        await cartSvc.upsertOwnCartItem({
           actor: user,
           actorFirebaseUid: authenticatedCartUid,
           quoteItem: updatedItem
@@ -1102,7 +1367,9 @@ export const QuotationProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           if (prevItemSnapshot) {
             setCartItems(prev => prev.map(i => (i.id === updatedItem.id ? prevItemSnapshot : i)));
           }
-          setCartError(err?.message || 'Failed to save cart changes. Please retry.');
+          setCartError(
+            extractReadableCartErrorMessage(err, 'Failed to save cart changes. Please retry.')
+          );
           lastFailedCartActionRef.current = executePersist;
         }
         return false;
@@ -1185,8 +1452,17 @@ export const QuotationProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         ...(tierFields.ticketTierId ? { ticketTierId: tierFields.ticketTierId } : {}),
         ...(tierFields.ticketTierName ? { ticketTierName: tierFields.ticketTierName } : {})
       });
+      const dateChanged = Boolean(date && date !== item.travelDate);
+      const { dayNumber: _oldDayNum, daySequence: _oldDaySeq, dayItemSequence: _oldItemSeq, dayId: _oldDayId, itineraryDayId: _oldItinDayId, ...itemRest } = item as any;
+      const updatedMeta = item.metadata ? { ...item.metadata } : undefined;
+      if (dateChanged && updatedMeta) {
+        delete updatedMeta.dayNumber;
+        delete updatedMeta.dayId;
+        delete updatedMeta.itineraryDayId;
+      }
       const updated: QuoteItem = {
-        ...item,
+        ...(dateChanged ? itemRest : item),
+        ...(updatedMeta ? { metadata: updatedMeta } : {}),
         travelDate: date,
         ...(tierFields.ticketTierId || calculation?.selectedTicketTierId
           ? { ticketTierId: tierFields.ticketTierId || calculation?.selectedTicketTierId }
@@ -1242,6 +1518,9 @@ export const QuotationProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       ticketTierId?: string;
       ticketTierName?: string;
       ticketTierDescription?: string;
+      dayNumber?: number;
+      dayId?: string;
+      itineraryDayId?: string;
     }
   ) => {
     const applyFullUpdate = (item: QuoteItem): QuoteItem => {
@@ -1277,6 +1556,13 @@ export const QuotationProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         ...item,
         travelDate: nextDate,
         serviceTime: nextServiceTime,
+        ...(updates.dayNumber !== undefined ? { dayNumber: updates.dayNumber } : {}),
+        ...(updates.dayId || updates.itineraryDayId || (updates.dayNumber !== undefined ? `day-${updates.dayNumber}` : undefined)
+          ? {
+              dayId: updates.dayId || updates.itineraryDayId || `day-${updates.dayNumber}`,
+              itineraryDayId: updates.itineraryDayId || updates.dayId || `day-${updates.dayNumber}`
+            }
+          : {}),
         pax: nextPax,
         selectedAddonIds: nextAddons,
         notes: nextNotes,
@@ -1385,8 +1671,32 @@ export const QuotationProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       const resolvedTierName = requestedTierName || calculation?.selectedTicketTierName;
       const resolvedTierDesc = requestedTierDesc || calculation?.selectedTicketTierDescription;
 
+      const dateChangedWithoutExplicitDay = Boolean(
+        options.travelDate &&
+          options.travelDate !== item.travelDate &&
+          options.metadata?.dayNumber === undefined &&
+          options.metadata?.dayId === undefined &&
+          options.metadata?.itineraryDayId === undefined
+      );
+      const { dayNumber: _oldDayNum, daySequence: _oldDaySeq, dayItemSequence: _oldItemSeq, dayId: _oldDayId, itineraryDayId: _oldItinDayId, ...itemWithoutDay } = item as any;
+      const mergedMeta: Record<string, any> = {
+        ...(item.metadata || {}),
+        ...(options.metadata || {}),
+        master_product_id: options.master_product_id || item.master_product_id || effectiveProduct.id,
+        service_id: options.service_id || item.service_id || effectiveProduct.id,
+        vehicleId: options.vehicleId || options.configuration_snapshot?.vehicleId || options.metadata?.vehicleId || item.vehicleId,
+        vehicleName: options.vehicleNameSnapshot || options.configuration_snapshot?.vehicleName || options.metadata?.vehicleName || item.vehicleNameSnapshot,
+        ...(resolvedTierId ? { ticketTierId: resolvedTierId } : {}),
+        ...(resolvedTierName ? { ticketTierName: resolvedTierName } : {})
+      };
+      if (dateChangedWithoutExplicitDay) {
+        delete mergedMeta.dayNumber;
+        delete mergedMeta.dayId;
+        delete mergedMeta.itineraryDayId;
+      }
+
       const updated: QuoteItem = {
-        ...item,
+        ...(dateChangedWithoutExplicitDay ? itemWithoutDay : item),
         product: effectiveProduct,
         pax: { adults, children, infants },
         travelDate,
@@ -1434,16 +1744,7 @@ export const QuotationProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         ...(resolvedTierId ? { ticketTierId: resolvedTierId } : {}),
         ...(resolvedTierName ? { ticketTierName: resolvedTierName } : {}),
         ...(resolvedTierDesc ? { ticketTierDescription: resolvedTierDesc } : {}),
-        metadata: {
-          ...(item.metadata || {}),
-          ...(options.metadata || {}),
-          master_product_id: options.master_product_id || item.master_product_id || effectiveProduct.id,
-          service_id: options.service_id || item.service_id || effectiveProduct.id,
-          vehicleId: options.vehicleId || options.configuration_snapshot?.vehicleId || options.metadata?.vehicleId || item.vehicleId,
-          vehicleName: options.vehicleNameSnapshot || options.configuration_snapshot?.vehicleName || options.metadata?.vehicleName || item.vehicleNameSnapshot,
-          ...(resolvedTierId ? { ticketTierId: resolvedTierId } : {}),
-          ...(resolvedTierName ? { ticketTierName: resolvedTierName } : {})
-        }
+        metadata: mergedMeta
       };
       updated.contentSnapshot = createQuoteItemContentSnapshot(effectiveProduct, updated);
       return updated;
@@ -1526,7 +1827,9 @@ export const QuotationProvider: React.FC<{ children: React.ReactNode }> = ({ chi
 
   /**
    * Fail-closed async clear of ONLY the authenticated user's own persistent cart (`users/{uid}/cart`).
-   * Never touches Quote Builder drafts, saved quotations, other users' carts, or agency-wide data.
+   * Never optimistically clears cart items or reports success before Firebase confirms deletion.
+   * Deduplicates concurrent clear requests, reconciles remaining Firebase items on failure,
+   * and never touches Quote Builder drafts, saved quotations, other users' carts, or agency-wide data.
    */
   const clearCart = useCallback(async (): Promise<boolean> => {
     if (!authenticatedCartUid || !user) {
@@ -1534,34 +1837,73 @@ export const QuotationProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       return false;
     }
 
+    if (activeClearPromiseRef.current) {
+      return activeClearPromiseRef.current;
+    }
+
     const prevCartSnapshot = cartItemsRef.current;
-    setCartError(null);
+    isClearingCartRef.current = true;
+    setIsClearingCart(true);
     setIsCartMutating(true);
-    setCartItems([]);
+    setCartError(null);
 
     const executeClear = async (): Promise<boolean> => {
+      const cartSvc = await loadUserCartService();
       try {
-        await userCartService.clearOwnCart({
+        await cartSvc.clearOwnCart({
           actor: user,
           actorFirebaseUid: authenticatedCartUid
         });
-        lastFailedCartActionRef.current = null;
-        setCartError(null);
+        if (activeCartUidRef.current === authenticatedCartUid) {
+          clearUidNamespacedCartCache(authenticatedCartUid);
+          setCartItems([]);
+          setCartOwnerUid(authenticatedCartUid);
+          setIsCartVerified(true);
+          lastFailedCartActionRef.current = null;
+          setCartError(null);
+        }
         return true;
       } catch (err: any) {
-        console.warn('[QuotationContext] Failed to clear user cart:', err);
+        console.error('[QuotationContext] Failed to clear user cart in Firebase:', err);
         if (activeCartUidRef.current === authenticatedCartUid) {
-          setCartItems(prevCartSnapshot);
-          setCartError(err?.message || 'Failed to clear your cart. Please retry.');
+          // Reconcile actual remaining items in Firebase (critical after partial batch failures)
+          const remainingDocs = await cartSvc
+            .listCartForUser({
+              actor: user,
+              actorFirebaseUid: authenticatedCartUid,
+              targetUid: authenticatedCartUid
+            })
+            .catch(() => null);
+
+          if (Array.isArray(remainingDocs)) {
+            const reconciled = remainingDocs
+              .map((d) => cartDocumentToVerifiedQuoteItem(d, authenticatedCartUid))
+              .filter((it): it is QuoteItem => Boolean(it));
+            setCartItems(reconciled);
+          } else {
+            setCartItems(prevCartSnapshot);
+          }
+
+          setCartError(
+            extractReadableCartErrorMessage(
+              err,
+              'Failed to clear your cart in Firebase. Please retry.'
+            )
+          );
           lastFailedCartActionRef.current = () => clearCart();
         }
         return false;
       } finally {
+        activeClearPromiseRef.current = null;
+        isClearingCartRef.current = false;
+        setIsClearingCart(false);
         setIsCartMutating(false);
       }
     };
 
-    return executeClear();
+    const pendingClear = executeClear();
+    activeClearPromiseRef.current = pendingClear;
+    return pendingClear;
   }, [authenticatedCartUid, user]);
 
   /**
@@ -1811,7 +2153,7 @@ export const QuotationProvider: React.FC<{ children: React.ReactNode }> = ({ chi
                     sub.includes('transfer') ||
                     sub.includes('chauffeur') ||
                     cat.includes('transport');
-      const isRail = isRailQuoteItem(it) || 
+      const isRail = isRailQuoteItemLite(it) || 
                      cat === 'rail' || 
                      Boolean(it.railJourneyDetails) ||
                      it.product?.id === 'RAIL-JP-ORD-RESERVED' ||
@@ -2124,6 +2466,7 @@ export const QuotationProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     cartOwnerUid,
     isCartVerified,
     isCartMutating,
+    isClearingCart,
     cartError,
     clearCartError,
     retryLastCartAction,
@@ -2221,6 +2564,7 @@ export const QuotationProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     authenticatedCartUid,
     isCartVerified,
     isCartMutating,
+    isClearingCart,
     cartError,
     clearCartError,
     retryLastCartAction,

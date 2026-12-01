@@ -3,6 +3,7 @@ import {
   Globe2, 
   Search, 
   FileText, 
+  ShoppingCart,
   User as UserIcon, 
   LogOut, 
   ShieldCheck, 
@@ -59,7 +60,8 @@ export const Navbar: React.FC<NavbarProps> = ({
   onOpenBookings
 }) => {
   const { user, isAuthenticated, logout, openAuthModal, role } = useAuth();
-  const { items, currency, setCurrency, setIsQuoteDrawerOpen } = useQuotation();
+  const { cartItems, isCartVerified, currency, setCurrency, setIsQuoteDrawerOpen } = useQuotation();
+  const verifiedCartItems = isCartVerified ? cartItems : [];
   const [isUserMenuOpen, setIsUserMenuOpen] = useState(false);
   const [isMobileNavOpen, setIsMobileNavOpen] = useState(false);
 
@@ -295,11 +297,11 @@ export const Navbar: React.FC<NavbarProps> = ({
               className="relative flex items-center space-x-1 bg-slate-800 hover:bg-slate-750 border border-slate-700 text-white px-1.5 sm:px-2.5 py-0.5 sm:py-1 rounded text-[11px] sm:text-xs font-semibold transition-all cursor-pointer shadow-xs"
               title="Open Quotation Cart"
             >
-              <FileText className="w-3 h-3 sm:w-3.5 sm:h-3.5 text-[#00C6A6]" />
+              <ShoppingCart className="w-3 h-3 sm:w-3.5 sm:h-3.5 text-[#00C6A6]" />
               <span className="hidden sm:inline">Cart</span>
-              {items.length > 0 && (
+              {verifiedCartItems.length > 0 && (
                 <span className="inline-flex items-center justify-center w-3.5 h-3.5 sm:w-4 sm:h-4 text-[9px] sm:text-[10px] font-bold bg-[#00C6A6] text-slate-950 rounded-full">
-                  {items.length}
+                  {verifiedCartItems.length}
                 </span>
               )}
             </button>

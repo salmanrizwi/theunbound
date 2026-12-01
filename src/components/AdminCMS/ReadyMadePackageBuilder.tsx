@@ -1669,7 +1669,9 @@ export const ReadyMadePackageBuilder: React.FC<ReadyMadePackageBuilderProps> = (
               {/* Day List */}
               <div className="space-y-4">
                 {(pkg.itinerary || []).map((day, dayIdx) => {
-                  const dayProducts = products.filter(p => (day.productIds || []).includes(p.id));
+                  const dayProducts = (day.productIds || [])
+                    .map(pid => products.find(p => p.id === pid || p.product_id === pid || p.sku === pid))
+                    .filter((p): p is Product => Boolean(p));
 
                   return (
                     <div 
@@ -1818,7 +1820,7 @@ export const ReadyMadePackageBuilder: React.FC<ReadyMadePackageBuilderProps> = (
                           </p>
                         ) : (
                           <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                            {dayProducts.map(prod => (
+                            {dayProducts.map((prod, prodIdx) => (
                               <div 
                                 key={prod.id}
                                 className="p-2.5 bg-slate-50 rounded-xl border border-slate-200 flex items-center justify-between"
@@ -1826,7 +1828,7 @@ export const ReadyMadePackageBuilder: React.FC<ReadyMadePackageBuilderProps> = (
                                 <div className="min-w-0 pr-2">
                                   <div className="flex items-center space-x-1.5">
                                     <span className="px-1.5 py-0.5 rounded bg-slate-200 text-slate-700 text-[9px] font-bold uppercase">
-                                      {prod.category}
+                                      #{prodIdx + 1} • {prod.category}
                                     </span>
                                     <span className="font-bold text-xs text-slate-800 truncate block">
                                       {prod.name}
@@ -1837,23 +1839,61 @@ export const ReadyMadePackageBuilder: React.FC<ReadyMadePackageBuilderProps> = (
                                   </span>
                                 </div>
 
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    const copy = [...(pkg.itinerary || [])];
-                                    copy[dayIdx] = {
-                                      ...copy[dayIdx],
-                                      productIds: (copy[dayIdx].productIds || []).filter(id => id !== prod.id)
-                                    };
-                                    // sync top-level productIds
-                                    const allIds = Array.from(new Set(copy.flatMap(d => d.productIds || [])));
-                                    setPkg({ ...pkg, itinerary: copy, productIds: allIds });
-                                  }}
-                                  className="text-slate-400 hover:text-rose-600 p-1 cursor-pointer"
-                                  title="Remove product"
-                                >
-                                  <Trash2 className="w-3.5 h-3.5" />
-                                </button>
+                                <div className="flex items-center space-x-1 shrink-0">
+                                  {prodIdx > 0 && (
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        const copy = [...(pkg.itinerary || [])];
+                                        const ids = [...(copy[dayIdx].productIds || [])];
+                                        const tmp = ids[prodIdx - 1];
+                                        ids[prodIdx - 1] = ids[prodIdx];
+                                        ids[prodIdx] = tmp;
+                                        copy[dayIdx] = { ...copy[dayIdx], productIds: ids };
+                                        setPkg({ ...pkg, itinerary: copy });
+                                      }}
+                                      className="text-slate-400 hover:text-slate-700 p-1 cursor-pointer"
+                                      title="Move earlier in day"
+                                    >
+                                      <ArrowUp className="w-3.5 h-3.5" />
+                                    </button>
+                                  )}
+                                  {prodIdx < dayProducts.length - 1 && (
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        const copy = [...(pkg.itinerary || [])];
+                                        const ids = [...(copy[dayIdx].productIds || [])];
+                                        const tmp = ids[prodIdx + 1];
+                                        ids[prodIdx + 1] = ids[prodIdx];
+                                        ids[prodIdx] = tmp;
+                                        copy[dayIdx] = { ...copy[dayIdx], productIds: ids };
+                                        setPkg({ ...pkg, itinerary: copy });
+                                      }}
+                                      className="text-slate-400 hover:text-slate-700 p-1 cursor-pointer"
+                                      title="Move later in day"
+                                    >
+                                      <ArrowDown className="w-3.5 h-3.5" />
+                                    </button>
+                                  )}
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      const copy = [...(pkg.itinerary || [])];
+                                      copy[dayIdx] = {
+                                        ...copy[dayIdx],
+                                        productIds: (copy[dayIdx].productIds || []).filter(id => id !== prod.id)
+                                      };
+                                      // sync top-level productIds
+                                      const allIds = Array.from(new Set(copy.flatMap(d => d.productIds || [])));
+                                      setPkg({ ...pkg, itinerary: copy, productIds: allIds });
+                                    }}
+                                    className="text-slate-400 hover:text-rose-600 p-1 cursor-pointer"
+                                    title="Remove product"
+                                  >
+                                    <Trash2 className="w-3.5 h-3.5" />
+                                  </button>
+                                </div>
                               </div>
                             ))}
                           </div>
@@ -2695,6 +2735,7 @@ export const ReadyMadePackageBuilder: React.FC<ReadyMadePackageBuilderProps> = (
                 <option value="ALL">All Categories</option>
                 <option value="Tours & Experiences">Tours & Experiences</option>
                 <option value="Transfers">Transfers</option>
+                <option value="Rail">Rail / Shinkansen</option>
                 <option value="Rail Passes & Tickets">Rail Passes & Tickets</option>
                 <option value="Travel Services">Travel Services</option>
               </select>
@@ -2705,7 +2746,15 @@ export const ReadyMadePackageBuilder: React.FC<ReadyMadePackageBuilderProps> = (
               {products
                 .filter(p => {
                   const matchesDest = p.destinationId === pkg.destinationId || (p.destinationName || '').toLowerCase() === (pkg.destinationName || '').toLowerCase();
-                  const matchesCat = productCategoryFilter === 'ALL' || p.category === productCategoryFilter;
+                  const pCatLower = (p.category || '').toLowerCase();
+                  const pTypeLower = (p.productType || '').toLowerCase();
+                  const matchesCat =
+                    productCategoryFilter === 'ALL' ||
+                    p.category === productCategoryFilter ||
+                    (
+                      (productCategoryFilter === 'Rail' || productCategoryFilter === 'Rail Passes & Tickets') &&
+                      (pCatLower.includes('rail') || pCatLower.includes('shinkansen') || pTypeLower.includes('rail') || pTypeLower.includes('shinkansen'))
+                    );
                   const q = productSearchQuery.toLowerCase();
                   const matchesQ = !q || p.name.toLowerCase().includes(q) || (p.city || '').toLowerCase().includes(q);
                   return matchesDest && matchesCat && matchesQ;

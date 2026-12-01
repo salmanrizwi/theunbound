@@ -3,67 +3,73 @@ import {
   doc,
   getDoc,
   getDocs,
+  getDocsFromServer,
   onSnapshot,
   setDoc,
   deleteDoc,
   writeBatch,
   query,
-  orderBy
+  where,
+  limit
 } from 'firebase/firestore';
 import { auth, db as firestoreDb } from './firebase';
 import { AppDatabase, cleanForFirestore } from './db';
+import { fetchWithTimeout } from '../utils/networkTimeout';
 import {
   CartAddedByRole,
   Product,
   QuarantinedLegacyCartItem,
   QuoteItem,
   User,
-  UserCartItemDocument,
-  UserCartPassengerConfig
+  UserCartItemDocument
 } from '../types';
+import {
+  USER_CART_SCHEMA_VERSION,
+  LEGACY_SHARED_CART_KEY,
+  UID_CART_CACHE_PREFIX,
+  ADMIN_QUARANTINE_LOCAL_KEY,
+  CartOperationType,
+  type CartFirestoreErrorInfo,
+  extractReadableCartErrorMessage,
+  isValidCartDocumentId,
+  sanitizeCartItemId,
+  resolveAuthenticatedCartUid,
+  isAuthorisedCartAdmin,
+  resolveTargetAgentUid,
+  resolveSecondaryAgencyId,
+  compactQuoteItemPayloadForCart,
+  buildUserCartItemDocument,
+  cartDocumentToVerifiedQuoteItem,
+  getUidCartCacheKey,
+  readUidNamespacedCartCache,
+  writeUidNamespacedCartCache,
+  clearUidNamespacedCartCache,
+  clearAllUidCartCachesFromDevice
+} from './userCartCore';
 
-// ============================================================================
-// CONSTANTS & STRUCTURED FIRESTORE ERROR HANDLING
-// ============================================================================
-
-export const USER_CART_SCHEMA_VERSION = 2;
-export const LEGACY_SHARED_CART_KEY = 'theunbound_cart_items';
-export const UID_CART_CACHE_PREFIX = 'theunbound_cart_v2_uid_';
-export const ADMIN_QUARANTINE_LOCAL_KEY = 'theunbound_admin_quarantined_legacy_cart_v1';
-
-const MASTER_ADMIN_EMAILS = new Set([
-  'business@theunbound.in',
-  'admin@theunbound.com',
-  'marcus@theunbound.in'
-]);
-
-const VALID_ID_REGEX = /^[a-zA-Z0-9_\-]+$/;
-
-export enum CartOperationType {
-  CREATE = 'create',
-  UPDATE = 'update',
-  DELETE = 'delete',
-  LIST = 'list',
-  GET = 'get',
-  WRITE = 'write'
-}
-
-export interface CartFirestoreErrorInfo {
-  error: string;
-  operationType: CartOperationType;
-  path: string | null;
-  authInfo: {
-    userId?: string | null;
-    email?: string | null;
-    emailVerified?: boolean | null;
-    isAnonymous?: boolean | null;
-    tenantId?: string | null;
-    providerInfo?: {
-      providerId?: string | null;
-      email?: string | null;
-    }[];
-  };
-}
+export {
+  USER_CART_SCHEMA_VERSION,
+  LEGACY_SHARED_CART_KEY,
+  UID_CART_CACHE_PREFIX,
+  ADMIN_QUARANTINE_LOCAL_KEY,
+  CartOperationType,
+  type CartFirestoreErrorInfo,
+  extractReadableCartErrorMessage,
+  isValidCartDocumentId,
+  sanitizeCartItemId,
+  resolveAuthenticatedCartUid,
+  isAuthorisedCartAdmin,
+  resolveTargetAgentUid,
+  resolveSecondaryAgencyId,
+  compactQuoteItemPayloadForCart,
+  buildUserCartItemDocument,
+  cartDocumentToVerifiedQuoteItem,
+  getUidCartCacheKey,
+  readUidNamespacedCartCache,
+  writeUidNamespacedCartCache,
+  clearUidNamespacedCartCache,
+  clearAllUidCartCachesFromDevice
+};
 
 export function handleCartFirestoreError(
   error: unknown,
@@ -93,420 +99,6 @@ export function handleCartFirestoreError(
     throw new Error(JSON.stringify(errInfo));
   }
   return errInfo;
-}
-
-// ============================================================================
-// AUTHORITATIVE IDENTITY, OWNERSHIP & ROLE VALIDATION
-// ============================================================================
-
-export function isValidCartDocumentId(id: string | undefined | null): id is string {
-  return typeof id === 'string' && id.length > 0 && id.length <= 128 && VALID_ID_REGEX.test(id);
-}
-
-export function sanitizeCartItemId(rawId?: string): string {
-  const base = (rawId || `cart-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`)
-    .replace(/[^a-zA-Z0-9_\-]/g, '_')
-    .slice(0, 120);
-  return base || `cart_${Date.now()}`;
-}
-
-/**
- * Resolves the canonical Firebase Authentication UID for cart ownership.
- * STRICT RULE: Agency ID is NEVER accepted as a primary cart owner identifier.
- * Returns null if unauthenticated, anonymous, or BUYER.
- */
-export function resolveAuthenticatedCartUid(
-  user: User | null | undefined,
-  firebaseUser?: { uid?: string | null; isAnonymous?: boolean } | null
-): string | null {
-  if (!user) return null;
-  if (user.role === 'BUYER' || (user as any).userType === 'BUYER') return null;
-  if (firebaseUser?.isAnonymous) return null;
-
-  const fbUid = typeof firebaseUser?.uid === 'string' ? firebaseUser.uid.trim() : '';
-  const profileFbUid = typeof (user as any).firebaseUid === 'string' ? (user as any).firebaseUid.trim() : '';
-  const userId = typeof user.id === 'string' ? user.id.trim() : '';
-
-  const resolved = fbUid || profileFbUid || userId;
-  if (!resolved || !isValidCartDocumentId(resolved)) return null;
-  return resolved;
-}
-
-/**
- * Strictly checks whether an actor is an authorised CMS Admin permitted to manage
- * another agent's cart or inspect quarantined legacy cart records.
- * Ordinary B2B Agents, Buyers, and standard Team Members are explicitly rejected.
- */
-export function isAuthorisedCartAdmin(actor: User | null | undefined): boolean {
-  if (!actor) return false;
-  const email = (actor.email || '').trim().toLowerCase();
-  if (MASTER_ADMIN_EMAILS.has(email)) return true;
-
-  const role = String(actor.role || '').toUpperCase();
-  const status = String(actor.approvalStatus || 'APPROVED').toUpperCase();
-  if (status !== 'APPROVED') return false;
-
-  return role === 'ADMIN' || role === 'SUPER_ADMIN';
-}
-
-export function resolveTargetAgentUid(targetAgent: User | null | undefined): string | null {
-  if (!targetAgent) return null;
-  if (targetAgent.role === 'BUYER' || (targetAgent as any).userType === 'BUYER') return null;
-  const uid = (
-    (typeof (targetAgent as any).firebaseUid === 'string' && (targetAgent as any).firebaseUid.trim()) ||
-    (typeof targetAgent.id === 'string' && targetAgent.id.trim()) ||
-    ''
-  );
-  if (!uid || !isValidCartDocumentId(uid)) return null;
-  return uid;
-}
-
-export function resolveSecondaryAgencyId(user: User | null | undefined): string | null {
-  if (!user) return null;
-  const raw =
-    (user as any).companyId ||
-    (user as any).agencyId ||
-    null;
-  return typeof raw === 'string' && raw.trim().length > 0 ? raw.trim().slice(0, 128) : null;
-}
-
-// ============================================================================
-// COMPACT PAYLOAD SANITIZATION & SCHEMA BUILDERS
-// ============================================================================
-
-export function compactQuoteItemPayloadForCart(item: QuoteItem): QuoteItem {
-  const prod = item.product as any;
-  if (!prod) return { ...item };
-
-  const nextProd: Record<string, any> = { ...prod };
-  if (Array.isArray(prod.galleryImages) && prod.galleryImages.length > 1) {
-    nextProd.galleryImages = prod.galleryImages.slice(0, 1);
-  }
-  if (Array.isArray(prod.images) && prod.images.length > 1) {
-    nextProd.images = prod.images.slice(0, 1);
-  }
-  if (typeof prod.image === 'string' && prod.image.startsWith('data:') && prod.image.length > 8192) {
-    delete nextProd.image;
-  }
-  if (typeof prod.longDescription === 'string' && prod.longDescription.length > 600) {
-    nextProd.longDescription = prod.longDescription.slice(0, 600);
-  }
-  if (Array.isArray(prod.roomTypes) && prod.roomTypes.length > 0) {
-    delete nextProd.roomTypes;
-  }
-
-  return {
-    ...item,
-    product: nextProd as Product
-  };
-}
-
-export function buildUserCartItemDocument(params: {
-  ownerUid: string;
-  agencyId?: string | null;
-  quoteItem: QuoteItem;
-  addedByUid: string;
-  addedByRole: CartAddedByRole;
-  addedByName?: string;
-  addedByEmail?: string;
-  adminNote?: string;
-  existingDoc?: UserCartItemDocument | null;
-}): UserCartItemDocument {
-  const {
-    ownerUid,
-    agencyId = null,
-    quoteItem,
-    addedByUid,
-    addedByRole,
-    addedByName,
-    addedByEmail,
-    adminNote,
-    existingDoc
-  } = params;
-
-  if (!isValidCartDocumentId(ownerUid)) {
-    throw new Error('Invalid ownerUid: cart item requires a valid Firebase Authentication UID.');
-  }
-  if (!isValidCartDocumentId(addedByUid)) {
-    throw new Error('Invalid addedByUid: cart item requires a valid actor Firebase Authentication UID.');
-  }
-
-  // Immutable ownership check on update
-  if (existingDoc && existingDoc.ownerUid !== ownerUid) {
-    throw new Error('Forbidden: ownerUid on an existing cart item is immutable and cannot be changed.');
-  }
-
-  const nowIso = new Date().toISOString();
-  const cartItemId = existingDoc?.cartItemId || sanitizeCartItemId(quoteItem.id);
-  const compactedItem = compactQuoteItemPayloadForCart({
-    ...quoteItem,
-    id: cartItemId,
-    ownerUid,
-    agencyId: existingDoc?.agencyId ?? agencyId ?? null,
-    addedByUid: existingDoc?.addedByUid || addedByUid,
-    addedByRole: existingDoc?.addedByRole || addedByRole,
-    addedByName: existingDoc?.addedByName || addedByName,
-    addedByEmail: existingDoc?.addedByEmail || addedByEmail,
-    adminCartNote: adminNote !== undefined ? adminNote : existingDoc?.adminNote || quoteItem.adminCartNote,
-    addedAt: existingDoc?.addedAt || quoteItem.addedAt || nowIso,
-    updatedAt: nowIso,
-    cartSchemaVersion: USER_CART_SCHEMA_VERSION
-  });
-
-  const prod = compactedItem.product || ({} as any);
-  const pax: UserCartPassengerConfig = {
-    adults: Math.max(1, Number(compactedItem.pax?.adults) || 1),
-    children: Math.max(0, Number(compactedItem.pax?.children) || 0),
-    infants: Math.max(0, Number(compactedItem.pax?.infants) || 0),
-    ...(Array.isArray((compactedItem.pax as any)?.childAges)
-      ? { childAges: (compactedItem.pax as any).childAges }
-      : {})
-  };
-
-  const productId = String(
-    compactedItem.productId || prod.id || compactedItem.master_product_id || cartItemId
-  ).slice(0, 128);
-  const productName = String(
-    compactedItem.customTitle || compactedItem.title || compactedItem.productName || prod.name || 'Service'
-  ).slice(0, 240);
-  const productCategory = String(
-    compactedItem.category || prod.category || prod.productType || 'SERVICE'
-  ).slice(0, 80);
-  const destinationId = String(
-    prod.destinationId || prod.destinationName || prod.country || 'UNSPECIFIED'
-  ).slice(0, 128);
-  const hubId =
-    compactedItem.hubId || (prod as any).hubId || (compactedItem.metadata as any)?.hubId || null;
-  const selectedServiceDate = String(compactedItem.travelDate || compactedItem.checkInDate || '').slice(0, 32);
-  const quantity = Math.max(
-    1,
-    Number(compactedItem.roomsCount) || Number(pax.adults + pax.children) || 1
-  );
-
-  const ticketTierId =
-    compactedItem.ticketTierId ||
-    (compactedItem.selected_options as any)?.ticketTierId ||
-    (compactedItem.configuration_snapshot as any)?.ticketTierId ||
-    compactedItem.calculation?.selectedTicketTierId;
-  const ticketTierName =
-    compactedItem.ticketTierName ||
-    (compactedItem.selected_options as any)?.ticketTierName ||
-    (compactedItem.configuration_snapshot as any)?.ticketTierName ||
-    compactedItem.calculation?.selectedTicketTierName;
-  const ticketTierDescription =
-    compactedItem.ticketTierDescription ||
-    (compactedItem.selected_options as any)?.ticketTierDescription ||
-    (compactedItem.configuration_snapshot as any)?.ticketTierDescription ||
-    compactedItem.calculation?.selectedTicketTierDescription;
-
-  if (ticketTierId) compactedItem.ticketTierId = ticketTierId;
-  if (ticketTierName) compactedItem.ticketTierName = ticketTierName;
-  if (ticketTierDescription) compactedItem.ticketTierDescription = ticketTierDescription;
-
-  const selectedOptions: Record<string, any> = {
-    ...(compactedItem.selected_options || {}),
-    ...(Array.isArray(compactedItem.selectedAddonIds) && compactedItem.selectedAddonIds.length > 0
-      ? { selectedAddonIds: compactedItem.selectedAddonIds }
-      : {}),
-    ...(Array.isArray(compactedItem.selectedUpsellIds) && compactedItem.selectedUpsellIds.length > 0
-      ? { selectedUpsellIds: compactedItem.selectedUpsellIds }
-      : {}),
-    ...(compactedItem.serviceTime ? { serviceTime: compactedItem.serviceTime } : {}),
-    ...(compactedItem.roomTypeId ? { roomTypeId: compactedItem.roomTypeId } : {}),
-    ...(compactedItem.mealPlanCode ? { mealPlanCode: compactedItem.mealPlanCode } : {}),
-    ...(compactedItem.nights ? { nights: compactedItem.nights } : {}),
-    ...(compactedItem.roomsCount ? { roomsCount: compactedItem.roomsCount } : {}),
-    ...(ticketTierId ? { ticketTierId } : {}),
-    ...(ticketTierName ? { ticketTierName } : {}),
-    ...(ticketTierDescription ? { ticketTierDescription } : {})
-  };
-
-  return {
-    cartItemId,
-    ownerUid,
-    agencyId: existingDoc?.agencyId ?? agencyId ?? null,
-    productId,
-    productName,
-    productCategory,
-    destinationId,
-    hubId: hubId ? String(hubId).slice(0, 128) : null,
-    selectedServiceDate,
-    quantity,
-    passengerConfig: pax,
-    selectedOptions,
-    notes: compactedItem.notes ? String(compactedItem.notes).slice(0, 2000) : '',
-    itemPayload: compactedItem,
-    addedByUid: existingDoc?.addedByUid || addedByUid,
-    addedByRole: existingDoc?.addedByRole || addedByRole,
-    addedByName: (existingDoc?.addedByName || addedByName || '').slice(0, 160),
-    addedByEmail: (existingDoc?.addedByEmail || addedByEmail || '').slice(0, 160),
-    adminNote:
-      adminNote !== undefined
-        ? String(adminNote).slice(0, 1000)
-        : existingDoc?.adminNote || '',
-    addedAt: existingDoc?.addedAt || nowIso,
-    updatedAt: nowIso,
-    status: 'ACTIVE',
-    schemaVersion: USER_CART_SCHEMA_VERSION
-  };
-}
-
-/**
- * Converts a verified UserCartItemDocument back to a QuoteItem for UI rendering,
- * asserting strict ownership before returning.
- */
-export function cartDocumentToVerifiedQuoteItem(
-  docData: UserCartItemDocument,
-  expectedOwnerUid: string
-): QuoteItem | null {
-  if (!docData || !expectedOwnerUid) return null;
-  if (docData.ownerUid !== expectedOwnerUid) return null;
-  if (docData.status !== 'ACTIVE') return null;
-  if (!docData.itemPayload || !docData.itemPayload.product) return null;
-
-  const resolvedTierId =
-    docData.itemPayload.ticketTierId ||
-    docData.selectedOptions?.ticketTierId ||
-    (docData.itemPayload as any).selected_options?.ticketTierId ||
-    (docData.itemPayload as any).configuration_snapshot?.ticketTierId ||
-    docData.itemPayload.calculation?.selectedTicketTierId;
-  const resolvedTierName =
-    docData.itemPayload.ticketTierName ||
-    docData.selectedOptions?.ticketTierName ||
-    (docData.itemPayload as any).selected_options?.ticketTierName ||
-    (docData.itemPayload as any).configuration_snapshot?.ticketTierName ||
-    docData.itemPayload.calculation?.selectedTicketTierName;
-  const resolvedTierDescription =
-    docData.itemPayload.ticketTierDescription ||
-    docData.selectedOptions?.ticketTierDescription ||
-    (docData.itemPayload as any).selected_options?.ticketTierDescription ||
-    (docData.itemPayload as any).configuration_snapshot?.ticketTierDescription ||
-    docData.itemPayload.calculation?.selectedTicketTierDescription;
-
-  return {
-    ...docData.itemPayload,
-    id: docData.cartItemId,
-    ...(resolvedTierId ? { ticketTierId: resolvedTierId } : {}),
-    ...(resolvedTierName ? { ticketTierName: resolvedTierName } : {}),
-    ...(resolvedTierDescription ? { ticketTierDescription: resolvedTierDescription } : {}),
-    ownerUid: docData.ownerUid,
-    agencyId: docData.agencyId ?? null,
-    addedByUid: docData.addedByUid,
-    addedByRole: docData.addedByRole,
-    addedByName: docData.addedByName,
-    addedByEmail: docData.addedByEmail,
-    adminCartNote: docData.adminNote || undefined,
-    addedAt: docData.addedAt,
-    updatedAt: docData.updatedAt,
-    cartSchemaVersion: docData.schemaVersion
-  };
-}
-
-// ============================================================================
-// UID-NAMESPACED NON-AUTHORITATIVE LOCAL CACHE (STRICT ISOLATION)
-// ============================================================================
-
-interface UidCartCacheEnvelope {
-  ownerUid: string;
-  schemaVersion: number;
-  updatedAt: string;
-  docs: UserCartItemDocument[];
-}
-
-export function getUidCartCacheKey(ownerUid: string): string {
-  return `${UID_CART_CACHE_PREFIX}${ownerUid}`;
-}
-
-export function readUidNamespacedCartCache(ownerUid: string): UserCartItemDocument[] {
-  if (typeof window === 'undefined' || !isValidCartDocumentId(ownerUid)) return [];
-  const key = getUidCartCacheKey(ownerUid);
-  try {
-    const raw = window.sessionStorage?.getItem(key) || window.localStorage?.getItem(key);
-    if (!raw) return [];
-    const parsed = JSON.parse(raw) as UidCartCacheEnvelope;
-    if (!parsed || parsed.ownerUid !== ownerUid || !Array.isArray(parsed.docs)) {
-      return [];
-    }
-    // Strictly filter & validate every cached document belongs to ownerUid
-    return parsed.docs.filter(
-      (d) =>
-        d &&
-        d.ownerUid === ownerUid &&
-        d.status === 'ACTIVE' &&
-        isValidCartDocumentId(d.cartItemId) &&
-        Boolean(d.itemPayload?.product)
-    );
-  } catch {
-    return [];
-  }
-}
-
-export function writeUidNamespacedCartCache(ownerUid: string, docs: UserCartItemDocument[]): void {
-  if (typeof window === 'undefined' || !isValidCartDocumentId(ownerUid)) return;
-  const key = getUidCartCacheKey(ownerUid);
-  const ownedDocs = docs.filter((d) => d && d.ownerUid === ownerUid && d.status === 'ACTIVE');
-  if (ownedDocs.length === 0) {
-    clearUidNamespacedCartCache(ownerUid);
-    return;
-  }
-  const envelope: UidCartCacheEnvelope = {
-    ownerUid,
-    schemaVersion: USER_CART_SCHEMA_VERSION,
-    updatedAt: new Date().toISOString(),
-    docs: ownedDocs
-  };
-  try {
-    const serialized = JSON.stringify(envelope);
-    try {
-      window.sessionStorage?.setItem(key, serialized);
-    } catch {}
-    if (serialized.length <= 262144) {
-      try {
-        window.localStorage?.setItem(key, serialized);
-      } catch {}
-    }
-  } catch {
-    // Non-fatal cache write skip
-  }
-}
-
-export function clearUidNamespacedCartCache(ownerUid?: string | null): void {
-  if (typeof window === 'undefined') return;
-  try {
-    if (ownerUid && isValidCartDocumentId(ownerUid)) {
-      const key = getUidCartCacheKey(ownerUid);
-      window.sessionStorage?.removeItem(key);
-      window.localStorage?.removeItem(key);
-    }
-  } catch {
-    // Ignore storage errors
-  }
-}
-
-export function clearAllUidCartCachesFromDevice(): void {
-  if (typeof window === 'undefined') return;
-  const storages: Storage[] = [];
-  try {
-    if (window.sessionStorage) storages.push(window.sessionStorage);
-  } catch {}
-  try {
-    if (window.localStorage) storages.push(window.localStorage);
-  } catch {}
-
-  for (const store of storages) {
-    try {
-      const keysToRemove: string[] = [];
-      for (let i = 0; i < store.length; i++) {
-        const k = store.key(i);
-        if (k && (k.startsWith(UID_CART_CACHE_PREFIX) || k === LEGACY_SHARED_CART_KEY)) {
-          keysToRemove.push(k);
-        }
-      }
-      keysToRemove.forEach((k) => store.removeItem(k));
-    } catch {
-      // Ignore storage access errors
-    }
-  }
 }
 
 // ============================================================================
@@ -548,11 +140,13 @@ async function tryApiCartDelete(
 
   let res: globalThis.Response;
   try {
-    res = await fetch(`/api/cart${pathSuffix}`, {
+    res = await fetchWithTimeout(`/api/cart${pathSuffix}`, {
       method: 'DELETE',
       headers: {
         Authorization: `Bearer ${idToken}`
-      }
+      },
+      timeoutMs: 8000,
+      operationLabel: 'Cart clear/delete API'
     });
   } catch {
     return 'UNAVAILABLE';
@@ -575,7 +169,8 @@ function createFirestoreUserCartBackend(): UserCartPersistenceBackend {
     subscribeUserCart(ownerUid, onDocs, onError) {
       const cartPath = `users/${ownerUid}/cart`;
       const colRef = collection(firestoreDb, 'users', ownerUid, 'cart');
-      const q = query(colRef, orderBy('addedAt', 'asc'));
+      // Filter strictly by ownerUid so Firestore Pillar-8 `allow list` rules permit self-queries
+      const q = query(colRef, where('ownerUid', '==', ownerUid));
 
       return onSnapshot(
         q,
@@ -591,6 +186,7 @@ function createFirestoreUserCartBackend(): UserCartPersistenceBackend {
               });
             }
           });
+          docs.sort((a, b) => (a.addedAt || '').localeCompare(b.addedAt || ''));
           onDocs(docs);
         },
         (error) => {
@@ -603,7 +199,17 @@ function createFirestoreUserCartBackend(): UserCartPersistenceBackend {
     async listUserCart(ownerUid) {
       const cartPath = `users/${ownerUid}/cart`;
       try {
-        const snap = await getDocs(collection(firestoreDb, 'users', ownerUid, 'cart'));
+        const q = query(
+          collection(firestoreDb, 'users', ownerUid, 'cart'),
+          where('ownerUid', '==', ownerUid)
+        );
+        const snap = await getDocsFromServer(q).catch(async (err: any) => {
+          const code = String(err?.code || '');
+          if (code === 'unavailable' || code === 'failed-precondition') {
+            return getDocs(q);
+          }
+          throw err;
+        });
         const docs: UserCartItemDocument[] = [];
         snap.forEach((d) => {
           const raw = d.data() as UserCartItemDocument;
@@ -660,21 +266,36 @@ function createFirestoreUserCartBackend(): UserCartPersistenceBackend {
         const apiResult = await tryApiCartDelete('', ownerUid);
         if (apiResult === 'OK') return;
 
-        const snap = await getDocs(collection(firestoreDb, 'users', ownerUid, 'cart'));
-        if (snap.empty) return;
+        const colRef = collection(firestoreDb, 'users', ownerUid, 'cart');
+        for (let iteration = 0; iteration < 50; iteration++) {
+          const q = query(
+            colRef,
+            where('ownerUid', '==', ownerUid),
+            limit(FIRESTORE_WRITE_BATCH_LIMIT)
+          );
+          const snap = await getDocsFromServer(q).catch(async (err: any) => {
+            const code = String(err?.code || '');
+            if (code === 'unavailable' || code === 'failed-precondition') {
+              return getDocs(q);
+            }
+            throw err;
+          });
+          if (snap.empty) break;
 
-        const refsToDelete = snap.docs
-          .filter((d) => {
-            const raw = d.data() as UserCartItemDocument;
-            return !raw || !raw.ownerUid || raw.ownerUid === ownerUid;
-          })
-          .map((d) => d.ref);
+          const refsToDelete = snap.docs
+            .filter((d) => {
+              const raw = d.data() as UserCartItemDocument;
+              return !raw || !raw.ownerUid || raw.ownerUid === ownerUid;
+            })
+            .map((d) => d.ref);
 
-        for (let i = 0; i < refsToDelete.length; i += FIRESTORE_WRITE_BATCH_LIMIT) {
-          const chunk = refsToDelete.slice(i, i + FIRESTORE_WRITE_BATCH_LIMIT);
+          if (refsToDelete.length === 0) break;
+
           const batch = writeBatch(firestoreDb);
-          chunk.forEach((ref) => batch.delete(ref));
+          refsToDelete.forEach((ref) => batch.delete(ref));
           await batch.commit();
+
+          if (snap.size < FIRESTORE_WRITE_BATCH_LIMIT) break;
         }
       } catch (error) {
         handleCartFirestoreError(error, CartOperationType.DELETE, cartPath, true);
@@ -891,6 +512,9 @@ export class UserCartService {
   private uidClearWatermarkMs = new Map<string, number>();
   private uidClearEpoch = new Map<string, number>();
   private uidDeletedTombstones = new Map<string, Map<string, number>>();
+  private uidClearingInProgress = new Set<string>();
+  private uidActiveClearPromise = new Map<string, Promise<void>>();
+  private uidInFlightWrites = new Map<string, Set<Promise<any>>>();
   private lastEventMs = 0;
 
   constructor(backend?: UserCartPersistenceBackend) {
@@ -899,6 +523,29 @@ export class UserCartService {
 
   public getBackend(): UserCartPersistenceBackend {
     return this.backend;
+  }
+
+  public isClearingCart(ownerUid?: string | null): boolean {
+    return Boolean(ownerUid && this.uidClearingInProgress.has(ownerUid));
+  }
+
+  private trackInFlightWrite<T>(ownerUid: string, promise: Promise<T>): Promise<T> {
+    let set = this.uidInFlightWrites.get(ownerUid);
+    if (!set) {
+      set = new Set();
+      this.uidInFlightWrites.set(ownerUid, set);
+    }
+    set.add(promise);
+    promise.finally(() => {
+      const activeSet = this.uidInFlightWrites.get(ownerUid);
+      if (activeSet) {
+        activeSet.delete(promise);
+        if (activeSet.size === 0) {
+          this.uidInFlightWrites.delete(ownerUid);
+        }
+      }
+    }).catch(() => {});
+    return promise;
   }
 
   private nextMonotonicMs(floorMs = 0): number {
@@ -1027,58 +674,68 @@ export class UserCartService {
       throw new Error('PERMISSION_DENIED: Cannot spoof or mutate ownerUid on a cart item.');
     }
 
-    const cartItemId = sanitizeCartItemId(quoteItem.id);
-    const startEpoch = this.uidClearEpoch.get(callerUid) || 0;
-    const clearFloor = this.uidClearWatermarkMs.get(callerUid) || 0;
-    const tombFloor = this.uidDeletedTombstones.get(callerUid)?.get(cartItemId) || 0;
-    const writeMs = this.nextMonotonicMs(Math.max(clearFloor, tombFloor));
-    const writeIso = new Date(writeMs).toISOString();
-
-    const existing = await this.backend.getUserCartItem(callerUid, cartItemId);
-    if (existing && existing.ownerUid !== callerUid) {
-      throw new Error('PERMISSION_DENIED: Existing cart item does not belong to authenticated user.');
-    }
-
-    const epochAfterGet = this.uidClearEpoch.get(callerUid) || 0;
-    const tombAfterGet = this.uidDeletedTombstones.get(callerUid)?.get(cartItemId) || 0;
-    if (epochAfterGet !== startEpoch || tombAfterGet > tombFloor) {
-      const err: any = new Error('CART_WRITE_SUPERSEDED: Cart was cleared or item deleted while write was in flight.');
-      err.code = 'CART_WRITE_SUPERSEDED';
+    if (this.uidClearingInProgress.has(callerUid)) {
+      const err: any = new Error('CART_CLEAR_IN_PROGRESS: Wait for cart clearing to finish before adding or updating items.');
+      err.code = 'CART_CLEAR_IN_PROGRESS';
       throw err;
     }
 
-    const addedByRole: CartAddedByRole = isAuthorisedCartAdmin(actor) ? 'ADMIN' : 'B2B_AGENT';
-    const docData = buildUserCartItemDocument({
-      ownerUid: callerUid,
-      agencyId: resolveSecondaryAgencyId(actor),
-      quoteItem: { ...quoteItem, id: cartItemId },
-      addedByUid: callerUid,
-      addedByRole,
-      addedByName: actor.name,
-      addedByEmail: actor.email,
-      existingDoc: existing
-    });
-    docData.updatedAt = writeIso;
-    if (!existing) {
-      docData.addedAt = writeIso;
-    }
+    const executeWrite = async (): Promise<UserCartItemDocument> => {
+      const cartItemId = sanitizeCartItemId(quoteItem.id);
+      const startEpoch = this.uidClearEpoch.get(callerUid) || 0;
+      const clearFloor = this.uidClearWatermarkMs.get(callerUid) || 0;
+      const tombFloor = this.uidDeletedTombstones.get(callerUid)?.get(cartItemId) || 0;
+      const writeMs = this.nextMonotonicMs(Math.max(clearFloor, tombFloor));
+      const writeIso = new Date(writeMs).toISOString();
 
-    // Clear prior delete tombstone strictly for clean post-delete / post-clear re-adds
-    this.uidDeletedTombstones.get(callerUid)?.delete(cartItemId);
+      const existing = await this.backend.getUserCartItem(callerUid, cartItemId);
+      if (existing && existing.ownerUid !== callerUid) {
+        throw new Error('PERMISSION_DENIED: Existing cart item does not belong to authenticated user.');
+      }
 
-    await this.backend.saveUserCartItem(callerUid, docData);
+      const epochAfterGet = this.uidClearEpoch.get(callerUid) || 0;
+      const tombAfterGet = this.uidDeletedTombstones.get(callerUid)?.get(cartItemId) || 0;
+      if (epochAfterGet !== startEpoch || tombAfterGet > tombFloor) {
+        const err: any = new Error('CART_WRITE_SUPERSEDED: Cart was cleared or item deleted while write was in flight.');
+        err.code = 'CART_WRITE_SUPERSEDED';
+        throw err;
+      }
 
-    const epochAfterSave = this.uidClearEpoch.get(callerUid) || 0;
-    const tombAfterSave = this.uidDeletedTombstones.get(callerUid)?.get(cartItemId) || 0;
-    if (epochAfterSave !== startEpoch || tombAfterSave > tombFloor) {
-      await this.backend.deleteUserCartItem(callerUid, docData.cartItemId).catch(() => {});
-      clearUidNamespacedCartCache(callerUid);
-      const err: any = new Error('CART_WRITE_SUPERSEDED: Cart was cleared or item deleted while save was in flight.');
-      err.code = 'CART_WRITE_SUPERSEDED';
-      throw err;
-    }
+      const addedByRole: CartAddedByRole = isAuthorisedCartAdmin(actor) ? 'ADMIN' : 'B2B_AGENT';
+      const docData = buildUserCartItemDocument({
+        ownerUid: callerUid,
+        agencyId: resolveSecondaryAgencyId(actor),
+        quoteItem: { ...quoteItem, id: cartItemId },
+        addedByUid: callerUid,
+        addedByRole,
+        addedByName: actor.name,
+        addedByEmail: actor.email,
+        existingDoc: existing
+      });
+      docData.updatedAt = writeIso;
+      if (!existing) {
+        docData.addedAt = writeIso;
+      }
 
-    return docData;
+      // Clear prior delete tombstone strictly for clean post-delete / post-clear re-adds
+      this.uidDeletedTombstones.get(callerUid)?.delete(cartItemId);
+
+      await this.backend.saveUserCartItem(callerUid, docData);
+
+      const epochAfterSave = this.uidClearEpoch.get(callerUid) || 0;
+      const tombAfterSave = this.uidDeletedTombstones.get(callerUid)?.get(cartItemId) || 0;
+      if (epochAfterSave !== startEpoch || tombAfterSave > tombFloor) {
+        await this.backend.deleteUserCartItem(callerUid, docData.cartItemId).catch(() => {});
+        clearUidNamespacedCartCache(callerUid);
+        const err: any = new Error('CART_WRITE_SUPERSEDED: Cart was cleared or item deleted while save was in flight.');
+        err.code = 'CART_WRITE_SUPERSEDED';
+        throw err;
+      }
+
+      return docData;
+    };
+
+    return this.trackInFlightWrite(callerUid, executeWrite());
   }
 
   /**
@@ -1111,6 +768,17 @@ export class UserCartService {
       throw new Error('PERMISSION_DENIED: Cannot remove items from another user cart.');
     }
 
+    if (this.uidClearingInProgress.has(effectiveTargetUid)) {
+      const err: any = new Error('CART_CLEAR_IN_PROGRESS: Cart clear is already in progress.');
+      err.code = 'CART_CLEAR_IN_PROGRESS';
+      throw err;
+    }
+
+    let beforeDoc: UserCartItemDocument | null = null;
+    if (!isSelf && isAdmin) {
+      beforeDoc = await this.backend.getUserCartItem(effectiveTargetUid, cartItemId).catch(() => null);
+    }
+
     const tombMap = this.getOrCreateTombstoneMap(effectiveTargetUid);
     const prevTombstoneMs = tombMap.get(cartItemId);
     const deleteMs = this.nextMonotonicMs(prevTombstoneMs || 0);
@@ -1139,7 +807,17 @@ export class UserCartService {
           'ADMIN_REMOVED_AGENT_CART_ITEM',
           'B2B_CART',
           cartItemId,
-          `Admin ${actor.name} (${callerUid}) removed cart item ${cartItemId} from target agent ${effectiveTargetUid}.`
+          `Admin ${actor.name} (${callerUid}) removed cart item ${cartItemId} (${beforeDoc?.productName || 'Item'}) from target agent ${effectiveTargetUid}. Before: ${JSON.stringify(
+            beforeDoc
+              ? {
+                  productId: beforeDoc.productId,
+                  productName: beforeDoc.productName,
+                  selectedServiceDate: beforeDoc.selectedServiceDate,
+                  passengerConfig: beforeDoc.passengerConfig,
+                  quantity: beforeDoc.quantity
+                }
+              : { cartItemId }
+          )} | After: DELETED`
         );
       } catch {}
     }
@@ -1147,7 +825,9 @@ export class UserCartService {
 
   /**
    * Clears ONLY the authenticated user's own cart (never global or agency cart).
-   * Fail-closed: rolls back optimistic clear watermark/epoch if backend clear fails.
+   * Deduplicates concurrent clear calls per UID, waits for / supersedes in-flight writes,
+   * and clears UID tombstones + cache ONLY after backend deletion confirms.
+   * Fail-closed: rolls back clear watermark/epoch if backend clear fails.
    */
   public async clearOwnCart(params: {
     actor: User;
@@ -1166,27 +846,52 @@ export class UserCartService {
       throw new Error('PERMISSION_DENIED: Cannot clear another user cart.');
     }
 
-    const prevWatermark = this.uidClearWatermarkMs.get(callerUid);
-    const prevEpoch = this.uidClearEpoch.get(callerUid) || 0;
-    const clearMs = this.nextMonotonicMs(prevWatermark || 0);
-
-    this.uidClearWatermarkMs.set(callerUid, clearMs);
-    this.uidClearEpoch.set(callerUid, prevEpoch + 1);
-
-    try {
-      await this.backend.clearUserCart(callerUid);
-    } catch (err) {
-      if (prevWatermark !== undefined) {
-        this.uidClearWatermarkMs.set(callerUid, prevWatermark);
-      } else {
-        this.uidClearWatermarkMs.delete(callerUid);
-      }
-      this.uidClearEpoch.set(callerUid, prevEpoch);
-      throw err;
+    const existingClear = this.uidActiveClearPromise.get(callerUid);
+    if (existingClear) {
+      return existingClear;
     }
 
-    this.uidDeletedTombstones.delete(callerUid);
-    clearUidNamespacedCartCache(callerUid);
+    const clearPromise = (async () => {
+      this.uidClearingInProgress.add(callerUid);
+      const prevWatermark = this.uidClearWatermarkMs.get(callerUid);
+      const prevEpoch = this.uidClearEpoch.get(callerUid) || 0;
+      const clearMs = this.nextMonotonicMs(prevWatermark || 0);
+
+      // Signal any in-flight writes that a clear epoch has begun
+      this.uidClearWatermarkMs.set(callerUid, clearMs);
+      this.uidClearEpoch.set(callerUid, prevEpoch + 1);
+
+      const pendingWrites = Array.from(this.uidInFlightWrites.get(callerUid) || []);
+      if (pendingWrites.length > 0) {
+        await Promise.allSettled(pendingWrites);
+      }
+
+      try {
+        await this.backend.clearUserCart(callerUid);
+      } catch (err) {
+        if (prevWatermark !== undefined) {
+          this.uidClearWatermarkMs.set(callerUid, prevWatermark);
+        } else {
+          this.uidClearWatermarkMs.delete(callerUid);
+        }
+        this.uidClearEpoch.set(callerUid, prevEpoch);
+        throw err;
+      }
+
+      // Only clear tombstones & local UID cache AFTER confirmed backend clear success
+      this.uidDeletedTombstones.delete(callerUid);
+      clearUidNamespacedCartCache(callerUid);
+    })();
+
+    this.uidActiveClearPromise.set(callerUid, clearPromise);
+    try {
+      await clearPromise;
+    } finally {
+      if (this.uidActiveClearPromise.get(callerUid) === clearPromise) {
+        this.uidActiveClearPromise.delete(callerUid);
+      }
+      this.uidClearingInProgress.delete(callerUid);
+    }
   }
 
   /**
@@ -1261,6 +966,191 @@ export class UserCartService {
     }
 
     return docData;
+  }
+
+  /**
+   * Authorised CMS operator updates an existing item configuration in a specific target B2B Agent's cart.
+   * Strictly preserves `ownerUid` (targetUid), `addedByUid`, `addedByRole`, `addedAt` and records
+   * an immutable before/after audit log with actor UID and target owner UID.
+   */
+  public async adminUpdateAgentCartItem(params: {
+    actor: User;
+    actorFirebaseUid?: string | null;
+    targetAgent: User;
+    cartItemId: string;
+    quoteItem: QuoteItem;
+    adminNote?: string;
+  }): Promise<UserCartItemDocument> {
+    const { actor, actorFirebaseUid, targetAgent, cartItemId, quoteItem, adminNote } = params;
+
+    if (!isAuthorisedCartAdmin(actor)) {
+      throw new Error(
+        'PERMISSION_DENIED: Only authorised CMS Administrators may edit another agent cart item.'
+      );
+    }
+
+    const adminUid = resolveAuthenticatedCartUid(
+      actor,
+      actorFirebaseUid ? { uid: actorFirebaseUid } : null
+    );
+    if (!adminUid) {
+      throw new Error('PERMISSION_DENIED: Unable to resolve authenticated Admin UID.');
+    }
+
+    const targetUid = resolveTargetAgentUid(targetAgent);
+    if (!targetUid) {
+      throw new Error('Validation error: Target B2B Agent with a valid Firebase Auth UID must be selected.');
+    }
+
+    const safeCartItemId = sanitizeCartItemId(cartItemId);
+    if (!isValidCartDocumentId(safeCartItemId)) {
+      throw new Error('Invalid cartItemId.');
+    }
+
+    if (this.uidClearingInProgress.has(targetUid)) {
+      const err: any = new Error('CART_CLEAR_IN_PROGRESS: Wait for cart clearing to finish before updating items.');
+      err.code = 'CART_CLEAR_IN_PROGRESS';
+      throw err;
+    }
+
+    const existing = await this.backend.getUserCartItem(targetUid, safeCartItemId);
+    if (!existing) {
+      throw new Error(`Cart item "${safeCartItemId}" was not found in agent ${targetUid}'s cart.`);
+    }
+    if (existing.ownerUid !== targetUid) {
+      throw new Error('PERMISSION_DENIED: Existing cart item ownership mismatch.');
+    }
+
+    const clearFloor = this.uidClearWatermarkMs.get(targetUid) || 0;
+    const tombFloor = this.uidDeletedTombstones.get(targetUid)?.get(safeCartItemId) || 0;
+    const writeMs = this.nextMonotonicMs(Math.max(clearFloor, tombFloor));
+    const writeIso = new Date(writeMs).toISOString();
+
+    const updatedDoc = buildUserCartItemDocument({
+      ownerUid: targetUid,
+      agencyId: existing.agencyId ?? resolveSecondaryAgencyId(targetAgent),
+      quoteItem: { ...quoteItem, id: safeCartItemId },
+      addedByUid: existing.addedByUid,
+      addedByRole: existing.addedByRole,
+      addedByName: existing.addedByName,
+      addedByEmail: existing.addedByEmail,
+      adminNote: adminNote !== undefined ? adminNote.trim() : existing.adminNote,
+      existingDoc: existing
+    });
+    updatedDoc.updatedAt = writeIso;
+
+    this.uidDeletedTombstones.get(targetUid)?.delete(safeCartItemId);
+    await this.backend.saveUserCartItem(targetUid, updatedDoc);
+
+    const cached = readUidNamespacedCartCache(targetUid);
+    if (cached.length > 0) {
+      writeUidNamespacedCartCache(
+        targetUid,
+        cached.map((d) => (d.cartItemId === safeCartItemId ? updatedDoc : d))
+      );
+    }
+
+    try {
+      const beforeSummary = {
+        productId: existing.productId,
+        selectedServiceDate: existing.selectedServiceDate,
+        quantity: existing.quantity,
+        passengerConfig: existing.passengerConfig,
+        selectedOptions: existing.selectedOptions,
+        totalPrice: existing.itemPayload?.calculation?.finalTotalSellingPrice ?? null
+      };
+      const afterSummary = {
+        productId: updatedDoc.productId,
+        selectedServiceDate: updatedDoc.selectedServiceDate,
+        quantity: updatedDoc.quantity,
+        passengerConfig: updatedDoc.passengerConfig,
+        selectedOptions: updatedDoc.selectedOptions,
+        totalPrice: updatedDoc.itemPayload?.calculation?.finalTotalSellingPrice ?? null
+      };
+      AppDatabase.getInstance().logAudit(
+        { id: adminUid, name: actor.name || actor.email || 'Admin', role: actor.role },
+        'ADMIN_UPDATED_AGENT_CART_ITEM',
+        'B2B_CART',
+        safeCartItemId,
+        `Admin ${actor.name} (${adminUid}) updated "${updatedDoc.productName}" in target agent ${targetAgent.name} (${targetUid}) cart. Before: ${JSON.stringify(beforeSummary)} | After: ${JSON.stringify(afterSummary)}`
+      );
+    } catch {
+      // Non-fatal in headless tests
+    }
+
+    return updatedDoc;
+  }
+
+  /**
+   * Authorised CMS operator clears all items strictly in a specific target B2B Agent's cart.
+   * Never touches any other agent's cart, fails closed if backend deletion fails, and logs audit details.
+   */
+  public async adminClearAgentCart(params: {
+    actor: User;
+    actorFirebaseUid?: string | null;
+    targetAgent: User;
+    reason?: string;
+  }): Promise<{ clearedCount: number }> {
+    const { actor, actorFirebaseUid, targetAgent, reason } = params;
+
+    if (!isAuthorisedCartAdmin(actor)) {
+      throw new Error(
+        'PERMISSION_DENIED: Only authorised CMS Administrators may clear another agent cart.'
+      );
+    }
+
+    const adminUid = resolveAuthenticatedCartUid(
+      actor,
+      actorFirebaseUid ? { uid: actorFirebaseUid } : null
+    );
+    if (!adminUid) {
+      throw new Error('PERMISSION_DENIED: Unable to resolve authenticated Admin UID.');
+    }
+
+    const targetUid = resolveTargetAgentUid(targetAgent);
+    if (!targetUid) {
+      throw new Error('Validation error: Target B2B Agent with a valid Firebase Auth UID must be selected.');
+    }
+
+    const beforeDocs = await this.backend.listUserCart(targetUid);
+    const prevWatermark = this.uidClearWatermarkMs.get(targetUid);
+    const prevEpoch = this.uidClearEpoch.get(targetUid) || 0;
+    const clearMs = this.nextMonotonicMs(prevWatermark || 0);
+
+    this.uidClearingInProgress.add(targetUid);
+    this.uidClearWatermarkMs.set(targetUid, clearMs);
+    this.uidClearEpoch.set(targetUid, prevEpoch + 1);
+
+    try {
+      await this.backend.clearUserCart(targetUid);
+    } catch (err) {
+      if (prevWatermark !== undefined) {
+        this.uidClearWatermarkMs.set(targetUid, prevWatermark);
+      } else {
+        this.uidClearWatermarkMs.delete(targetUid);
+      }
+      this.uidClearEpoch.set(targetUid, prevEpoch);
+      throw err;
+    } finally {
+      this.uidClearingInProgress.delete(targetUid);
+    }
+
+    this.uidDeletedTombstones.delete(targetUid);
+    clearUidNamespacedCartCache(targetUid);
+
+    try {
+      AppDatabase.getInstance().logAudit(
+        { id: adminUid, name: actor.name || actor.email || 'Admin', role: actor.role },
+        'ADMIN_CLEARED_AGENT_CART',
+        'B2B_CART',
+        targetUid,
+        `Admin ${actor.name} (${adminUid}) cleared ${beforeDocs.length} item(s) from target agent ${targetAgent.name} (${targetUid}) cart. Removed IDs: ${beforeDocs.map((d) => d.cartItemId).join(', ') || 'None'}. Reason: ${reason || 'Admin CMS Cart Management'}`
+      );
+    } catch {
+      // Non-fatal in headless tests
+    }
+
+    return { clearedCount: beforeDocs.length };
   }
 
   /**

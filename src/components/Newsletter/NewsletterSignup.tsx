@@ -58,7 +58,8 @@ export const NewsletterSignup: React.FC<NewsletterSignupProps> = ({
     setErrorMessage(null);
 
     try {
-      const response = await fetch('/api/newsletter/subscribe', {
+      const { fetchWithTimeout } = await import('../../utils/networkTimeout');
+      const response = await fetchWithTimeout('/api/newsletter/subscribe', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json'
@@ -67,7 +68,8 @@ export const NewsletterSignup: React.FC<NewsletterSignupProps> = ({
           email: trimmedEmail,
           listId: config?.sendyListId,
           honeypot: honeypot.trim()
-        })
+        }),
+        timeoutMs: 10000
       });
 
       const data = await response.json();

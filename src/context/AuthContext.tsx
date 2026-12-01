@@ -8,7 +8,10 @@ import {
   normalizeEmail 
 } from '../services/authService';
 import { resolvePostLoginDestination, navigateTo, clearIntendedPath } from '../services/portalRouter';
-import { clearAllUidCartCachesFromDevice } from '../services/userCartService';
+import { clearAllUidCartCachesFromDevice } from '../services/userCartCore';
+import { clearPricingEngineCache } from '../services/pricingEngine';
+import { clearHotelStayPriceCache } from '../utils/hotelHelpers';
+import { pricingCache } from '../services/pricingCache';
 
 export type { AuthState, AuthResult, RegisterProfileData };
 
@@ -29,6 +32,7 @@ interface AuthContextType {
   openAuthModal: (reason?: string, onAuthenticatedCallback?: () => void) => void;
   closeAuthModal: () => void;
   requireAuth: (callback: () => void, reason?: string) => boolean;
+  retrySessionRestore: () => Promise<boolean>;
 }
 
 const STORAGE_KEY_AUTH = 'theunbound_auth_user';
@@ -66,6 +70,9 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       setAuthError(error || null);
 
       if (state === 'AUTHENTICATED_READY' && authoritativeUser) {
+        clearPricingEngineCache();
+        clearHotelStayPriceCache();
+        pricingCache.bumpAgencyPricingVersion();
         const sanitized = sanitizeUserForClientSession(authoritativeUser);
         setUser(sanitized);
         try {
@@ -76,6 +83,9 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           // Ignore
         }
       } else if (state === 'UNAUTHENTICATED') {
+        clearPricingEngineCache();
+        clearHotelStayPriceCache();
+        pricingCache.bumpAgencyPricingVersion();
         setUser(null);
         clearAllUidCartCachesFromDevice();
         try {
@@ -136,6 +146,9 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     const result = await authService.login(cleanEmail, password, role);
 
     if (result.success && result.user) {
+      clearPricingEngineCache();
+      clearHotelStayPriceCache();
+      pricingCache.bumpAgencyPricingVersion();
       setUser(sanitizeUserForClientSession(result.user));
       setIsAuthModalOpen(false);
 
@@ -189,7 +202,10 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
    * Universal Logout Handler
    */
   const logout = useCallback(async (): Promise<void> => {
-    // Immediately clear all temporary device cart caches BEFORE signing out
+    // Immediately clear all temporary device cart and pricing caches BEFORE signing out
+    clearPricingEngineCache();
+    clearHotelStayPriceCache();
+    pricingCache.bumpAgencyPricingVersion();
     clearAllUidCartCachesFromDevice();
     await authService.logout('USER_INITIATED');
     setUser(null);
@@ -267,6 +283,10 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     return false;
   }, [isAuthenticated, user, openAuthModal]);
 
+  const retrySessionRestore = useCallback(async (): Promise<boolean> => {
+    return authService.retrySessionRestore();
+  }, []);
+
   const role: UserRole = user ? user.role : 'PUBLIC';
 
   const contextValue = useMemo<AuthContextType>(() => ({
@@ -285,7 +305,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     updateUserProfile,
     openAuthModal,
     closeAuthModal,
-    requireAuth
+    requireAuth,
+    retrySessionRestore
   }), [
     user,
     isAuthenticated,
@@ -302,7 +323,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     updateUserProfile,
     openAuthModal,
     closeAuthModal,
-    requireAuth
+    requireAuth,
+    retrySessionRestore
   ]);
 
   return (

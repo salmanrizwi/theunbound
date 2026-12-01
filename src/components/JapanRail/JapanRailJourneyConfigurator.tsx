@@ -14,6 +14,7 @@ import { currencyConversionService } from '../../services/currencyConversionServ
 import { useQuotation } from '../../context/QuotationContext';
 import { useAuth } from '../../context/AuthContext';
 import { AppDatabase } from '../../services/db';
+import { parseDayNumberFromDayId } from '../../utils/quoteDayResolution';
 import { 
   Train, 
   ArrowRightLeft, 
@@ -54,6 +55,9 @@ export interface JapanRailJourneyConfiguratorProps {
   initialOriginStationId?: string;
   initialDestinationStationId?: string;
   initialTravelDate?: string;
+  initialDayNumber?: number;
+  calendarDays?: Array<{ dayNumber: number; dateString: string; dayOfWeek?: string; formattedDate?: string }>;
+  existingQuoteItem?: QuoteItem | null;
   initialAdults?: number;
   initialChildren?: number;
   initialInfants?: number;
@@ -70,6 +74,9 @@ export const JapanRailJourneyConfigurator: React.FC<JapanRailJourneyConfigurator
   initialOriginStationId = 'JP-ST-TOKYO',
   initialDestinationStationId = 'JP-ST-KYOTO',
   initialTravelDate,
+  initialDayNumber,
+  calendarDays,
+  existingQuoteItem,
   initialAdults,
   initialChildren,
   initialInfants,
@@ -83,6 +90,41 @@ export const JapanRailJourneyConfigurator: React.FC<JapanRailJourneyConfigurator
   const defaultProductId = initialProduct?.id === 'RAIL-JP-GREEN-RESERVED' 
     ? 'RAIL-JP-GREEN-RESERVED' 
     : 'RAIL-JP-ORD-RESERVED';
+
+  // Resolve initial itinerary day from explicit prop -> existing item -> snapshot -> travelDate -> 1
+  const resolvedInitialDayNumber = useMemo(() => {
+    if (typeof initialDayNumber === 'number' && Number.isInteger(initialDayNumber) && initialDayNumber >= 1) {
+      return initialDayNumber;
+    }
+    const fromExistingItem =
+      (existingQuoteItem as any)?.dayNumber ??
+      (existingQuoteItem as any)?.metadata?.dayNumber ??
+      parseDayNumberFromDayId(existingQuoteItem?.itineraryDayId || existingQuoteItem?.dayId);
+    if (typeof fromExistingItem === 'number' && Number.isInteger(fromExistingItem) && fromExistingItem >= 1) {
+      return fromExistingItem;
+    }
+    const fromSnap =
+      existingJourneySnapshot?.dayNumber ??
+      existingJourneySnapshot?.metadata?.dayNumber ??
+      parseDayNumberFromDayId(existingJourneySnapshot?.itineraryDayId || existingJourneySnapshot?.dayId);
+    if (typeof fromSnap === 'number' && Number.isInteger(fromSnap) && fromSnap >= 1) {
+      return fromSnap;
+    }
+    if (initialTravelDate && calendarDays && calendarDays.length > 0) {
+      const normalized = initialTravelDate.slice(0, 10);
+      const matched = calendarDays.find(d => d.dateString === normalized);
+      if (matched) return matched.dayNumber;
+    }
+    return 1;
+  }, [initialDayNumber, existingQuoteItem, existingJourneySnapshot, initialTravelDate, calendarDays]);
+
+  const resolvedInitialDate = useMemo(() => {
+    if (initialTravelDate) return initialTravelDate;
+    const matchedCalDay = calendarDays?.find(d => d.dayNumber === resolvedInitialDayNumber);
+    if (matchedCalDay?.dateString) return matchedCalDay.dateString;
+    if (existingQuoteItem?.travelDate) return existingQuoteItem.travelDate;
+    return undefined;
+  }, [initialTravelDate, calendarDays, resolvedInitialDayNumber, existingQuoteItem?.travelDate]);
 
   // Initialize the shared dynamic journey
   const [journey, setJourney] = useState<JapanRailJourney>(() => {
@@ -110,11 +152,11 @@ export const JapanRailJourneyConfigurator: React.FC<JapanRailJourneyConfigurator
       initialOriginId: initialOriginStationId,
       initialDestId: initialDestinationStationId,
       initialProductId: defaultProductId,
-      initialDate: initialTravelDate
+      initialDate: resolvedInitialDate
     });
   });
 
-  const [activeDayNumber, setActiveDayNumber] = useState<number>(1);
+  const [activeDayNumber, setActiveDayNumber] = useState<number>(resolvedInitialDayNumber);
   const [isSuccessFeedback, setIsSuccessFeedback] = useState<boolean>(false);
   const [isValidationDetailsOpen, setIsValidationDetailsOpen] = useState<boolean>(false);
   const [isRetryingFx, setIsRetryingFx] = useState<boolean>(false);
@@ -219,6 +261,28 @@ export const JapanRailJourneyConfigurator: React.FC<JapanRailJourneyConfigurator
   const handleUpdateSegment = (segmentId: string, updates: Partial<JapanRailSegment>) => {
     const updated = japanRailJourneyService.updateSegment(journey, segmentId, updates, user?.role);
     setJourney(updated);
+    if (updates.travelDate && calendarDays && calendarDays.length > 0 && journey.segments[0]?.segmentId === segmentId) {
+      const matchedDay = calendarDays.find(d => d.dateString === String(updates.travelDate).slice(0, 10));
+      if (matchedDay) {
+        setActiveDayNumber(matchedDay.dayNumber);
+      }
+    }
+  };
+
+  // Handler: Change Selected Itinerary Day
+  const handleDaySelectionChange = (nextDayNum: number) => {
+    setActiveDayNumber(nextDayNum);
+    const matchedCalDay = calendarDays?.find(d => d.dayNumber === nextDayNum);
+    if (matchedCalDay?.dateString && journey.segments[0]) {
+      const firstSeg = journey.segments[0];
+      const updated = japanRailJourneyService.updateSegment(
+        journey,
+        firstSeg.segmentId,
+        { travelDate: matchedCalDay.dateString },
+        user?.role
+      );
+      setJourney(updated);
+    }
   };
 
   // Handler: Update Passengers
@@ -262,7 +326,26 @@ export const JapanRailJourneyConfigurator: React.FC<JapanRailJourneyConfigurator
       return;
     }
 
-    const quoteItem = japanRailJourneyService.convertToQuoteItem(journey, activeDayNumber);
+    const editTargetId = existingQuoteItemId || existingQuoteItem?.id;
+    const targetCalDay = calendarDays?.find(d => d.dayNumber === activeDayNumber);
+    const origDayNum = existingQuoteItem
+      ? ((existingQuoteItem as any).dayNumber ??
+          (existingQuoteItem as any).metadata?.dayNumber ??
+          parseDayNumberFromDayId(existingQuoteItem.itineraryDayId || existingQuoteItem.dayId))
+      : undefined;
+    const sameDayAsOriginal = Boolean(editTargetId && origDayNum === activeDayNumber);
+
+    const quoteItem = japanRailJourneyService.convertToQuoteItem(journey, activeDayNumber, {
+      ...(editTargetId ? { existingId: editTargetId } : {}),
+      ...(existingQuoteItem?.quotationItemId ? { quotationItemId: existingQuoteItem.quotationItemId } : {}),
+      travelDate: targetCalDay?.dateString || journey.startDate,
+      ...(sameDayAsOriginal && existingQuoteItem?.dayItemSequence !== undefined
+        ? { dayItemSequence: existingQuoteItem.dayItemSequence }
+        : {}),
+      ...(sameDayAsOriginal && existingQuoteItem?.quotationSequence !== undefined
+        ? { quotationSequence: existingQuoteItem.quotationSequence }
+        : {})
+    });
 
     if (portalOrigin === 'ADMIN_CMS' || portalOrigin === 'PRODUCT_MANAGEMENT') {
       const db = AppDatabase.getInstance();
@@ -277,10 +360,10 @@ export const JapanRailJourneyConfigurator: React.FC<JapanRailJourneyConfigurator
       }, user);
     }
 
-    // Save to quotation context
+    // Save to quotation context (preserving exact array position when editing an existing item)
     setItems(prev => {
-      if (existingQuoteItemId) {
-        return prev.map(it => it.id === existingQuoteItemId ? quoteItem : it);
+      if (editTargetId && prev.some(it => it.id === editTargetId)) {
+        return prev.map(it => (it.id === editTargetId ? quoteItem : it));
       }
       return [...prev, quoteItem];
     });
@@ -907,12 +990,27 @@ export const JapanRailJourneyConfigurator: React.FC<JapanRailJourneyConfigurator
                   <span className="text-[10px] sm:text-[11px] font-bold text-slate-300">Day:</span>
                   <select
                     value={activeDayNumber}
-                    onChange={(e) => setActiveDayNumber(Number(e.target.value))}
+                    onChange={(e) => handleDaySelectionChange(Number(e.target.value))}
                     className="bg-transparent text-white text-xs font-black outline-none cursor-pointer"
                   >
-                    {[1,2,3,4,5,6,7,8,9,10,11,12,14,15,20].map(d => (
-                      <option key={d} value={d} className="bg-slate-900 text-white">Day {d}</option>
-                    ))}
+                    {calendarDays && calendarDays.length > 0 ? (
+                      <>
+                        {calendarDays.map(d => (
+                          <option key={d.dayNumber} value={d.dayNumber} className="bg-slate-900 text-white">
+                            Day {d.dayNumber}{d.formattedDate ? ` (${d.formattedDate})` : d.dateString ? ` (${d.dateString})` : ''}
+                          </option>
+                        ))}
+                        {!calendarDays.some(d => d.dayNumber === activeDayNumber) && (
+                          <option value={activeDayNumber} className="bg-slate-900 text-white">
+                            Day {activeDayNumber}
+                          </option>
+                        )}
+                      </>
+                    ) : (
+                      Array.from({ length: Math.max(20, activeDayNumber) }, (_, i) => i + 1).map(d => (
+                        <option key={d} value={d} className="bg-slate-900 text-white">Day {d}</option>
+                      ))
+                    )}
                   </select>
                 </div>
               )}

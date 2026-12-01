@@ -88,10 +88,33 @@ export const OperationalAssetSelector: React.FC<OperationalAssetSelectorProps> =
     };
   }, [isOpen]);
 
-  // Load authoritative master records
-  const vehicles = useMemo(() => db.getVehicles(), [isOpen]);
-  const yachts = useMemo(() => db.getYachts(), [isOpen]);
-  const ferries = useMemo(() => db.getFerries(), [isOpen]);
+  // Load & subscribe to authoritative master records
+  const [vehicles, setVehicles] = useState<VehicleMaster[]>(() => db.getVehicles());
+  const [yachts, setYachts] = useState<YachtMaster[]>(() => db.getYachts());
+  const [ferries, setFerries] = useState<FerryMaster[]>(() => db.getFerries());
+
+  useEffect(() => {
+    const syncRecords = () => {
+      setVehicles(db.getVehicles());
+      setYachts(db.getYachts());
+      setFerries(db.getFerries());
+    };
+    syncRecords();
+    const unsub = db.subscribe(syncRecords);
+    void db.ensureSecondaryCollectionsHydrated().then(syncRecords);
+    return () => {
+      unsub();
+    };
+  }, [db]);
+
+  useEffect(() => {
+    if (isOpen) {
+      setVehicles(db.getVehicles());
+      setYachts(db.getYachts());
+      setFerries(db.getFerries());
+      void db.ensureSecondaryCollectionsHydrated();
+    }
+  }, [isOpen, db]);
 
   const activeRecords = useMemo(() => {
     if (assetType === 'VEHICLE') {

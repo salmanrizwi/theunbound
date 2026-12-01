@@ -292,9 +292,11 @@ export class IntegrationsHubService {
       const headers: Record<string, string> = { 'Content-Type': 'application/json' };
       if (token) headers['Authorization'] = `Bearer ${token}`;
 
-      const res = await fetch('/api/integrations/gmail/health-check', {
+      const { fetchWithTimeout } = await import('../utils/networkTimeout');
+      const res = await fetchWithTimeout('/api/integrations/gmail/health-check', {
         method: 'POST',
-        headers
+        headers,
+        timeoutMs: 8000
       });
 
       const data = await res.json().catch(() => ({}));
@@ -333,11 +335,13 @@ export class IntegrationsHubService {
     }
 
     try {
-      const res = await fetch('https://gmail.googleapis.com/gmail/v1/users/me/profile', {
+      const { fetchWithTimeout } = await import('../utils/networkTimeout');
+      const res = await fetchWithTimeout('https://gmail.googleapis.com/gmail/v1/users/me/profile', {
         headers: {
           'Authorization': `Bearer ${token}`,
           'Accept': 'application/json'
-        }
+        },
+        timeoutMs: 8000
       });
 
       if (res.ok) {
@@ -408,10 +412,12 @@ export class IntegrationsHubService {
     try {
       const calendarId = encodeURIComponent(this.calendarConfig.calendarId || 'primary');
       
+      const { fetchWithTimeout } = await import('../utils/networkTimeout');
+
       // If API Key is present, probe calendar
       if (apiKey && !token) {
         const url = `https://www.googleapis.com/calendar/v3/calendars/${calendarId}?key=${apiKey}`;
-        const res = await fetch(url);
+        const res = await fetchWithTimeout(url, { timeoutMs: 8000 });
         if (res.ok) {
           const data = await res.json();
           return {
@@ -430,11 +436,12 @@ export class IntegrationsHubService {
 
       // If OAuth Token is present
       if (token) {
-        const res = await fetch(`https://www.googleapis.com/calendar/v3/calendars/${calendarId}`, {
+        const res = await fetchWithTimeout(`https://www.googleapis.com/calendar/v3/calendars/${calendarId}`, {
           headers: {
             'Authorization': `Bearer ${token}`,
             'Accept': 'application/json'
-          }
+          },
+          timeoutMs: 8000
         });
 
         if (res.ok) {

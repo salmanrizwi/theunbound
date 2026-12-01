@@ -38,9 +38,63 @@
     <meta property="og:title" content="TheUnbound - DMC Travel Portal" />
     <meta property="og:description" content="Enterprise Destination Management Company platform featuring an Odoo-style CRM and lead pipeline, centralized ground travel operations, supplier procurement, financial and margin tracking, B2B wholesale quotation engine, and buyer booking tracking." />
     <meta property="og:type" content="website" />
+    <style>
+      #tu-boot-splash {
+        min-height: 100vh;
+        min-height: 100dvh;
+        width: 100%;
+        background-color: #00C6A6;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        padding: 24px;
+        text-align: center;
+        color: #ffffff;
+        font-family: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+      }
+      #tu-boot-logo {
+        width: 96px;
+        height: 96px;
+        border-radius: 24px;
+        object-fit: cover;
+        box-shadow: 0 10px 25px rgba(0, 0, 0, 0.12);
+        animation: tu-boot-breathe 2.2s ease-in-out infinite;
+      }
+      #tu-boot-label {
+        margin-top: 18px;
+        font-size: 14px;
+        font-weight: 700;
+        letter-spacing: 0.02em;
+        color: #ffffff;
+      }
+      @keyframes tu-boot-breathe {
+        0%, 100% { transform: scale(1); opacity: 0.94; }
+        50% { transform: scale(1.03); opacity: 1; }
+      }
+      @media (prefers-reduced-motion: reduce) {
+        #tu-boot-logo { animation: none; }
+      }
+    </style>
   </head>
   <body class="bg-[#F8FAFB] text-[#111827] font-sans antialiased selection:bg-[#00C6A6]/20 selection:text-[#008972]">
-    <div id="root"></div>
+    <div id="root">
+      <div id="tu-boot-splash" role="status" aria-live="polite" aria-label="Loading TheUnbound">
+        <img
+          id="tu-boot-logo"
+          src="/assets/aistudio/White_Icon_3e4467d7.jpg"
+          alt="TheUnbound"
+          width="96"
+          height="96"
+          decoding="sync"
+          fetchpriority="high"
+        />
+        <p id="tu-boot-label">Loading workspace...</p>
+        <noscript>
+          <p style="margin-top:12px;font-size:13px;max-width:320px;">JavaScript is required to run TheUnbound Portal. Please enable JavaScript and reload.</p>
+        </noscript>
+      </div>
+    </div>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

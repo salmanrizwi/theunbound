@@ -181,13 +181,15 @@ export const HomepageVideoSectionManager: React.FC<HomepageVideoSectionManagerPr
         return;
       }
 
-      const res = await fetch('/api/admin/homepage/validate-youtube', {
+      const { fetchWithTimeout } = await import('../../utils/networkTimeout');
+      const res = await fetchWithTimeout('/api/admin/homepage/validate-youtube', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${idToken}`,
         },
         body: JSON.stringify({ url: urlToCheck }),
+        timeoutMs: 10000
       });
 
       const data = await res.json().catch(() => ({}));

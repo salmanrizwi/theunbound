@@ -3,6 +3,9 @@ import {
   Booking,
   BookingInvoice,
   BookingItem,
+  BookingOrder,
+  BookingOrderItem,
+  BookingOrderVersionSnapshot,
   BookingVoucher,
   CentralCompanyProfile,
   CurrencyCode
@@ -17,6 +20,7 @@ import {
   sanitizeVerifiedGoogleMapsUrl,
   sortBookingItemsChronologically
 } from './bookingOperationsSyncService';
+import { groupItemsByItineraryDay, sortItemsByQuotationSequence } from './supplierAllocationEngine';
 
 // ============================================================================
 // PRODUCTION VECTOR PDF GENERATION ENGINE (jsPDF)
@@ -1459,3 +1463,442 @@ export function generateProformaInvoicePDF(
   const filename = `Proforma_Invoice_${safeFileSegment(invoiceNum)}_${safeFileSegment(bookingRef)}_v${versionNum}.pdf`;
   return engine.buildResult(filename, 'Proforma Invoice');
 }
+
+// ----------------------------------------------------------------------------
+// 4. SUPPLIER BOOKING ORDER PDF GENERATOR
+// Strictly Internal Operations -> Supplier Dispatch Document:
+//   - Badge: SUPPLIER BOOKING ORDER + Order No + Version + Allocation Link
+//   - Unclipped Quotation Narrative & Overview + per-service Descriptions/Narratives
+//   - Category-appropriate operational specs (Vehicle ONLY for transport, exact Ticket Tier)
+//   - Supplier Nett Cost ONLY (Individual, Quantity, Total, Consolidated Nett, or Pending Supplier Cost)
+//   - STRICTLY ZERO customer selling prices, customer discounts, or internal/agent margins
+// ----------------------------------------------------------------------------
+export function generateBookingOrderPDF(
+  order: BookingOrder,
+  booking?: Booking | null,
+  companyProfile?: CentralCompanyProfile | null,
+  requestedVersion?: number
+): GeneratedPdfResult {
+  const versionEntry =
+    requestedVersion !== undefined
+      ? (order.versionHistory || []).find(v => v.version === requestedVersion)
+      : undefined;
+
+  const activeVersion = versionEntry ? versionEntry.version : (order.version || 1);
+  const snap: BookingOrderVersionSnapshot = versionEntry
+    ? versionEntry.snapshot
+    : {
+        supplierId: order.supplierId,
+        supplierName: order.supplierName,
+        supplierEmail: order.supplierEmail,
+        supplierPhone: order.supplierPhone,
+        supplierContactPerson: order.supplierContactPerson,
+        allocationType: order.allocationType,
+        supplierAllocationId: order.supplierAllocationId,
+        currency: order.currency,
+        totalNettPrice: order.totalNettPrice,
+        consolidatedNettPrice: order.consolidatedNettPrice,
+        consolidatedOriginalNettPrice: order.consolidatedOriginalNettPrice,
+        consolidatedOriginalCurrency: order.consolidatedOriginalCurrency,
+        fxSnapshot: order.fxSnapshot,
+        useConsolidatedPrice: order.useConsolidatedPrice,
+        isPendingSupplierCost: order.isPendingSupplierCost,
+        quotationNarrativeOverview: order.quotationNarrativeOverview,
+        specialOperationalNotes: order.specialOperationalNotes,
+        supplierTermsNotes: order.supplierTermsNotes,
+        amendmentNotice: order.amendmentNotice,
+        items: order.items || []
+      };
+
+  const orderedItems = sortItemsByQuotationSequence(snap.items || []);
+  const fxSnap = snap.fxSnapshot || order.fxSnapshot;
+  const fxBasisSummary = fxSnap?.appliedRates
+    ? Object.entries(fxSnap.appliedRates)
+        .map(([pair, rate]) => `${pair} @ ${rate}`)
+        .join(', ')
+    : '';
+
+  const bookingRef = order.bookingReference || booking?.bookingReference || 'BOOKING';
+  const orderRef = order.orderNumber || order.id;
+  const currency = snap.currency || order.currency || 'USD';
+  const issueDate = formatReadableDate(
+    ((versionEntry?.savedAt || order.updatedAt || order.createdAt || new Date().toISOString())).slice(0, 10)
+  );
+  const statusLabel = String(order.status || 'GENERATED').replace(/_/g, ' ');
+
+  const engine = new PdfLayoutEngine('Supplier Booking Order', orderRef, bookingRef);
+
+  engine.drawPrimaryHeader({
+    brandTitle: companyProfile?.companyName || 'TheUnbound',
+    brandSubtitle: 'Official Supplier Dispatch & Ground Operations Booking Order',
+    documentTypeBadge: 'SUPPLIER BOOKING ORDER',
+    documentNumber: orderRef,
+    versionLabel: `v${activeVersion}`,
+    statusLabel,
+    bookingRef,
+    issueDate
+  });
+
+  if (snap.amendmentNotice) {
+    engine.drawAlertBanner(
+      `Amendment Notice (Version v${activeVersion})`,
+      snap.amendmentNotice,
+      'amber'
+    );
+  }
+
+  if (order.status === 'CANCELLED') {
+    engine.drawAlertBanner(
+      'Cancelled Booking Order',
+      order.cancellationReason || 'This Supplier Booking Order has been cancelled and should not be fulfilled.',
+      'amber'
+    );
+  }
+
+  // Supplier & Order Allocation Metadata
+  const allocationLabel = snap.supplierAllocationId
+    ? `${snap.allocationType} (${snap.supplierAllocationId})`
+    : snap.allocationType || 'NONE';
+
+  engine.drawSectionTitle('Supplier & Order Information', `${orderedItems.length} Service${orderedItems.length === 1 ? '' : 's'}`);
+  engine.drawKeyValueGrid(
+    [
+      { label: 'Supplier Partner', value: snap.supplierName || 'Pending Supplier Assignment', accent: true },
+      { label: 'Booking Order Ref', value: `${orderRef} (v${activeVersion})`, accent: true },
+      { label: 'Supplier Contact', value: snap.supplierContactPerson || '' },
+      { label: 'Supplier Email', value: snap.supplierEmail || '' },
+      { label: 'Supplier Phone', value: snap.supplierPhone || '' },
+      { label: 'Allocation Link', value: allocationLabel },
+      { label: 'Supplier Confirmation Ref', value: order.supplierConfirmationRef || 'Pending Confirmation' },
+      { label: 'Currency', value: fxBasisSummary ? `${currency} (FX: ${fxBasisSummary})` : currency }
+    ],
+    2
+  );
+
+  // Booking & Guest Context
+  const destLabel = order.destination || booking?.destination || snap.items[0]?.destination || '';
+  const travelDates =
+    order.travelStartDate && order.travelEndDate
+      ? `${formatReadableDate(order.travelStartDate)} to ${formatReadableDate(order.travelEndDate)}`
+      : order.travelStartDate
+      ? formatReadableDate(order.travelStartDate)
+      : booking?.travelStartDate
+      ? formatReadableDate(booking.travelStartDate)
+      : 'Dates Pending';
+
+  const adults = booking?.customer?.totalAdults ?? 0;
+  const children = booking?.customer?.totalChildren ?? 0;
+  const infants = booking?.customer?.totalInfants ?? 0;
+  const paxText =
+    adults + children + infants > 0
+      ? `${formatPassengerBreakdown(adults, children, infants)} (${adults + children + infants} Pax)`
+      : `${order.totalBookingPax || 0} Passenger(s)`;
+
+  engine.drawSectionTitle('Booking & Traveller Context');
+  engine.drawKeyValueGrid(
+    [
+      { label: 'Booking Reference', value: bookingRef },
+      { label: 'Lead Traveller', value: order.leadTravelerName || booking?.customer?.leadTravelerName || 'As Per Manifest' },
+      { label: 'Destination', value: destLabel || 'As Per Itinerary' },
+      { label: 'Travel Dates', value: travelDates },
+      { label: 'Passenger Summary', value: paxText },
+      { label: 'Issuing Desk Contact', value: [companyProfile?.email || 'business@theunbound.in', companyProfile?.phone].filter(Boolean).join('  |  ') }
+    ],
+    2
+  );
+
+  // Optional Order-Level Operational Summary (only if manually set on the Booking Order)
+  if (snap.quotationNarrativeOverview && snap.quotationNarrativeOverview.trim()) {
+    engine.drawSectionTitle('Order Operational Summary');
+    engine.drawParagraphBlock('Operations Dispatch Summary', snap.quotationNarrativeOverview, { highlight: true });
+  }
+
+  // Detailed Service Item Cards (grouped strictly by itinerary day & original within-day quotation sequence)
+  const dayGroups = groupItemsByItineraryDay(orderedItems, booking?.itineraryDays);
+  engine.drawSectionTitle('Booked Services & Operational Specifications', `${orderedItems.length} Activity Item(s)`);
+
+  let runningCardIdx = 0;
+  dayGroups.forEach((group, groupIdx) => {
+    engine.ensureSpace(22);
+    const dayBannerY = engine.cursorY;
+    engine.pdf.setFillColor(...(group.isUnassigned ? ([254, 243, 199] as const) : COLOR_OBSIDIAN));
+    engine.pdf.roundedRect(MARGIN_X, dayBannerY, CONTENT_W, 8.5, 1.4, 1.4, 'F');
+    engine.pdf.setFont('helvetica', 'bold');
+    engine.pdf.setFontSize(8.8);
+    engine.pdf.setTextColor(...(group.isUnassigned ? ([146, 64, 14] as const) : COLOR_WHITE));
+    const bannerMeta = [
+      group.date ? formatReadableDate(group.date) : '',
+      group.hubName || '',
+      group.theme || ''
+    ].filter(Boolean).join('  |  ');
+    const bannerLeft = bannerMeta ? `${group.label}  --  ${bannerMeta}` : group.label;
+    engine.pdf.text(sanitizePdfText(bannerLeft).slice(0, 86), MARGIN_X + 3.5, dayBannerY + 5.7);
+    engine.pdf.setFontSize(7.6);
+    engine.pdf.setTextColor(...(group.isUnassigned ? ([146, 64, 14] as const) : ([0, 198, 166] as const)));
+    engine.pdf.text(
+      `${group.items.length} Service${group.items.length === 1 ? '' : 's'}`,
+      PAGE_W - MARGIN_X - 3.5,
+      dayBannerY + 5.7,
+      { align: 'right' }
+    );
+    engine.recordBlock(dayBannerY, dayBannerY + 8.5, `BODayBanner:${groupIdx + 1}`);
+    engine.cursorY = dayBannerY + 10.5;
+
+    group.items.forEach((it: BookingOrderItem, withinIdx: number) => {
+      runningCardIdx += 1;
+      const idx = runningCardIdx - 1;
+      engine.ensureSpace(26);
+      const hdrY = engine.cursorY;
+
+      engine.pdf.setFillColor(...COLOR_SLATE_100);
+      engine.pdf.setDrawColor(...COLOR_TEAL);
+      engine.pdf.setLineWidth(0.3);
+      engine.pdf.roundedRect(MARGIN_X, hdrY, CONTENT_W, 10.5, 1.6, 1.6, 'FD');
+
+      const dayTag = it.dayNumber ? `Day ${it.dayNumber}` : '';
+      const itemTitle = dayTag
+        ? `${withinIdx + 1}. [${dayTag}] ${it.productName}`
+        : `${idx + 1}. ${it.productName}`;
+      engine.pdf.setFont('helvetica', 'bold');
+      engine.pdf.setFontSize(9.5);
+      engine.pdf.setTextColor(...COLOR_OBSIDIAN);
+      engine.pdf.text(sanitizePdfText(itemTitle).slice(0, 76), MARGIN_X + 3.5, hdrY + 5.2);
+
+      engine.pdf.setFont('helvetica', 'normal');
+      engine.pdf.setFontSize(7.4);
+      engine.pdf.setTextColor(...COLOR_SLATE_500);
+      const metaLine = [
+        dayTag ? (it.dayTheme ? `${dayTag}: ${it.dayTheme}` : dayTag) : '',
+        it.categoryLabel,
+        it.destination,
+        it.cityHub,
+        `ID: ${it.serviceItemId}`
+      ].filter(Boolean).join('  |  ');
+      engine.pdf.text(sanitizePdfText(metaLine), MARGIN_X + 3.5, hdrY + 9);
+
+      const netTag = it.isPendingSupplierCost
+        ? 'NETT: PENDING COST'
+        : `NETT: ${formatPdfMoney(it.totalNettPrice, it.currency || currency)}`;
+      engine.pdf.setFont('helvetica', 'bold');
+      engine.pdf.setFontSize(7.6);
+      engine.pdf.setTextColor(...COLOR_TEAL_DARK);
+      engine.pdf.text(sanitizePdfText(netTag), PAGE_W - MARGIN_X - 3.5, hdrY + 6.4, { align: 'right' });
+
+      engine.recordBlock(hdrY, hdrY + 10.5, `BOItemHeader:${idx + 1}`);
+      engine.cursorY = hdrY + 13;
+
+    const paxStr = `${formatPassengerBreakdown(it.adults, it.children, it.infants)} (${it.totalPax} Pax)`;
+    const itemGrid: { label: string; value: string; accent?: boolean }[] = [
+      { label: 'Itinerary Day', value: dayTag ? (it.dayTheme ? `${dayTag} -- ${it.dayTheme}` : dayTag) : '', accent: true },
+      { label: 'Service Date', value: it.serviceDate ? formatReadableDate(it.serviceDate) : 'Date Pending', accent: true },
+      { label: 'Service Time', value: it.serviceTime || 'To Be Confirmed', accent: true },
+      { label: 'Reporting Time', value: it.reportingTime || '' },
+      { label: 'Passengers', value: paxStr },
+      { label: 'Ticket Type / Tier', value: it.ticketTierName ? (it.ticketTierDescription ? `${it.ticketTierName} -- ${it.ticketTierDescription}` : it.ticketTierName) : '' },
+      { label: 'Selected Options', value: it.selectedOptionsSummary || '' },
+      { label: 'Vehicle Configuration', value: it.vehicleType ? `${it.vehicleType}${it.vehicleCategory ? ` (${it.vehicleCategory})` : ''}${it.vehicleCount ? ` x${it.vehicleCount}` : ''}${it.vehicleSeaterCapacity ? ` | ${it.vehicleSeaterCapacity} Seats` : ''}` : '' },
+      { label: 'Luggage Capacity', value: it.luggageCapacity || '' },
+      { label: 'Meeting Point', value: it.meetingPoint || '' },
+      { label: 'Pickup Location', value: it.pickupLocation || '' },
+      { label: 'Drop-off Location', value: it.dropoffLocation || '' },
+      { label: 'Venue / Address', value: it.address || '' },
+      { label: 'Supplier Confirmation Ref', value: it.supplierConfirmationRef || '' },
+      {
+        label: 'Supplier Nett Cost',
+        value: it.isPendingSupplierCost
+          ? 'Pending Supplier Cost'
+          : `${formatPdfMoney(it.individualNettPrice, it.currency || currency)} x ${it.quantity} = ${formatPdfMoney(it.totalNettPrice, it.currency || currency)}${
+              it.originalCurrency && it.originalCurrency !== (it.currency || currency) && typeof it.originalNettPrice === 'number'
+                ? ` (Orig: ${formatPdfMoney(it.originalNettPrice, it.originalCurrency)}${it.appliedFxRate ? ` @ ${it.appliedFxRate}` : ''})`
+                : ''
+            }`,
+        accent: true
+      }
+    ].filter(cell => cell.value && cell.value.trim().length > 0);
+
+    engine.drawKeyValueGrid(itemGrid, 3);
+
+    if (it.dayNarrativeOverview && it.dayNarrativeOverview.trim()) {
+      engine.drawParagraphBlock(
+        dayTag ? `${dayTag} Narrative & Overview` : 'Day-wise Narrative & Overview',
+        it.dayNarrativeOverview,
+        { highlight: true }
+      );
+    }
+    if (it.productDescription) {
+      engine.drawParagraphBlock('Activity Description', it.productDescription);
+    }
+    if (it.narrativeOverview && it.narrativeOverview !== it.productDescription && it.narrativeOverview !== it.dayNarrativeOverview) {
+      engine.drawParagraphBlock('Activity Narrative', it.narrativeOverview);
+    }
+    if (it.operationalOverview && it.operationalOverview !== it.productDescription && it.operationalOverview !== it.narrativeOverview && it.operationalOverview !== it.dayNarrativeOverview) {
+      engine.drawParagraphBlock('Operational Overview', it.operationalOverview);
+    }
+    if (it.inclusions && it.inclusions.length > 0) {
+      engine.drawBulletListBlock('Inclusions', it.inclusions, '+');
+    }
+    if (it.exclusions && it.exclusions.length > 0) {
+      engine.drawBulletListBlock('Exclusions', it.exclusions, '-');
+    }
+    if (it.operationalInstructions) {
+      engine.drawParagraphBlock('Operational Instructions', it.operationalInstructions, { highlight: true });
+    }
+    if (it.orderItemNotes) {
+      engine.drawParagraphBlock('Order Item Dispatch Notes', it.orderItemNotes);
+    }
+
+      engine.cursorY += 2;
+    });
+  });
+
+  // Supplier Commercial Nett Cost Table (ZERO selling prices / margins)
+  const drawNettTableHeader = () => {
+    engine.ensureSpace(16);
+    const thY = engine.cursorY;
+    engine.pdf.setFillColor(...COLOR_OBSIDIAN);
+    engine.pdf.rect(MARGIN_X, thY, CONTENT_W, 7.5, 'F');
+    engine.pdf.setTextColor(...COLOR_WHITE);
+    engine.pdf.setFont('helvetica', 'bold');
+    engine.pdf.setFontSize(7.5);
+    engine.pdf.text('#', MARGIN_X + 3, thY + 5);
+    engine.pdf.text('SERVICE ACTIVITY', MARGIN_X + 11, thY + 5);
+    engine.pdf.text('DATE', MARGIN_X + 94, thY + 5);
+    engine.pdf.text('UNIT NETT', MARGIN_X + 137, thY + 5, { align: 'right' });
+    engine.pdf.text('QTY', MARGIN_X + 150, thY + 5, { align: 'center' });
+    engine.pdf.text('TOTAL NETT', PAGE_W - MARGIN_X - 3, thY + 5, { align: 'right' });
+    engine.recordBlock(thY, thY + 7.5, 'BONettTableHeader');
+    engine.cursorY = thY + 7.5;
+  };
+
+  engine.drawSectionTitle('Supplier Commercial Schedule (Nett Cost Only)', currency);
+  drawNettTableHeader();
+
+  let runningScheduleIdx = 0;
+  dayGroups.forEach((group, groupIdx) => {
+    const pageBeforeDay = engine.getCurrentPage();
+    engine.ensureSpace(14);
+    if (engine.getCurrentPage() > pageBeforeDay) {
+      drawNettTableHeader();
+    }
+    const dayRowY = engine.cursorY;
+    engine.pdf.setFillColor(...(group.isUnassigned ? ([254, 243, 199] as const) : ([236, 253, 245] as const)));
+    engine.pdf.setDrawColor(...COLOR_SLATE_200);
+    engine.pdf.setLineWidth(0.2);
+    engine.pdf.rect(MARGIN_X, dayRowY, CONTENT_W, 6.5, 'FD');
+    engine.pdf.setFont('helvetica', 'bold');
+    engine.pdf.setFontSize(7.4);
+    engine.pdf.setTextColor(...(group.isUnassigned ? ([146, 64, 14] as const) : COLOR_TEAL_DARK));
+    const dayRowLabel = [group.label, group.date || '', group.hubName || ''].filter(Boolean).join('  |  ');
+    engine.pdf.text(sanitizePdfText(dayRowLabel).slice(0, 90), MARGIN_X + 3, dayRowY + 4.4);
+    engine.recordBlock(dayRowY, dayRowY + 6.5, `BONettDayRow:${groupIdx + 1}`);
+    engine.cursorY = dayRowY + 6.5;
+
+    group.items.forEach((it) => {
+      runningScheduleIdx += 1;
+      const idx = runningScheduleIdx - 1;
+      engine.pdf.setFont('helvetica', 'bold');
+      engine.pdf.setFontSize(8.0);
+      const nameLines: string[] = engine.pdf.splitTextToSize(sanitizePdfText(it.productName), 78);
+      const rowH = Math.max(7.5, nameLines.length * 4 + 3);
+      const pageBefore = engine.getCurrentPage();
+      engine.ensureSpace(rowH + 1);
+      if (engine.getCurrentPage() > pageBefore) {
+        drawNettTableHeader();
+      }
+      const ry = engine.cursorY;
+
+      engine.pdf.setFillColor(...(idx % 2 === 0 ? COLOR_WHITE : COLOR_SLATE_50));
+      engine.pdf.setDrawColor(...COLOR_SLATE_200);
+      engine.pdf.setLineWidth(0.2);
+      engine.pdf.rect(MARGIN_X, ry, CONTENT_W, rowH, 'FD');
+
+      engine.pdf.setTextColor(...COLOR_SLATE_500);
+      engine.pdf.setFont('helvetica', 'bold');
+      engine.pdf.text(String(idx + 1), MARGIN_X + 3, ry + 4.8);
+
+      engine.pdf.setTextColor(...COLOR_SLATE_900);
+      nameLines.forEach((ln, lIdx) => {
+        engine.pdf.text(ln, MARGIN_X + 11, ry + 4.8 + lIdx * 4);
+      });
+
+      engine.pdf.setFont('helvetica', 'normal');
+      engine.pdf.setTextColor(...COLOR_SLATE_700);
+      engine.pdf.text(sanitizePdfText(it.serviceDate || 'TBD').slice(0, 14), MARGIN_X + 94, ry + 4.8);
+
+      const unitStr = it.isPendingSupplierCost ? 'Pending Cost' : formatPdfMoney(it.individualNettPrice, it.currency || currency);
+      const totalStr = it.isPendingSupplierCost ? 'Pending Cost' : formatPdfMoney(it.totalNettPrice, it.currency || currency);
+      engine.pdf.text(sanitizePdfText(unitStr), MARGIN_X + 137, ry + 4.8, { align: 'right' });
+      engine.pdf.text(String(it.quantity), MARGIN_X + 150, ry + 4.8, { align: 'center' });
+      engine.pdf.setFont('helvetica', 'bold');
+      engine.pdf.text(sanitizePdfText(totalStr), PAGE_W - MARGIN_X - 3, ry + 4.8, { align: 'right' });
+
+      engine.recordBlock(ry, ry + rowH, `BONettRow:${idx + 1}`);
+      engine.cursorY = ry + rowH;
+    });
+  });
+
+  engine.cursorY += 4;
+
+  // Supplier Nett Total Highlight Box
+  const totalBoxH = snap.useConsolidatedPrice && snap.consolidatedNettPrice !== undefined ? 26 : 20;
+  engine.ensureSpace(totalBoxH + 8);
+  const tbY = engine.cursorY;
+  engine.pdf.setFillColor(...COLOR_OBSIDIAN);
+  engine.pdf.roundedRect(MARGIN_X, tbY, CONTENT_W, totalBoxH, 2.0, 2.0, 'F');
+
+  const totalLabel = snap.useConsolidatedPrice ? 'CONSOLIDATED SUPPLIER NETT TOTAL' : 'TOTAL SUPPLIER NETT COST';
+  const totalValueDisplay = snap.isPendingSupplierCost
+    ? 'Pending Supplier Cost'
+    : formatPdfMoney(
+        snap.useConsolidatedPrice && snap.consolidatedNettPrice !== undefined
+          ? snap.consolidatedNettPrice
+          : snap.totalNettPrice,
+        currency
+      );
+
+  engine.pdf.setTextColor(180, 224, 216);
+  engine.pdf.setFont('helvetica', 'bold');
+  engine.pdf.setFontSize(8.5);
+  engine.pdf.text(totalLabel, MARGIN_X + 6, tbY + 8.5);
+
+  engine.pdf.setTextColor(...COLOR_WHITE);
+  engine.pdf.setFont('helvetica', 'bold');
+  engine.pdf.setFontSize(14);
+  engine.pdf.text(sanitizePdfText(totalValueDisplay), PAGE_W - MARGIN_X - 6, tbY + 10.5, { align: 'right' });
+
+  engine.pdf.setTextColor(190, 210, 218);
+  engine.pdf.setFont('helvetica', 'normal');
+  engine.pdf.setFontSize(7.4);
+  engine.pdf.text(
+    snap.useConsolidatedPrice
+      ? `Linked Consolidated Allocation: ${snap.supplierAllocationId || orderRef}`
+      : 'Agreed Supplier Nett Rate Schedule (Confidential B2B Supplier Dispatch)',
+    MARGIN_X + 6,
+    tbY + 15
+  );
+
+  if (snap.useConsolidatedPrice && snap.consolidatedNettPrice !== undefined) {
+    engine.pdf.setTextColor(0, 198, 166);
+    engine.pdf.setFont('helvetica', 'bold');
+    engine.pdf.setFontSize(7.6);
+    engine.pdf.text(
+      `Consolidated Contract Amount: ${sanitizePdfText(formatPdfMoney(snap.consolidatedNettPrice, currency))}`,
+      MARGIN_X + 6,
+      tbY + 21.5
+    );
+  }
+
+  engine.recordBlock(tbY, tbY + totalBoxH, 'BOTotalNettBox');
+  engine.cursorY = tbY + totalBoxH + 5;
+
+  if (snap.specialOperationalNotes) {
+    engine.drawParagraphBlock('Special Operational Notes', snap.specialOperationalNotes);
+  }
+  if (snap.supplierTermsNotes) {
+    engine.drawParagraphBlock('Supplier Notes & Confirmation Instructions', snap.supplierTermsNotes);
+  }
+
+  const filename = `Booking_Order_${safeFileSegment(bookingRef)}_v${activeVersion}.pdf`;
+  return engine.buildResult(filename, `Supplier Booking Order v${activeVersion}`);
+}
+

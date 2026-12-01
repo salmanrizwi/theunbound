@@ -27,6 +27,8 @@ export interface GlobalConfiguratorRouterProps {
   portalOrigin?: 'BUYER' | 'B2B_AGENT' | 'B2B_QUOTE_BUILDER' | 'ADMIN_CMS' | 'CART';
   existingQuoteItemId?: string;
   initialTravelDate?: string;
+  initialDayNumber?: number;
+  calendarDays?: Array<{ dayNumber: number; dateString: string; dayOfWeek?: string; formattedDate?: string }>;
   initialAdults?: number;
   initialChildren?: number;
   initialInfants?: number;
@@ -62,6 +64,8 @@ export const GlobalConfiguratorRouter: React.FC<GlobalConfiguratorRouterProps> =
   portalOrigin = 'BUYER',
   existingQuoteItemId,
   initialTravelDate,
+  initialDayNumber,
+  calendarDays,
   initialAdults,
   initialChildren,
   initialInfants,
@@ -317,6 +321,7 @@ export const GlobalConfiguratorRouter: React.FC<GlobalConfiguratorRouterProps> =
     case 'SHINKANSEN':
     case 'RAIL': {
       const isQuoteItem = Boolean((itemOrProduct as QuoteItem).product);
+      const quoteItemObj = isQuoteItem ? (itemOrProduct as QuoteItem) : undefined;
       const product: Product = isQuoteItem ? (itemOrProduct as QuoteItem).product : (itemOrProduct as Product);
       const existingSnapshot = (itemOrProduct as QuoteItem).japanRailJourneySnapshot ||
         (itemOrProduct as any).metadata?.journeySnapshot ||
@@ -327,10 +332,13 @@ export const GlobalConfiguratorRouter: React.FC<GlobalConfiguratorRouterProps> =
           product={product}
           portalOrigin={portalOrigin}
           existingQuoteItemId={existingQuoteItemId || (isQuoteItem ? (itemOrProduct as QuoteItem).id : undefined)}
+          existingQuoteItem={quoteItemObj}
           existingJourneySnapshot={existingSnapshot}
           initialOriginStationId={(itemOrProduct as QuoteItem).railJourneyDetails?.originStationId || 'JP-ST-TOKYO'}
           initialDestinationStationId={(itemOrProduct as QuoteItem).railJourneyDetails?.destinationStationId || 'JP-ST-KYOTO'}
           initialTravelDate={initialTravelDate || (itemOrProduct as QuoteItem).travelDate}
+          initialDayNumber={initialDayNumber}
+          calendarDays={calendarDays}
           initialAdults={initialAdults}
           initialChildren={initialChildren}
           initialInfants={initialInfants}

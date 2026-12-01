@@ -23,7 +23,7 @@ import { Hotel, HotelRoomType, HotelRate, MealPlanCode, CurrencyCode, Product } 
 import { useAuth } from '../../context/AuthContext';
 import { useQuotation } from '../../context/QuotationContext';
 import { calculateHotelStayPrice, getMealPlanLabel, hotelToProduct } from '../../utils/hotelHelpers';
-import { formatCurrency, convertCurrency } from '../../services/pricingEngine';
+import { formatCurrency } from '../../services/pricingEngine';
 
 interface AddHotelToQuoteModalProps {
   hotel: Hotel | null;
@@ -116,14 +116,14 @@ export const AddHotelToQuoteModal: React.FC<AddHotelToQuoteModalProps> = ({
     id: 'std-rate',
     mealPlan: 'BB' as MealPlanCode,
     mealPlanName: 'Bed & Breakfast Included',
-    singleNetRate: hotel?.startingNetPrice || 400,
-    doubleNetRate: hotel?.startingNetPrice || 480,
-    tripleNetRate: (hotel?.startingNetPrice || 480) * 1.35,
-    extraBedRate: 90,
-    childRate: 45,
-    markupPercent: 15,
+    singleNetRate: hotel?.startingNetPrice || 0,
+    doubleNetRate: hotel?.startingNetPrice || 0,
+    tripleNetRate: (hotel?.startingNetPrice || 0) * 1.35,
+    extraBedRate: 0,
+    childRate: 0,
+    markupPercent: 20,
     taxPercent: 10,
-    feePercent: 2.5,
+    feePercent: 0,
     currency: hotel?.currency || 'USD',
     validityFrom: '2026-01-01',
     validityTo: '2026-12-31'
@@ -152,9 +152,10 @@ export const AddHotelToQuoteModal: React.FC<AddHotelToQuoteModalProps> = ({
       children,
       extraBeds,
       targetCurrency: currency,
-      agentClientMarkupPercent: 12
+      agentClientMarkupPercent: 12,
+      user
     });
-  }, [hotel, selectedRoom, activeRate, checkInDate, checkOutDate, nights, roomsCount, adults, children, extraBeds, currency]);
+  }, [hotel, selectedRoom, activeRate, checkInDate, checkOutDate, nights, roomsCount, adults, children, extraBeds, currency, user]);
 
   if (!isOpen || !hotel) return null;
 
@@ -175,6 +176,10 @@ export const AddHotelToQuoteModal: React.FC<AddHotelToQuoteModalProps> = ({
     }
     if (!selectedRoom) {
       setErrorMsg('Please select a room category.');
+      return;
+    }
+    if (!stayCalculation || !stayCalculation.isPriceAvailable || stayCalculation.finalTotalSellingPrice <= 0) {
+      setErrorMsg(stayCalculation?.priceUnavailableReason || 'Pricing unavailable for this room configuration.');
       return;
     }
     if (stayCalculation?.validityCheck && !stayCalculation.validityCheck.isValid) {
@@ -524,15 +529,10 @@ export const AddHotelToQuoteModal: React.FC<AddHotelToQuoteModalProps> = ({
                   adults: Math.min(2, Math.max(1, adults)),
                   children: 0,
                   extraBeds: 0,
-                  targetCurrency: currency
+                  targetCurrency: currency,
+                  user
                 });
-                const roomNightlySellingInCurrency = roomStayCalc.pricePerNightSelling > 0
-                  ? roomStayCalc.pricePerNightSelling
-                  : convertCurrency(
-                      (room as any).startingSellingRateUSD || (room.rates?.[0] as any)?.sellingRateUSD || 380,
-                      ((room as any).currency || room.rates?.[0]?.currency || hotel.currency || 'USD') as CurrencyCode,
-                      currency
-                    );
+                const hasRoomPrice = roomStayCalc.isPriceAvailable && roomStayCalc.pricePerNightSelling > 0;
                 return (
                   <div
                     key={room.id}
@@ -570,9 +570,13 @@ export const AddHotelToQuoteModal: React.FC<AddHotelToQuoteModalProps> = ({
                     </div>
 
                     <div className="text-right pl-6 sm:pl-0 shrink-0">
-                      <div className="text-xs font-black font-mono text-slate-900">
-                        {formatCurrency(roomNightlySellingInCurrency, currency)} <span className="text-[10px] font-normal text-slate-500">/ night</span>
-                      </div>
+                      {hasRoomPrice ? (
+                        <div className="text-xs font-black font-mono text-slate-900">
+                          {formatCurrency(roomStayCalc.pricePerNightSelling, currency)} <span className="text-[10px] font-normal text-slate-500">/ night</span>
+                        </div>
+                      ) : (
+                        <div className="text-xs font-bold text-amber-700">Price unavailable</div>
+                      )}
                       <span className="text-[10px] text-emerald-600 font-bold">
                         Guaranteed Tariff
                       </span>
@@ -687,27 +691,33 @@ export const AddHotelToQuoteModal: React.FC<AddHotelToQuoteModalProps> = ({
                 </span>
               </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <div className="bg-slate-800/80 p-2.5 rounded-xl border border-slate-700">
-                  <span className="text-[10px] text-slate-400 block">Per Night Selling Rate</span>
-                  <span className="text-sm font-bold text-slate-200 font-mono">
-                    {formatCurrency(stayCalculation.pricePerNightSelling, currency)}
-                  </span>
-                  <span className="text-[9px] text-slate-400 block mt-0.5">
-                    {selectedRoom?.name || 'Standard Room'} • {activeRate.mealPlanName || 'Breakfast Included'}
-                  </span>
-                </div>
+              {stayCalculation.isPriceAvailable ? (
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div className="bg-slate-800/80 p-2.5 rounded-xl border border-slate-700">
+                    <span className="text-[10px] text-slate-400 block">Per Night Selling Rate</span>
+                    <span className="text-sm font-bold text-slate-200 font-mono">
+                      {formatCurrency(stayCalculation.pricePerNightSelling, currency)}
+                    </span>
+                    <span className="text-[9px] text-slate-400 block mt-0.5">
+                      {selectedRoom?.name || 'Standard Room'} • {activeRate.mealPlanName || 'Breakfast Included'}
+                    </span>
+                  </div>
 
-                <div className="bg-amber-950/60 p-2.5 rounded-xl border border-amber-600/40">
-                  <span className="text-[10px] text-amber-300 font-bold block">Final Selling Price</span>
-                  <span className="text-lg font-black text-amber-400 font-mono">
-                    {formatCurrency(stayCalculation.finalTotalSellingPrice, currency)}
-                  </span>
-                  <span className="text-[9px] text-amber-300/80 block">
-                    ✓ Total Stay • All Taxes & Surcharges Included
-                  </span>
+                  <div className="bg-amber-950/60 p-2.5 rounded-xl border border-amber-600/40">
+                    <span className="text-[10px] text-amber-300 font-bold block">Final Selling Price</span>
+                    <span className="text-lg font-black text-amber-400 font-mono">
+                      {formatCurrency(stayCalculation.finalTotalSellingPrice, currency)}
+                    </span>
+                    <span className="text-[9px] text-amber-300/80 block">
+                      ✓ Total Stay • All Taxes & Surcharges Included
+                    </span>
+                  </div>
                 </div>
-              </div>
+              ) : (
+                <div className="bg-amber-950/50 border border-amber-500/40 rounded-xl p-3 text-xs text-amber-200 font-semibold">
+                  {stayCalculation.priceUnavailableReason || 'Pricing unavailable for this stay configuration.'}
+                </div>
+              )}
             </div>
           )}
         </div>

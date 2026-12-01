@@ -69,6 +69,22 @@ export function parseRoute(pathString?: string): ParsedRoute {
       } else if (second === 'visaservices' || second === 'visaservice') {
         subTab = 'visas-ancillary';
         param = 'visa_services';
+      } else if (second === 'operationalassets' || second === 'operationalmasterinventory') {
+        subTab = 'products';
+        const third = (rawSegments[2] || '').toLowerCase().replace(/[-_]/g, '');
+        if (third === 'vehicles' || third === 'vehicle' || third === 'mastervehicles') param = 'operational_assets_vehicles';
+        else if (third === 'yachts' || third === 'yacht' || third === 'masteryachts') param = 'operational_assets_yachts';
+        else if (third === 'ferries' || third === 'ferry' || third === 'vessels' || third === 'ferriesvessels' || third === 'masterferries') param = 'operational_assets_ferries';
+        else param = 'operational_assets';
+      } else if (second === 'vehicles' || second === 'vehicle' || second === 'mastervehicles') {
+        subTab = 'products';
+        param = 'operational_assets_vehicles';
+      } else if (second === 'yachts' || second === 'yacht' || second === 'masteryachts') {
+        subTab = 'products';
+        param = 'operational_assets_yachts';
+      } else if (second === 'ferries' || second === 'ferry' || second === 'vessels' || second === 'ferriesvessels' || second === 'masterferries') {
+        subTab = 'products';
+        param = 'operational_assets_ferries';
       }
     }
 
@@ -86,6 +102,38 @@ export function parseRoute(pathString?: string): ParsedRoute {
     } else if (firstClean === 'visasancillary' || firstClean === 'visaancillary' || firstClean === 'visasancillaries' || firstClean === 'visaancillaries' || firstClean === 'visaancillaryservices' || firstClean === 'visasancillaryservices' || firstClean === 'visaservices' || firstClean === 'visaservice' || firstClean === 'visa' || firstClean === 'visas' || firstClean === 'ancillary' || firstClean === 'ancillaries') {
       subTab = 'visas-ancillary';
       if (!param) param = 'visa_services';
+    } else if (firstClean === 'operationalassets' || firstClean === 'operationalmasterinventory') {
+      subTab = 'products';
+      const second = (rawSegments[1] || '').toLowerCase().replace(/[-_]/g, '');
+      if (second === 'vehicles' || second === 'vehicle' || second === 'mastervehicles') param = 'operational_assets_vehicles';
+      else if (second === 'yachts' || second === 'yacht' || second === 'masteryachts') param = 'operational_assets_yachts';
+      else if (second === 'ferries' || second === 'ferry' || second === 'vessels' || second === 'ferriesvessels' || second === 'masterferries') param = 'operational_assets_ferries';
+      else param = 'operational_assets';
+    } else if (firstClean === 'vehicles' || firstClean === 'vehicle' || firstClean === 'mastervehicles') {
+      subTab = 'products';
+      param = 'operational_assets_vehicles';
+    } else if (firstClean === 'yachts' || firstClean === 'yacht' || firstClean === 'masteryachts') {
+      subTab = 'products';
+      param = 'operational_assets_yachts';
+    } else if (firstClean === 'ferries' || firstClean === 'ferry' || firstClean === 'vessels' || firstClean === 'ferriesvessels' || firstClean === 'masterferries') {
+      subTab = 'products';
+      param = 'operational_assets_ferries';
+    } else if (firstClean === 'products' || firstClean === 'product' || firstClean === 'productmanagement') {
+      subTab = 'products';
+      const second = (rawSegments[1] || '').toLowerCase().replace(/[-_]/g, '');
+      const third = (rawSegments[2] || '').toLowerCase().replace(/[-_]/g, '');
+      if (second === 'operationalassets' || second === 'operationalmasterinventory') {
+        if (third === 'vehicles' || third === 'vehicle' || third === 'mastervehicles') param = 'operational_assets_vehicles';
+        else if (third === 'yachts' || third === 'yacht' || third === 'masteryachts') param = 'operational_assets_yachts';
+        else if (third === 'ferries' || third === 'ferry' || third === 'vessels' || third === 'ferriesvessels' || third === 'masterferries') param = 'operational_assets_ferries';
+        else param = 'operational_assets';
+      } else if (second === 'vehicles' || second === 'vehicle' || second === 'mastervehicles') {
+        param = 'operational_assets_vehicles';
+      } else if (second === 'yachts' || second === 'yacht' || second === 'masteryachts') {
+        param = 'operational_assets_yachts';
+      } else if (second === 'ferries' || second === 'ferry' || second === 'vessels' || second === 'ferriesvessels' || second === 'masterferries') {
+        param = 'operational_assets_ferries';
+      }
     }
 
     // Normalize param format (underscores for subTab matching)
@@ -99,6 +147,14 @@ export function parseRoute(pathString?: string): ParsedRoute {
         param = 'visa_services';
       } else if (pClean === 'visaservices' || pClean === 'visaservice' || pClean === 'visas' || pClean === 'visa') {
         param = 'visa_services';
+      } else if (pClean === 'operationalassets') {
+        param = 'operational_assets';
+      } else if (pClean === 'operationalassetsvehicles' || pClean === 'vehicles' || pClean === 'vehicle' || pClean === 'mastervehicles') {
+        param = 'operational_assets_vehicles';
+      } else if (pClean === 'operationalassetsyachts' || pClean === 'yachts' || pClean === 'yacht' || pClean === 'masteryachts') {
+        param = 'operational_assets_yachts';
+      } else if (pClean === 'operationalassetsferries' || pClean === 'ferries' || pClean === 'ferry' || pClean === 'masterferries') {
+        param = 'operational_assets_ferries';
       }
     }
 

@@ -21,8 +21,9 @@ import {
   Sparkles
 } from 'lucide-react';
 import { Hotel, Destination } from '../../types';
+import { useAuth } from '../../context/AuthContext';
 import { useQuotation } from '../../context/QuotationContext';
-import { formatCurrency, convertCurrency } from '../../services/pricingEngine';
+import { formatCurrency } from '../../services/pricingEngine';
 import { calculateHotelStayPrice } from '../../utils/hotelHelpers';
 import { canonicalImageService } from '../../services/imageService';
 import { getOptimizedImageUrl } from '../../utils/imageUtils';
@@ -51,6 +52,7 @@ export const B2BHotelsCatalogView: React.FC<B2BHotelsCatalogViewProps> = ({
   onOpenCreateQuote,
   onViewHotelDetails
 }) => {
+  const { user } = useAuth();
   const { items, cartItems, removeFromCart, currency, setIsQuoteDrawerOpen } = useQuotation();
   const db = AppDatabase.getInstance();
   const [dbTick, setDbTick] = useState(0);
@@ -64,6 +66,9 @@ export const B2BHotelsCatalogView: React.FC<B2BHotelsCatalogViewProps> = ({
       'destinations',
       'city_hubs',
       'regions',
+      'companies',
+      'system_users',
+      'currency_pairs',
       'surcharge_masters',
       'surcharge_product_mappings',
       'inventory_tombstones'
@@ -657,16 +662,13 @@ export const B2BHotelsCatalogView: React.FC<B2BHotelsCatalogViewProps> = ({
                   adults: adults,
                   children: children,
                   extraBeds: 0,
-                  targetCurrency: currency
+                  targetCurrency: currency,
+                  user
                 });
 
-                const convertedNightlySellingPrice = stayCalc.pricePerNightSelling > 0
-                  ? stayCalc.pricePerNightSelling
-                  : convertCurrency(hotel.startingSellingPrice || 380, (hotel.currency || 'USD') as any, currency);
-
-                const totalStaySellingPrice = stayCalc.totalSellingPrice > 0
-                  ? stayCalc.totalSellingPrice
-                  : convertedNightlySellingPrice * calculatedNights * roomsCount;
+                const hasHotelPrice = stayCalc.isPriceAvailable && stayCalc.finalTotalSellingPrice > 0;
+                const convertedNightlySellingPrice = stayCalc.pricePerNightSelling;
+                const totalStaySellingPrice = stayCalc.finalTotalSellingPrice;
 
                 return (
                   <div
@@ -734,14 +736,18 @@ export const B2BHotelsCatalogView: React.FC<B2BHotelsCatalogViewProps> = ({
                           <span className="text-[10px] text-slate-400 block font-bold uppercase tracking-wider">
                             Stay Total ({calculatedNights} Nights)
                           </span>
-                          <div className="flex items-baseline space-x-1">
-                            <span className="text-base font-black text-slate-900 font-mono">
-                              {formatCurrency(totalStaySellingPrice, currency)}
-                            </span>
-                            <span className="text-[10px] text-slate-400">
-                              ({formatCurrency(convertedNightlySellingPrice, currency)}/night)
-                            </span>
-                          </div>
+                          {hasHotelPrice ? (
+                            <div className="flex items-baseline space-x-1">
+                              <span className="text-base font-black text-slate-900 font-mono">
+                                {formatCurrency(totalStaySellingPrice, currency)}
+                              </span>
+                              <span className="text-[10px] text-slate-400">
+                                ({formatCurrency(convertedNightlySellingPrice, currency)}/night)
+                              </span>
+                            </div>
+                          ) : (
+                            <span className="text-xs font-bold text-amber-700">Price unavailable</span>
+                          )}
                         </div>
                         <span className="text-[10px] font-bold text-emerald-600 bg-emerald-50 px-2 py-0.5 rounded">
                           Direct Allotment

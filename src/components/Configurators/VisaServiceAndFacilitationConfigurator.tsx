@@ -38,13 +38,15 @@ import {
   VisaInclusionExclusionEntry,
   QuoteVisaSnapshot,
   RequirementCategory,
+  User,
   VisaProduct as MasterVisaProduct
 } from '../../types';
 import { VisaProduct as B2BVisaProduct } from '../B2BAgentPortal/B2BVisaView';
 import { useAuth } from '../../context/AuthContext';
 import { useQuotation } from '../../context/QuotationContext';
-import { formatCurrency, convertCurrency, evaluateInventoryValidity, evaluateApplicableSurcharges } from '../../services/pricingEngine';
+import { formatCurrency, convertCurrency, evaluateInventoryValidity, evaluateApplicableSurcharges, calculateVisaPriceForAgent } from '../../services/pricingEngine';
 import { AppDatabase } from '../../services/db';
+import { canUserViewInternalCostBreakdown } from '../../services/permissionEngine';
 import { 
   createDefaultRequirementsForVisa, 
   filterApplicableRequirements,
@@ -72,9 +74,25 @@ export interface VisaConfiguratorProps {
   onSuccess?: (configuredItem: any, details?: any) => void;
 }
 
-export const visaProductToProduct = (visa: VisaProduct): Product => {
+export const visaProductToProduct = (visa: VisaProduct, user?: User | null): Product => {
   const v = visa as any;
   const authoritativeSelling = getAuthoritativeVisaUnitSellingPrice(v);
+  const agencyPricing = user
+    ? AppDatabase.getInstance().resolveAgencyPricingSettings({
+        companyId: user.companyId,
+        agencyName: user.agencyName || user.companyName,
+        userId: user.id,
+        user
+      })
+    : null;
+  const embassyFee = typeof v.embassyFee === 'number' ? v.embassyFee : (typeof v.embassyFeeUSD === 'number' ? v.embassyFeeUSD : 0);
+  const serviceFee = typeof v.serviceFee === 'number' ? v.serviceFee : (typeof v.wholesaleNetUSD === 'number' ? v.wholesaleNetUSD : 0);
+  const baseNetNative = typeof v.pricing?.nettPrice === 'number' ? Number(v.pricing.nettPrice) : (embassyFee + serviceFee);
+  const useAgentLevelMargin = Boolean(user && agencyPricing && agencyPricing.productLevelMarginEnabled === false);
+  const effectiveBaseForCart = useAgentLevelMargin && baseNetNative > 0 ? baseNetNative : authoritativeSelling;
+  const effectiveStartingSelling = useAgentLevelMargin && user
+    ? calculateVisaPriceForAgent(v, user, (v.currency || 'USD') as CurrencyCode).unitSellingPrice
+    : authoritativeSelling;
   const validity = v.validityDays ? `${v.validityDays} Days` : (v.validity || '30 Days');
   const stayDuration = v.stayDurationDays ? `${v.stayDurationDays} Days` : (v.stayDuration || '15 Days');
   const activeInclusions = getActiveOrderedVisaEntries(v.inclusions).map(formatVisaEntryText);
@@ -99,15 +117,17 @@ export const visaProductToProduct = (visa: VisaProduct): Product => {
     duration: `${v.processingTimeDays || 5} Days`,
     operatingDays: ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday'],
     operatingHours: '09:00 - 18:00',
-    adultNetPrice: authoritativeSelling,
-    childNetPrice: authoritativeSelling,
+    adultNetPrice: effectiveBaseForCart,
+    childNetPrice: effectiveBaseForCart,
     infantNetPrice: 0,
     currency: v.currency || 'USD',
     defaultMarkupPercent: 0,
-    taxPercent: 0,
+    b2bAgentMarkupPercent: 0,
+    taxPercent: useAgentLevelMargin && typeof v.pricing?.taxValue === 'number' ? Number(v.pricing.taxValue) : (v.taxPercent ?? 0),
     commissionPercent: 0,
-    serviceFeeFixed: 0,
-    sellingPriceStartingFrom: authoritativeSelling,
+    serviceFeeFixed: useAgentLevelMargin && v.pricing?.serviceChargeType === 'FIXED' ? (Number(v.pricing.serviceChargeValue) || 0) : 0,
+    serviceFeePercent: useAgentLevelMargin && v.pricing?.serviceChargeType === 'PERCENTAGE' ? (Number(v.pricing.serviceChargeValue) || 0) : 0,
+    sellingPriceStartingFrom: effectiveStartingSelling,
     season: 'All Year',
     validityFrom: v.validity?.validFrom || v.validityFrom || '2026-01-01',
     validityTo: v.validity?.validTo || v.validityTo || '2027-12-31',
@@ -290,53 +310,46 @@ export const VisaServiceAndFacilitationConfigurator: React.FC<VisaConfiguratorPr
   if (!isOpen || !selectedVisa) return null;
 
   const totalApplicants = adultApplicants + childApplicants + infantApplicants;
-
-  // Pricing Architecture - strictly authoritative from master production inventory (no arbitrary assistance/facilitation fees)
-  const embassyFeeUSD = typeof selectedVisa.embassyFee === 'number' ? selectedVisa.embassyFee : ((selectedVisa as any).embassyFeeUSD || 0);
-  const serviceFeeUSD = typeof selectedVisa.serviceFee === 'number' ? selectedVisa.serviceFee : ((selectedVisa as any).wholesaleNetUSD || 0);
-  const baseRatePerApplicantUSD = getAuthoritativeVisaUnitSellingPrice(selectedVisa);
-
-  const hasValidPrice = baseRatePerApplicantUSD > 0;
-  const totalRatePerApplicantUSD = baseRatePerApplicantUSD;
-  const basePartyTotalSellingUSD = baseRatePerApplicantUSD * totalApplicants;
-
+  const canViewInternalCosts = canUserViewInternalCostBreakdown(user);
   const visaSourceCurrency = (selectedVisa.currency || 'USD') as CurrencyCode;
-  const validityCheck = evaluateInventoryValidity(selectedVisa, travelDate);
-  const surchargeEval = evaluateApplicableSurcharges({
-    surcharges: (selectedVisa as any).surcharges,
-    productId: selectedVisa.id,
-    productName: `${selectedVisa.country} ${selectedVisa.visaType}`,
-    category: 'Visa & Ancillary Services',
-    productType: 'Visa Services',
-    destinationId: selectedVisa.destinationId,
-    destinationName: selectedVisa.destinationName || selectedVisa.country,
-    country: selectedVisa.country,
-    serviceDate: travelDate,
-    baseNativeAmount: basePartyTotalSellingUSD,
-    nativeCurrency: visaSourceCurrency,
-    targetCurrency: visaSourceCurrency,
+
+  // Authoritative Central Visa Pricing Engine (enforces agency margin exclusivity + FX validation)
+  const visaAgentPricing = calculateVisaPriceForAgent(selectedVisa, user, currency, {
     adults: Math.max(1, adultApplicants),
     children: childApplicants,
     infants: infantApplicants,
-    quantity: 1,
-    defaultApplicationBasis: 'PER_PERSON'
+    travelDate
+  });
+  const visaNativePricing = calculateVisaPriceForAgent(selectedVisa, user, visaSourceCurrency, {
+    adults: Math.max(1, adultApplicants),
+    children: childApplicants,
+    infants: infantApplicants,
+    travelDate
   });
 
-  const partyTotalSellingUSD = basePartyTotalSellingUSD + surchargeEval.totalSurchargeNative;
+  const embassyFeeUSD = typeof selectedVisa.embassyFee === 'number' ? selectedVisa.embassyFee : ((selectedVisa as any).embassyFeeUSD || 0);
+  const serviceFeeUSD = typeof selectedVisa.serviceFee === 'number' ? selectedVisa.serviceFee : ((selectedVisa as any).wholesaleNetUSD || 0);
+  const totalRatePerApplicantNative = visaNativePricing.unitSellingPrice;
+  const partyTotalSellingNative = visaNativePricing.totalSellingPrice;
+  const hasValidPrice = visaAgentPricing.isPriceAvailable && visaAgentPricing.unitSellingPrice > 0;
 
-  // Commercial Net calculations for Admin & Team Member
+  const validityCheck = evaluateInventoryValidity(selectedVisa, travelDate);
+
+  // Commercial Net calculations strictly for Admin & Finance-authorized Team Member
   const totalNetPerApplicantUSD = typeof (selectedVisa as any).pricing?.nettPrice === 'number'
     ? (selectedVisa as any).pricing.nettPrice
     : (embassyFeeUSD + serviceFeeUSD);
-  const partyTotalNetUSD = totalNetPerApplicantUSD * totalApplicants;
-  const partyGrossProfitUSD = partyTotalSellingUSD - partyTotalNetUSD;
-  const profitMarginPercent = partyTotalSellingUSD > 0 ? Math.round((partyGrossProfitUSD / partyTotalSellingUSD) * 100) : 0;
+  const partyTotalNetUSD = canViewInternalCosts ? totalNetPerApplicantUSD * totalApplicants : 0;
+  const partyGrossProfitUSD = canViewInternalCosts ? partyTotalSellingNative - partyTotalNetUSD : 0;
+  const profitMarginPercent = canViewInternalCosts && partyTotalSellingNative > 0
+    ? Math.round((partyGrossProfitUSD / partyTotalSellingNative) * 100)
+    : 0;
 
-  // Currency Conversions
-  const convertedSellingRate = convertCurrency(totalRatePerApplicantUSD, visaSourceCurrency, currency);
-  const convertedTotalPartySelling = convertCurrency(partyTotalSellingUSD, visaSourceCurrency, currency);
-  const convertedTotalNet = convertCurrency(partyTotalNetUSD, visaSourceCurrency, currency);
-  const convertedProfit = convertCurrency(partyGrossProfitUSD, visaSourceCurrency, currency);
+  // Currency Conversions (converted via central FX engine inside calculateVisaPriceForAgent)
+  const convertedSellingRate = visaAgentPricing.unitSellingPrice;
+  const convertedTotalPartySelling = visaAgentPricing.totalSellingPrice;
+  const convertedTotalNet = canViewInternalCosts ? convertCurrency(partyTotalNetUSD, visaSourceCurrency, currency) : 0;
+  const convertedProfit = canViewInternalCosts ? convertCurrency(partyGrossProfitUSD, visaSourceCurrency, currency) : 0;
 
   // Confirm and save configured visa into Quote / Cart
   const handleConfirm = () => {
@@ -346,7 +359,7 @@ export const VisaServiceAndFacilitationConfigurator: React.FC<VisaConfiguratorPr
     }
 
     if (!hasValidPrice) {
-      setErrorMsg('Price unavailable for this service. Valid consular pricing must be established in master inventory.');
+      setErrorMsg(visaAgentPricing.priceUnavailableReason || 'Price unavailable for this service. Valid consular pricing must be established in master inventory.');
       return;
     }
 
@@ -355,12 +368,8 @@ export const VisaServiceAndFacilitationConfigurator: React.FC<VisaConfiguratorPr
       return;
     }
 
-    const prod = visaProductToProduct(selectedVisa);
-    // Enrich with dynamic calculated selling rate (defaultMarkupPercent is 0 on visa product)
-    prod.sellingPriceStartingFrom = totalRatePerApplicantUSD;
-    prod.adultNetPrice = totalRatePerApplicantUSD;
-    prod.childNetPrice = totalRatePerApplicantUSD;
-    prod.infantNetPrice = infantApplicants > 0 ? totalRatePerApplicantUSD : 0;
+    const prod = visaProductToProduct(selectedVisa, user);
+    prod.infantNetPrice = infantApplicants > 0 ? prod.adultNetPrice : 0;
 
     // Build immutable snapshot with Admin-configured Inclusions & Exclusions
     const visaSnapshot: QuoteVisaSnapshot = {
@@ -376,10 +385,10 @@ export const VisaServiceAndFacilitationConfigurator: React.FC<VisaConfiguratorPr
       masterUpdatedAt: (selectedVisa as any).updatedAt || (selectedVisa as any).createdAt,
       applicableChecklist: dynamicChecklist,
       pricing: {
-        embassyFee: embassyFeeUSD,
-        serviceFee: serviceFeeUSD,
+        embassyFee: canViewInternalCosts ? embassyFeeUSD : 0,
+        serviceFee: canViewInternalCosts ? serviceFeeUSD : 0,
         assistanceFee: 0,
-        totalSellingPrice: totalRatePerApplicantUSD
+        totalSellingPrice: totalRatePerApplicantNative
       },
       currency: visaSourceCurrency,
       requirementVersion: selectedVisa.requirementVersion || 1,
@@ -393,7 +402,7 @@ export const VisaServiceAndFacilitationConfigurator: React.FC<VisaConfiguratorPr
       notes.trim() ? `Remarks: ${notes.trim()}` : null
     ].filter(Boolean).join(' | ');
 
-    const fullConfigurationPayload = {
+    const fullConfigurationPayload: any = {
       ...visaSnapshot,
       travellerName: applicantName,
       passportNationality,
@@ -407,12 +416,16 @@ export const VisaServiceAndFacilitationConfigurator: React.FC<VisaConfiguratorPr
       children: childApplicants,
       infants: infantApplicants,
       notes: notes.trim(),
-      commercialSnapshot: {
-        totalNetUSD: partyTotalNetUSD,
-        totalSellingUSD: partyTotalSellingUSD,
-        grossProfitUSD: partyGrossProfitUSD,
-        marginPercent: profitMarginPercent
-      }
+      ...(canViewInternalCosts
+        ? {
+            commercialSnapshot: {
+              totalNetUSD: partyTotalNetUSD,
+              totalSellingUSD: partyTotalSellingNative,
+              grossProfitUSD: partyGrossProfitUSD,
+              marginPercent: profitMarginPercent
+            }
+          }
+        : {})
     };
 
     if (portalOrigin === 'ADMIN_CMS') {

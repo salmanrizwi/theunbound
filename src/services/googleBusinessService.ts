@@ -245,11 +245,13 @@ export class GoogleBusinessService {
     const endpoint = 'https://mybusinessaccountmanagement.googleapis.com/v1/accounts';
     
     try {
-      const res = await fetch(endpoint, {
+      const { fetchWithTimeout } = await import('../utils/networkTimeout');
+      const res = await fetchWithTimeout(endpoint, {
         headers: {
           'Authorization': `Bearer ${token}`,
           'Content-Type': 'application/json'
-        }
+        },
+        timeoutMs: 10000
       });
 
       if (!res.ok) {
@@ -292,11 +294,13 @@ export class GoogleBusinessService {
     const endpoint = `https://mybusinessbusinessinformation.googleapis.com/v1/${cleanAcc}/locations?readMask=name,title,storefrontAddress,websiteUri,phoneNumbers,metadata`;
 
     try {
-      const res = await fetch(endpoint, {
+      const { fetchWithTimeout } = await import('../utils/networkTimeout');
+      const res = await fetchWithTimeout(endpoint, {
         headers: {
           'Authorization': `Bearer ${token}`,
           'Content-Type': 'application/json'
-        }
+        },
+        timeoutMs: 10000
       });
 
       if (!res.ok) {
@@ -409,11 +413,13 @@ export class GoogleBusinessService {
         url.searchParams.set('pageToken', pageToken);
       }
 
-      const res = await fetch(url.toString(), {
+      const { fetchWithTimeout } = await import('../utils/networkTimeout');
+      const res = await fetchWithTimeout(url.toString(), {
         headers: {
           'Authorization': `Bearer ${token}`,
           'Content-Type': 'application/json'
-        }
+        },
+        timeoutMs: 10000
       });
 
       if (!res.ok) {
@@ -619,13 +625,15 @@ export class GoogleBusinessService {
 
     try {
       // 1. Try New Places API
+      const { fetchWithTimeout } = await import('../utils/networkTimeout');
       const newPlacesUrl = `https://places.googleapis.com/v1/places/${encodeURIComponent(targetPlaceId)}?fields=id,displayName,rating,userRatingCount,reviews,formattedAddress&key=${encodeURIComponent(apiKey)}`;
-      const res = await fetch(newPlacesUrl, {
+      const res = await fetchWithTimeout(newPlacesUrl, {
         headers: {
           'Content-Type': 'application/json',
           'X-Goog-Api-Key': apiKey,
           'X-Goog-FieldMask': 'id,displayName,rating,userRatingCount,reviews,formattedAddress'
-        }
+        },
+        timeoutMs: 10000
       });
 
       if (res.ok) {
@@ -640,7 +648,7 @@ export class GoogleBusinessService {
 
       // 2. Fallback to Legacy Places API
       const legacyUrl = `https://maps.googleapis.com/maps/api/place/details/json?place_id=${encodeURIComponent(targetPlaceId)}&fields=name,rating,reviews,user_ratings_total,formatted_address&key=${encodeURIComponent(apiKey)}`;
-      const legRes = await fetch(legacyUrl);
+      const legRes = await fetchWithTimeout(legacyUrl, { timeoutMs: 10000 });
       if (!legRes.ok) {
         const errTxt = await legRes.text();
         throw this.buildError(legRes.status, 'PLACES_API_ERROR', 'Google Places API request failed.', errTxt);

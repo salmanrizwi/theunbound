@@ -1603,7 +1603,7 @@ export const UserApprovalAccessManager: React.FC<UserApprovalAccessManagerProps>
       )}
 
       {/* Authorised CMS Admin Add-to-Specific-Agent-Cart Modal */}
-      {canManageAgentCarts && (
+      {canManageAgentCarts && isAgentCartModalOpen && (
         <AdminAgentCartModal
           isOpen={isAgentCartModalOpen}
           onClose={() => {

@@ -57,6 +57,7 @@ import {
 } from 'lucide-react';
 import { useQuotation } from '../../context/QuotationContext';
 import { isRailQuoteItem, isRailProduct } from '../../services/rail/JapanRailJourneyDataService';
+import { resolveQuoteItemDayNumber } from '../../utils/quoteDayResolution';
 import { getInventoryDisplayName, getInventoryConfigurationSummary } from '../../utils/inventoryDisplayHelpers';
 import { 
   QuoteItem, 
@@ -3259,19 +3260,20 @@ const StepByStepQuotationWorkspaceBase: React.FC<StepByStepQuotationWorkspacePro
 
   const [selectedHubFilter, setSelectedHubFilter] = useState<string>('ALL');
 
-  const itemsByDateMap = useMemo(() => {
-    const map = new Map<string, QuoteItem[]>();
+  const itemsByDayNumberMap = useMemo(() => {
+    const map = new Map<number, QuoteItem[]>();
     for (const it of items) {
-      if (!it.travelDate) continue;
-      const bucket = map.get(it.travelDate);
+      const dayNum = resolveQuoteItemDayNumber(it, calendarDays);
+      if (!dayNum) continue;
+      const bucket = map.get(dayNum);
       if (bucket) {
         bucket.push(it);
       } else {
-        map.set(it.travelDate, [it]);
+        map.set(dayNum, [it]);
       }
     }
     return map;
-  }, [items]);
+  }, [items, calendarDays]);
 
   const visaItemIdSet = useMemo(() => new Set(visaItems.map(v => v.id)), [visaItems]);
   const addonItemIdSet = useMemo(() => new Set(addonItems.map(a => a.id)), [addonItems]);
@@ -3327,8 +3329,8 @@ const StepByStepQuotationWorkspaceBase: React.FC<StepByStepQuotationWorkspacePro
         }
       }
 
-      const dateItems = itemsByDateMap.get(calDay.dateString) || [];
-      const dayItems = dateItems.filter(it => {
+      const rawDayItems = itemsByDayNumberMap.get(calDay.dayNumber) || [];
+      const dayItems = rawDayItems.filter(it => {
         if (quotationScope === 'LAND_ONLY' && isHotelQuoteItem(it)) return false;
         if (isHotelQuoteItem(it) && shouldExcludeHotelItemByNoAccommodation(it, sortedHubs, quotationScope === 'LAND_ONLY')) {
           return false;
@@ -3355,7 +3357,7 @@ const StepByStepQuotationWorkspaceBase: React.FC<StepByStepQuotationWorkspacePro
         daySellingPrice
       };
     });
-  }, [calendarDays, routeHubs, itemsByDateMap, quotationScope]);
+  }, [calendarDays, routeHubs, itemsByDayNumberMap, quotationScope]);
 
   const hubRecommendationsByDay = useMemo(() => {
     const map: Record<number, Product[]> = {};
@@ -3446,6 +3448,7 @@ const StepByStepQuotationWorkspaceBase: React.FC<StepByStepQuotationWorkspacePro
 
   const handleConfigureAndAddRec = useCallback(
     (recProd: Product, dateString: string) => {
+      const matchedDay = calendarDays.find(d => d.dateString === dateString);
       const activeTiers = (recProd.ticketConfig?.ticketTiers || []).filter((t: any) => t && t.status !== 'INACTIVE');
       const firstActiveTier = activeTiers[0];
       addProductToQuote(recProd, {
@@ -3453,6 +3456,13 @@ const StepByStepQuotationWorkspaceBase: React.FC<StepByStepQuotationWorkspacePro
         children: childrenCount,
         infants: infantsCount,
         travelDate: dateString,
+        ...(matchedDay
+          ? {
+              dayNumber: matchedDay.dayNumber,
+              dayId: `day-${matchedDay.dayNumber}`,
+              itineraryDayId: `day-${matchedDay.dayNumber}`
+            }
+          : {}),
         ...(firstActiveTier
           ? {
               ticketTierId: firstActiveTier.id,
@@ -3463,7 +3473,7 @@ const StepByStepQuotationWorkspaceBase: React.FC<StepByStepQuotationWorkspacePro
         openDrawer: false
       });
     },
-    [addProductToQuote, adultsCount, childrenCount, infantsCount]
+    [addProductToQuote, adultsCount, childrenCount, infantsCount, calendarDays]
   );
 
   const handleSwitchTicketTier = useCallback(
@@ -4154,6 +4164,33 @@ const StepByStepQuotationWorkspaceBase: React.FC<StepByStepQuotationWorkspacePro
             </nav>
           </div>
 
+          {/* Controlled Manual Cart Access Button — Directly Above Live Pricing Snapshot */}
+          <button
+            id="b2b-quote-builder-open-cart-btn"
+            type="button"
+            onClick={() => {
+              if (onOpenCartDrawer) {
+                onOpenCartDrawer();
+              } else {
+                setIsQuoteDrawerOpen(true, { explicitFromQuoteBuilder: true });
+              }
+            }}
+            className="w-full py-3 px-4 rounded-2xl bg-white hover:bg-teal-50/80 text-slate-900 border border-teal-500/40 hover:border-teal-600 shadow-xs transition-all flex items-center justify-between cursor-pointer group"
+            aria-label={`Open Cart (${items.length} ${items.length === 1 ? 'item' : 'items'})`}
+          >
+            <div className="flex items-center space-x-2.5">
+              <div className="w-8 h-8 rounded-xl bg-teal-50 border border-teal-200 text-teal-700 group-hover:bg-teal-600 group-hover:text-white group-hover:border-teal-600 transition-colors flex items-center justify-center shrink-0">
+                <ShoppingCart className="w-4 h-4" />
+              </div>
+              <span className="text-xs font-black tracking-wide text-slate-900 group-hover:text-teal-900">
+                Open Cart
+              </span>
+            </div>
+            <span className="px-2.5 py-0.5 rounded-full text-[11px] font-black font-mono bg-teal-50 text-teal-800 border border-teal-200 group-hover:bg-teal-600 group-hover:text-white group-hover:border-teal-600 transition-colors">
+              {items.length} {items.length === 1 ? 'Item' : 'Items'}
+            </span>
+          </button>
+
           {/* Quick Context Card */}
           <div className="bg-slate-900 text-white rounded-3xl p-4.5 border border-slate-800 space-y-3 shadow-sm">
             <div className="flex items-center justify-between">
@@ -4287,32 +4324,6 @@ const StepByStepQuotationWorkspaceBase: React.FC<StepByStepQuotationWorkspacePro
             </div>
           </div>
 
-          {/* Controlled Manual Cart Access Button — Directly Below Live Pricing Snapshot */}
-          <button
-            id="b2b-quote-builder-open-cart-btn"
-            type="button"
-            onClick={() => {
-              if (onOpenCartDrawer) {
-                onOpenCartDrawer();
-              } else {
-                setIsQuoteDrawerOpen(true, { explicitFromQuoteBuilder: true });
-              }
-            }}
-            className="w-full py-3 px-4 rounded-2xl bg-white hover:bg-teal-50/80 text-slate-900 border border-teal-500/40 hover:border-teal-600 shadow-xs transition-all flex items-center justify-between cursor-pointer group"
-            aria-label={`Open Cart (${items.length} ${items.length === 1 ? 'item' : 'items'})`}
-          >
-            <div className="flex items-center space-x-2.5">
-              <div className="w-8 h-8 rounded-xl bg-teal-50 border border-teal-200 text-teal-700 group-hover:bg-teal-600 group-hover:text-white group-hover:border-teal-600 transition-colors flex items-center justify-center shrink-0">
-                <ShoppingCart className="w-4 h-4" />
-              </div>
-              <span className="text-xs font-black tracking-wide text-slate-900 group-hover:text-teal-900">
-                Open Cart
-              </span>
-            </div>
-            <span className="px-2.5 py-0.5 rounded-full text-[11px] font-black font-mono bg-teal-50 text-teal-800 border border-teal-200 group-hover:bg-teal-600 group-hover:text-white group-hover:border-teal-600 transition-colors">
-              {items.length} {items.length === 1 ? 'Item' : 'Items'}
-            </span>
-          </button>
         </aside>
 
         {/* ========================================================================= */}
@@ -6054,26 +6065,17 @@ const StepByStepQuotationWorkspaceBase: React.FC<StepByStepQuotationWorkspacePro
                   {daySlots
                     .filter(slot => selectedHubFilter === 'ALL' || getHubOccurrenceId(slot.hub) === selectedHubFilter || slot.hub?.hubName === selectedHubFilter)
                     .map(slot => {
-                      const dayItems = itemsByDateMap.get(slot.dateString) || [];
-                      const dayAccommodations: QuoteItem[] = [];
-                      const dayTransfers: QuoteItem[] = [];
-                      const dayActivities: QuoteItem[] = [];
-                      const dayAncillaryItems: QuoteItem[] = [];
-                      let dayTotalSelling = 0;
-
-                      for (const it of dayItems) {
-                        dayTotalSelling += it.calculation?.finalTotalSellingPrice || 0;
+                      const dayAllItems = itemsByDayNumberMap.get(slot.dayNumber) || [];
+                      const dayAccommodations = slot.hotelItems;
+                      // Preserve exact quotation within-day sequence for all services (Tours, Transfers, Rail, etc.)
+                      const dayOrderedServices = dayAllItems.filter(it => {
                         const catLower = (it.product.category || '').toLowerCase();
-                        if (catLower.includes('hotel') || catLower.includes('accommodation') || it.isManualHotel) {
-                          dayAccommodations.push(it);
-                        } else if ((it.product as any).isTransfer || catLower.includes('transfer') || catLower.includes('transport') || isRailQuoteItem(it)) {
-                          dayTransfers.push(it);
-                        } else if (visaItemIdSet.has(it.id) || addonItemIdSet.has(it.id)) {
-                          dayAncillaryItems.push(it);
-                        } else {
-                          dayActivities.push(it);
-                        }
-                      }
+                        return !(catLower.includes('hotel') || catLower.includes('accommodation') || it.isManualHotel || (it.product as any).accommodationType === 'manual');
+                      });
+                      const dayTotalSelling = dayAllItems.reduce(
+                        (sum, it) => sum + (it.calculation?.finalTotalSellingPrice || 0),
+                        0
+                      );
 
                       return (
                         <div key={slot.dayNumber} className="bg-slate-50/70 rounded-2xl border border-slate-200 p-4 space-y-3">
@@ -6119,7 +6121,7 @@ const StepByStepQuotationWorkspaceBase: React.FC<StepByStepQuotationWorkspacePro
                             />
                           </div>
 
-                          {dayItems.length === 0 ? (
+                          {dayAllItems.length === 0 ? (
                             <div className="p-3 rounded-xl bg-white border border-dashed border-slate-200 text-center text-xs text-slate-400">
                               No activities or services scheduled for this day yet.
                             </div>
@@ -6136,51 +6138,41 @@ const StepByStepQuotationWorkspaceBase: React.FC<StepByStepQuotationWorkspacePro
                                   </span>
                                 </div>
                               ))}
-                              {dayTransfers.map((it, idx) => (
-                                <div key={it.id || `day-${slot.dayNumber}-trf-${idx}`} className="p-2.5 rounded-xl bg-white border border-slate-200 flex items-center justify-between">
-                                  <div className="flex items-center space-x-2 truncate">
-                                    <Car className="w-4 h-4 text-teal-600 shrink-0" />
-                                    <span className="font-bold text-slate-900 truncate">{getInventoryDisplayName(it)}</span>
-                                  </div>
-                                  <span className="text-[10px] font-mono text-slate-500 shrink-0 ml-2">
-                                    {formatCurrency(it.calculation?.finalTotalSellingPrice || 0, currency)}
-                                  </span>
-                                </div>
-                              ))}
-                              {dayActivities.map((it, idx) => {
+                              {dayOrderedServices.map((it, idx) => {
+                                const catLower = (it.product.category || '').toLowerCase();
+                                const isRail = isRailQuoteItem(it);
+                                const isTransfer = !isRail && (Boolean((it.product as any).isTransfer) || catLower.includes('transfer') || catLower.includes('transport'));
+                                const isAncillary = visaItemIdSet.has(it.id) || addonItemIdSet.has(it.id);
                                 const tierName =
                                   it.ticketTierName ||
                                   (it.calculation as any)?.selectedTicketTierName ||
                                   it.selected_options?.ticketTierName ||
                                   it.configuration_snapshot?.ticketTierName;
                                 return (
-                                <div key={it.id || `day-${slot.dayNumber}-act-${idx}`} className="p-2.5 rounded-xl bg-white border border-slate-200 flex items-center justify-between gap-2">
-                                  <div className="flex items-center space-x-2 min-w-0">
-                                    <Compass className="w-4 h-4 text-teal-600 shrink-0" />
-                                    <span className="font-bold text-slate-900 truncate">{getInventoryDisplayName(it)}</span>
-                                    {tierName && (
-                                      <span className="px-1.5 py-0.5 rounded bg-purple-50 text-purple-700 border border-purple-200 text-[10px] font-bold shrink-0">
-                                        {tierName}
-                                      </span>
-                                    )}
+                                  <div key={it.id || `day-${slot.dayNumber}-svc-${idx}`} className="p-2.5 rounded-xl bg-white border border-slate-200 flex items-center justify-between gap-2">
+                                    <div className="flex items-center space-x-2 min-w-0">
+                                      {isRail ? (
+                                        <Train className="w-4 h-4 text-indigo-600 shrink-0" />
+                                      ) : isTransfer ? (
+                                        <Car className="w-4 h-4 text-teal-600 shrink-0" />
+                                      ) : isAncillary ? (
+                                        <ShieldCheck className="w-4 h-4 text-teal-600 shrink-0" />
+                                      ) : (
+                                        <Compass className="w-4 h-4 text-teal-600 shrink-0" />
+                                      )}
+                                      <span className="font-bold text-slate-900 truncate">{getInventoryDisplayName(it)}</span>
+                                      {tierName && (
+                                        <span className="px-1.5 py-0.5 rounded bg-purple-50 text-purple-700 border border-purple-200 text-[10px] font-bold shrink-0">
+                                          {tierName}
+                                        </span>
+                                      )}
+                                    </div>
+                                    <span className="text-[10px] font-mono text-slate-500 shrink-0 ml-2">
+                                      {formatCurrency(it.calculation?.finalTotalSellingPrice || 0, currency)}
+                                    </span>
                                   </div>
-                                  <span className="text-[10px] font-mono text-slate-500 shrink-0 ml-2">
-                                    {formatCurrency(it.calculation?.finalTotalSellingPrice || 0, currency)}
-                                  </span>
-                                </div>
                                 );
                               })}
-                              {dayAncillaryItems.map((it, idx) => (
-                                <div key={it.id || `day-${slot.dayNumber}-anc-${idx}`} className="p-2.5 rounded-xl bg-white border border-slate-200 flex items-center justify-between">
-                                  <div className="flex items-center space-x-2 truncate">
-                                    <ShieldCheck className="w-4 h-4 text-teal-600 shrink-0" />
-                                    <span className="font-bold text-slate-900 truncate">{getInventoryDisplayName(it)}</span>
-                                  </div>
-                                  <span className="text-[10px] font-mono text-slate-500 shrink-0 ml-2">
-                                    {formatCurrency(it.calculation?.finalTotalSellingPrice || 0, currency)}
-                                  </span>
-                                </div>
-                              ))}
                             </div>
                           )}
                         </div>

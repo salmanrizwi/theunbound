@@ -37,7 +37,7 @@ import {
   ConnectivityPlan
 } from '../../types';
 import { useQuotation } from '../../context/QuotationContext';
-import { formatCurrency, convertCurrency, evaluateApplicableSurcharges } from '../../services/pricingEngine';
+import { formatCurrency, convertCurrency, evaluateApplicableSurcharges, calculateVisaPriceForAgent } from '../../services/pricingEngine';
 import { useAuth } from '../../context/AuthContext';
 import { AddVisaToQuoteModal } from './AddVisaToQuoteModal';
 import { 
@@ -927,7 +927,9 @@ Support: visa-operations@theunbound.in
               {filteredVisas.map(visa => {
                 const inQuote = isItemInQuote(visa.id);
                 const quoteItem = getQuoteItemByProductId(visa.id);
-                const displayPrice = convertCurrency(visa.suggestedSellingUSD, (visa.currency || 'USD') as CurrencyCode, currency);
+                const visaPrice = calculateVisaPriceForAgent(visa, user, currency);
+                const hasVisaPrice = visaPrice.isPriceAvailable && visaPrice.unitSellingPrice > 0;
+                const displayPrice = visaPrice.unitSellingPrice;
 
                 return (
                   <div
@@ -1001,10 +1003,16 @@ Support: visa-operations@theunbound.in
                       <div className="pt-3 border-t border-slate-100 flex items-baseline justify-between">
                         <div>
                           <span className="text-[10px] text-slate-400 block font-bold uppercase tracking-wider">From Rate</span>
-                          <span className="text-base font-extrabold text-slate-900 font-mono">
-                            {formatCurrency(displayPrice, currency)}
-                          </span>
-                          <span className="text-[10px] text-slate-400 ml-1">/ pax</span>
+                          {hasVisaPrice ? (
+                            <>
+                              <span className="text-base font-extrabold text-slate-900 font-mono">
+                                {formatCurrency(displayPrice, currency)}
+                              </span>
+                              <span className="text-[10px] text-slate-400 ml-1">/ pax</span>
+                            </>
+                          ) : (
+                            <span className="text-xs font-bold text-amber-700">Price unavailable</span>
+                          )}
                         </div>
                         <span className="text-[10px] text-teal-600 font-bold bg-teal-50 px-2 py-0.5 rounded-md">
                           Fees & Vetting Incl.

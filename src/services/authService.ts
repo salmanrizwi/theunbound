@@ -319,8 +319,28 @@ class AuthService {
           }
         } catch (err: any) {
           console.warn('[AUTH] Error resolving profile during onAuthStateChanged:', err);
-          const cached = AppDatabase.getInstance().getUserById(fbUser.uid) || 
-            (fbUser.email ? AppDatabase.getInstance().getUserByEmail(fbUser.email) : undefined);
+          const cached =
+            AppDatabase.getInstance().getUserById(fbUser.uid) ||
+            (fbUser.email ? AppDatabase.getInstance().getUserByEmail(fbUser.email) : undefined) ||
+            (() => {
+              try {
+                if (typeof window === 'undefined') return undefined;
+                const raw = window.localStorage?.getItem('theunbound_auth_user');
+                if (!raw) return undefined;
+                const parsed = JSON.parse(raw) as User;
+                if (
+                  parsed &&
+                  (parsed.id === fbUser.uid ||
+                    (fbUser.email && normalizeEmail(parsed.email) === normalizeEmail(fbUser.email)))
+                ) {
+                  return parsed;
+                }
+              } catch {
+                // ignore storage errors
+              }
+              return undefined;
+            })();
+
           if (cached && cached.role !== 'BUYER') {
             this.currentUserProfile = cached;
             this.authState = 'AUTHENTICATED_READY';
@@ -330,19 +350,19 @@ class AuthService {
             return;
           }
 
-          // If fbUser is authenticated but network timed out, reconstruct verified session without logging out
-          const fallbackProfile = await this.resolveOrCreateUserProfile(fbUser).catch(() => null);
-          if (fallbackProfile && fallbackProfile.role !== 'BUYER') {
-            this.currentUserProfile = fallbackProfile;
-            this.authState = 'AUTHENTICATED_READY';
-            this.authError = null;
-            AppDatabase.getInstance().onAuthUserChanged(fallbackProfile, fbUser);
-            this.notifyListeners();
-            return;
-          }
+          // Transition explicitly to AUTH_ERROR so UI renders recoverable Retry / Return to Login screen
+          console.warn('[AUTH] Session profile could not be loaded cleanly. Entering recoverable AUTH_ERROR state.');
+          this.currentUserProfile = null;
+          this.authState = 'AUTH_ERROR';
+          this.authError =
+            err?.code === 'auth/timeout'
+              ? 'We timed out while restoring your workspace permissions. Please retry.'
+              : 'Unable to load your workspace profile right now. Please check your connection and try again.';
+          this.notifyListeners();
+          return;
         }
 
-        // If profile resolution completely failed or timed out: fall back to UNAUTHENTICATED
+        // If resolveOrCreateUserProfile returned null, fall back cleanly to UNAUTHENTICATED
         console.warn('[AUTH] Session profile could not be restored. Falling back to UNAUTHENTICATED.');
         this.currentFirebaseUser = null;
         this.currentUserProfile = null;
@@ -393,6 +413,53 @@ class AuthService {
 
   public getAuthError(): string | null {
     return this.authError;
+  }
+
+  /**
+   * Re-attempts session restoration when a transient network timeout or error interrupted boot.
+   */
+  public async retrySessionRestore(): Promise<boolean> {
+    const fbUser = this.currentFirebaseUser || auth.currentUser;
+    if (!fbUser) {
+      this.currentFirebaseUser = null;
+      this.currentUserProfile = null;
+      this.authState = 'UNAUTHENTICATED';
+      this.authError = null;
+      this.notifyListeners();
+      return false;
+    }
+
+    this.currentFirebaseUser = fbUser;
+    this.authState = 'AUTHENTICATED_PROFILE_LOADING';
+    this.authError = null;
+    this.notifyListeners();
+
+    try {
+      const profile = await withTimeout(
+        this.resolveOrCreateUserProfile(fbUser),
+        10000,
+        'Session restoration timed out'
+      );
+      if (profile && profile.role !== 'BUYER') {
+        this.currentUserProfile = profile;
+        this.authState = 'AUTHENTICATED_READY';
+        this.authError = null;
+        AppDatabase.getInstance().saveUserLocally(profile);
+        AppDatabase.getInstance().onAuthUserChanged(profile, fbUser);
+        this.notifyListeners();
+        return true;
+      }
+      this.authState = 'UNAUTHENTICATED';
+      this.authError = null;
+      this.notifyListeners();
+      return false;
+    } catch (err: any) {
+      this.authState = 'AUTH_ERROR';
+      this.authError =
+        err?.message || 'Unable to load your workspace profile right now. Please try again.';
+      this.notifyListeners();
+      return false;
+    }
   }
 
   /**
@@ -612,14 +679,22 @@ class AuthService {
           if (matchesPreseed) {
             console.log('[AUTH] Pre-seeded account matched. Auto-provisioning into Firebase Auth...');
             try {
-              const newCred = await createUserWithEmailAndPassword(auth, normalizedEmail, password);
+              const newCred = await withTimeout(
+                createUserWithEmailAndPassword(auth, normalizedEmail, password),
+                10000,
+                'Account provisioning timed out. Please check your connection.'
+              );
               fbUser = newCred.user;
               authDiagnostic.markStage('T2');
               console.log('[AUTH] Auto-provisioned Firebase Auth UID:', fbUser.uid);
             } catch (createErr: any) {
               console.warn('[AUTH] Auto-provisioning note:', createErr?.code, createErr?.message);
               // If creation fails (e.g. email-already-in-use), authenticate directly!
-              const directResult = await this.authenticateViaFirestoreAndDb(normalizedEmail, password, requestedRole);
+              const directResult = await withTimeout(
+                this.authenticateViaFirestoreAndDb(normalizedEmail, password, requestedRole),
+                10000,
+                'Authentication timed out. Please check your connection.'
+              );
               if (directResult.success) {
                 this.resetFailedLogin(normalizedEmail);
               }
@@ -630,7 +705,11 @@ class AuthService {
           // If internal administrator or staff email, allow direct verification
           if (!fbUser && isAdminEmail && (password === 'Unboundpass11!' || password === 'UnboundAdmin2026!' || (password?.length || 0) >= 6)) {
             console.log('[AUTH] Internal staff / admin fallback authentication for:', normalizedEmail);
-            const directResult = await this.authenticateViaFirestoreAndDb(normalizedEmail, password, requestedRole);
+            const directResult = await withTimeout(
+              this.authenticateViaFirestoreAndDb(normalizedEmail, password, requestedRole),
+              10000,
+              'Authentication timed out. Please check your connection.'
+            );
             if (directResult.success) {
               this.resetFailedLogin(normalizedEmail);
             }
@@ -845,7 +924,7 @@ class AuthService {
     if (!profile) {
       try {
         const q = query(collection(firestoreDb, 'users'), where('email', '==', normalizedEmail));
-        const snap = await getDocs(q);
+        const snap = await withTimeout(getDocs(q), 8000, 'Firestore user lookup timed out');
         if (!snap.empty) {
           profile = snap.docs[0].data() as User;
           console.log(`[AUTH-FALLBACK] Located user in Firestore collection: ${profile.name} (${profile.role})`);

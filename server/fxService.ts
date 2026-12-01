@@ -1,6 +1,7 @@
 import { Router, Request, Response } from 'express';
 import { getServerAccessToken } from './integrationsService';
 import { recordServerCacheHit, recordServerCacheMiss } from './performanceMiddleware';
+import { fetchWithTimeout } from './fetchTimeout';
 
 // Supported platform currencies
 export type CurrencyCode = 'USD' | 'EUR' | 'GBP' | 'JPY' | 'AED' | 'THB' | 'AUD' | 'CAD' | 'SGD' | 'INR' | 'CHF';
@@ -658,8 +659,10 @@ export function createFXRouter(): Router {
       }
 
       // 1. Check if tab already exists
-      const metaRes = await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${cleanId}?fields=sheets.properties`, {
-        headers: { 'Authorization': `Bearer ${tokenRes.token}` }
+      const metaRes = await fetchWithTimeout(`https://sheets.googleapis.com/v4/spreadsheets/${cleanId}?fields=sheets.properties`, {
+        headers: { 'Authorization': `Bearer ${tokenRes.token}` },
+        timeoutMs: 8000,
+        operationLabel: 'Google Sheets metadata check'
       });
 
       if (!metaRes.ok) {
@@ -672,7 +675,7 @@ export function createFXRouter(): Router {
 
       if (!existingTabs.includes('FX_RATES')) {
         // Add worksheet tab
-        const addSheetRes = await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${cleanId}:batchUpdate`, {
+        const addSheetRes = await fetchWithTimeout(`https://sheets.googleapis.com/v4/spreadsheets/${cleanId}:batchUpdate`, {
           method: 'POST',
           headers: {
             'Authorization': `Bearer ${tokenRes.token}`,
@@ -689,7 +692,9 @@ export function createFXRouter(): Router {
                 }
               }
             ]
-          })
+          }),
+          timeoutMs: 10000,
+          operationLabel: 'Google Sheets create FX_RATES tab'
         });
 
         if (!addSheetRes.ok) {
@@ -725,7 +730,7 @@ export function createFXRouter(): Router {
         ]);
       });
 
-      const writeRes = await fetch(
+      const writeRes = await fetchWithTimeout(
         `https://sheets.googleapis.com/v4/spreadsheets/${cleanId}/values/FX_RATES!A1:K${rows.length}?valueInputOption=USER_ENTERED`,
         {
           method: 'PUT',
@@ -737,7 +742,9 @@ export function createFXRouter(): Router {
             range: `FX_RATES!A1:K${rows.length}`,
             majorDimension: 'ROWS',
             values: rows
-          })
+          }),
+          timeoutMs: 10000,
+          operationLabel: 'Google Sheets write FX_RATES'
         }
       );
 

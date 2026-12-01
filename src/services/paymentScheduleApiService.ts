@@ -8,6 +8,7 @@ import {
   previewPaymentScheduleRecalculation,
   resolveAdminManualDiscountPermissions
 } from './bookingManualDiscountEngine';
+import { fetchWithTimeout } from '../utils/networkTimeout';
 
 async function getBearerToken(): Promise<string | null> {
   try {
@@ -56,7 +57,7 @@ export async function previewBookingPaymentScheduleRecalculationAsync(params: {
   const token = await getBearerToken();
   if (token) {
     try {
-      const res = await fetch(
+      const res = await fetchWithTimeout(
         `/api/admin/bookings/${encodeURIComponent(booking.id)}/payment-schedules/preview-recalculation`,
         {
           method: 'POST',
@@ -64,7 +65,8 @@ export async function previewBookingPaymentScheduleRecalculationAsync(params: {
             'Content-Type': 'application/json',
             Authorization: `Bearer ${token}`
           },
-          body: JSON.stringify({})
+          body: JSON.stringify({}),
+          timeoutMs: 8000
         }
       );
       const json = await res.json().catch(() => ({}));
@@ -147,7 +149,7 @@ export async function saveBookingPaymentScheduleVersionAsync(params: {
 
     if (token) {
       try {
-        const res = await fetch(
+        const res = await fetchWithTimeout(
           `/api/admin/bookings/${encodeURIComponent(booking.id)}/payment-schedules`,
           {
             method: 'POST',
@@ -162,7 +164,8 @@ export async function saveBookingPaymentScheduleVersionAsync(params: {
               idempotencyKey: cleanKey,
               expectedSnapshotVersion,
               isRecalculation
-            })
+            }),
+            timeoutMs: 12000
           }
         );
         const json = await res.json().catch(() => ({}));
@@ -256,10 +259,11 @@ export async function fetchBookingPaymentSchedulesAsync(params: {
   const token = bearerToken ?? (await getBearerToken());
   if (token) {
     try {
-      const res = await fetch(
+      const res = await fetchWithTimeout(
         `/api/admin/bookings/${encodeURIComponent(bookingId)}/payment-schedules`,
         {
-          headers: { Authorization: `Bearer ${token}` }
+          headers: { Authorization: `Bearer ${token}` },
+          timeoutMs: 8000
         }
       );
       const json = await res.json().catch(() => ({}));

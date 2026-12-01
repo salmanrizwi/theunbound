@@ -21,6 +21,7 @@ import { createAdminBookingManualDiscountRouter } from "./bookingManualDiscountS
 import { createUserCartRouter, createAdminUserCartRouter } from "./userCartService";
 import { createAdminSupplierAllocationRouter } from "./supplierAllocationService";
 import { createAdminBookingLifecycleRouter } from "./bookingLifecycleService";
+import { createAdminBookingOrderRouter } from "./bookingOrderService";
 
 // Prevent unexpected unhandled crashes
 process.on('unhandledRejection', (reason) => {
@@ -109,6 +110,9 @@ export async function startServer() {
       // Secure Server-Side Admin Booking Lifecycle, Delete, Archive & Manual Status Override Router
       app.use("/api/admin/bookings", createAdminBookingLifecycleRouter());
 
+      // Secure Server-Side Supplier Booking Order Generation, Versioning & Dispatch Router
+      app.use("/api/admin/booking-orders", createAdminBookingOrderRouter());
+
       // Centralized Live XE.com FX Currency Engine Router
       app.use("/api/fx", createFXRouter());
 
@@ -190,6 +194,14 @@ export async function startServer() {
           ? bundledDir
           : path.resolve(process.cwd(), "dist");
         const prodIndexPath = path.join(prodDistPath, "index.html");
+        let cachedProdHtml: string | null = null;
+        try {
+          if (fs.existsSync(prodIndexPath)) {
+            cachedProdHtml = fs.readFileSync(prodIndexPath, "utf-8");
+          }
+        } catch {
+          cachedProdHtml = null;
+        }
 
         app.use(express.static(prodDistPath, { 
           index: false,
@@ -218,9 +230,11 @@ export async function startServer() {
           res.setHeader('Expires', '0');
 
           try {
-            if (fs.existsSync(prodIndexPath)) {
-              const rawHtml = fs.readFileSync(prodIndexPath, "utf-8");
-              const htmlWithSEO = injectSEOIntoHtml(rawHtml, req.originalUrl, req.get("host") || "theunbound.in");
+            if (!cachedProdHtml && fs.existsSync(prodIndexPath)) {
+              cachedProdHtml = fs.readFileSync(prodIndexPath, "utf-8");
+            }
+            if (cachedProdHtml) {
+              const htmlWithSEO = injectSEOIntoHtml(cachedProdHtml, req.originalUrl, req.get("host") || "theunbound.in");
               return res.status(200).set({ "Content-Type": "text/html" }).send(htmlWithSEO);
             }
             return res.sendFile(prodIndexPath);

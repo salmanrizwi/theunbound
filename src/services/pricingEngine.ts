@@ -1,4 +1,4 @@
-import { CurrencyCode, PricingCalculationRequest, PricingCalculationResult, AgentPricingResponse, Product, User, UserRole, HotelRate, B2BPackage, FXRateDetails, TieredPrice, InventoryValidity, InventorySurcharge, AppliedSurchargeDetail, SurchargeOverlapWarning, InventoryValidityEvaluation, SurchargeApplicationBasis, TripRouteHub, Quotation, QuoteItem, CurrencyConversionLineRecord, QuotationCurrencySnapshot, SurchargeMaster, QuotationSurchargeOverride, AppliedPromotionSnapshot } from '../types';
+import { CurrencyCode, PricingCalculationRequest, PricingCalculationResult, AgentPricingResponse, Product, User, UserRole, HotelRate, B2BPackage, FXRateDetails, TieredPrice, InventoryValidity, InventorySurcharge, AppliedSurchargeDetail, SurchargeOverlapWarning, InventoryValidityEvaluation, SurchargeApplicationBasis, TripRouteHub, Quotation, QuoteItem, CurrencyConversionLineRecord, QuotationCurrencySnapshot, SurchargeMaster, QuotationSurchargeOverride, AppliedPromotionSnapshot, VisaProduct } from '../types';
 import { currencyEngine, convertCurrency as engineConvert, formatCurrency as engineFormat, getExchangeRateInfo, BASELINE_USD_RATES } from './currencyEngine';
 import { computeStage1PromotionDiscount } from './promotionEngine';
 import { AppDatabase } from './db';
@@ -11,6 +11,7 @@ import { pricingCache } from './pricingCache';
 import { masterDataCache } from './masterDataCache';
 import { performanceMonitor } from './performanceMonitor';
 import { shouldExcludeHotelItemByNoAccommodation, doesHotelItemBelongToHubOccurrence } from '../utils/hubStayMatching';
+import { getAuthoritativeVisaUnitSellingPrice } from './visaRequirementService';
 
 // Standardized exchange rate base: 1 USD
 export const EXCHANGE_RATES: Record<CurrencyCode, number> = {
@@ -924,6 +925,7 @@ export interface DeliveredPriceInfo {
   vehicleCapacity?: number;
   vehicleModel?: string;
   unitVehicleNetCost?: number;
+  activeMarginMode?: 'PRODUCT_LEVEL' | 'AGENT_LEVEL';
 }
 
 export interface B2BPriceInput {
@@ -998,11 +1000,11 @@ export function clearPricingEngineCache(): void {
  * Single commercial customer price: B2B Agent Price
  */
 export function calculateDeliveredPriceForUser(
-  product: Product,
+  productInput: Product,
   user: User | null,
   targetCurrency: CurrencyCode = 'USD'
 ): DeliveredPriceInfo {
-  if (!product || !product.id) {
+  if (!productInput || !productInput.id) {
     return {
       deliveredPrice: 0,
       totalSellingPrice: 0,
@@ -1020,12 +1022,46 @@ export function calculateDeliveredPriceForUser(
     };
   }
 
-  // Fast cache lookup (keyed on product margin governance version and master catalog version)
-  const cacheKey = `${product.id}_${(product as any).updatedAt || (product as any).lastUpdated || ''}_mv${(product as any).marginConfigVersion ?? ''}_${(product as any).b2bAgentMarkupPercent ?? ''}_${(product as any).defaultMarkupPercent ?? ''}_${(product as any).marginType ?? ''}_${(product as any).marginFixed ?? ''}_${(product as any).marginStatus ?? ''}_pv${masterDataCache.getVersion('products')}_pmv${masterDataCache.getVersion('product_margin_configs')}_${user?.id || 'anon'}_${user?.role || 'B2B_AGENT'}_${user?.companyId || ''}_${targetCurrency}`;
+  let product = productInput;
+  if (
+    product.adultNetPrice === undefined &&
+    product.adultNettCost === undefined &&
+    (!Array.isArray((product as any).rates) || (product as any).rates.length === 0) &&
+    (!Array.isArray(product.tieredPricing) || product.tieredPricing.length === 0)
+  ) {
+    try {
+      const masterProd = AppDatabase.getInstance().getProductById(product.id);
+      if (masterProd) {
+        product = { ...masterProd, ...product, adultNetPrice: masterProd.adultNetPrice, adultNettCost: masterProd.adultNettCost, b2bAgentMarkupPercent: masterProd.b2bAgentMarkupPercent, defaultMarkupPercent: masterProd.defaultMarkupPercent, marginType: masterProd.marginType, marginFixed: masterProd.marginFixed, marginStatus: masterProd.marginStatus, taxPercent: masterProd.taxPercent, serviceFeeFixed: masterProd.serviceFeeFixed, serviceFeePercent: masterProd.serviceFeePercent, tieredPricing: masterProd.tieredPricing, ticketConfig: masterProd.ticketConfig || product.ticketConfig, vehicleConfig: masterProd.vehicleConfig || product.vehicleConfig };
+      }
+    } catch {
+      // Ignore if DB not initialized
+    }
+  }
+
+  const db = AppDatabase.getInstance();
+  const agencyPricing = db.resolveAgencyPricingSettings({
+    companyId: user?.companyId,
+    agencyName: user?.agencyName || user?.companyName,
+    userId: user?.id,
+    user
+  });
+
+  // Fast cache lookup (keyed on product, agency margin governance, FX version, surcharge version, and user context)
+  const cacheKey = `${product.id}_${(product as any).updatedAt || (product as any).lastUpdated || ''}_mv${(product as any).marginConfigVersion ?? ''}_${(product as any).b2bAgentMarkupPercent ?? ''}_${(product as any).defaultMarkupPercent ?? ''}_${(product as any).marginType ?? ''}_${(product as any).marginFixed ?? ''}_${(product as any).marginStatus ?? ''}_t${product.taxPercent ?? ''}_sf${(product as any).serviceFeeFixed ?? ''}_sp${(product as any).serviceFeePercent ?? ''}_an${product.adultNetPrice ?? product.adultNettCost ?? ''}_cur${product.currency || 'USD'}_pv${masterDataCache.getVersion('products')}_pmv${masterDataCache.getVersion('product_margin_configs')}_cv${masterDataCache.getVersion('companies')}_uv${masterDataCache.getVersion('system_users')}_fxv${pricingCache.getFxCatalogVersion()}_scv${pricingCache.getSurchargeCatalogVersion()}_apv${pricingCache.getAgencyPricingVersion()}_mode${agencyPricing.activeMarginMode}_${agencyPricing.productLevelMarginEnabled ? 1 : 0}_ag${agencyPricing.agentLevelMarginPercent}_${agencyPricing.lastUpdatedAt || ''}_${user?.id || 'anon'}_${user?.role || 'B2B_AGENT'}_${user?.companyId || ''}_${targetCurrency}`;
   const cachedEntry = deliveredPriceCache.get(cacheKey);
   if (cachedEntry) {
     return cachedEntry.result;
   }
+
+  const cacheResult = (res: DeliveredPriceInfo): DeliveredPriceInfo => {
+    if (deliveredPriceCache.size >= MAX_DELIVERED_CACHE_SIZE) {
+      const firstKey = deliveredPriceCache.keys().next().value;
+      if (firstKey) deliveredPriceCache.delete(firstKey);
+    }
+    deliveredPriceCache.set(cacheKey, { result: res, timestamp: Date.now() });
+    return res;
+  };
 
   const role: UserRole = user?.role || 'B2B_AGENT';
   const isAdmin =
@@ -1035,6 +1071,30 @@ export function calculateDeliveredPriceForUser(
       Boolean((user?.permissions as any)?.cmsFinance?.financialSummary || (user?.permissions as any)?.canManagePricing));
   const userTier: 'BUYER' | 'B2B_AGENT' | 'ADMIN' = isAdmin ? 'ADMIN' : 'B2B_AGENT';
 
+  const makeUnavailableResult = (reason: string, isCapacityBased = false): DeliveredPriceInfo => {
+    console.warn(`[PRICING] Price unavailable for product ${product.id} (${product.name || 'Unnamed'}): ${reason}`);
+    return {
+      isPriceAvailable: false,
+      priceUnavailableReason: reason,
+      deliveredPrice: 0,
+      totalSellingPrice: 0,
+      rawPriceInBaseCurrency: 0,
+      baseAdultNet: 0,
+      baseChildNet: 0,
+      baseInfantNet: 0,
+      appliedMarkupPercent: 0,
+      userTier,
+      isCustomMargin: false,
+      currency: targetCurrency,
+      isCapacityBased,
+      activeMarginMode: agencyPricing.activeMarginMode
+    };
+  };
+
+  if (agencyPricing.isMarginConfigValid === false) {
+    return cacheResult(makeUnavailableResult(agencyPricing.marginConfigError || 'Pricing unavailable — invalid agency margin configuration'));
+  }
+
   const isRail =
     product.category === 'Rail' ||
     product.productType === 'Rail' ||
@@ -1042,7 +1102,6 @@ export function calculateDeliveredPriceForUser(
     product.sku?.startsWith('JP-SHINKANSEN');
 
   if (isRail) {
-    const db = AppDatabase.getInstance();
     const canonicalProductId = (
       product.id === 'RAIL-JP-GREEN-RESERVED' ||
       product.sku?.includes('GRN') ||
@@ -1088,7 +1147,7 @@ export function calculateDeliveredPriceForUser(
     });
 
     if (railRes.isPriceAvailable === false) {
-      return {
+      return cacheResult({
         isPriceAvailable: false,
         priceUnavailableReason: railRes.priceUnavailableReason || 'Price unavailable — Admin configuration required',
         deliveredPrice: 0,
@@ -1101,10 +1160,10 @@ export function calculateDeliveredPriceForUser(
         userTier,
         isCustomMargin: false,
         currency: targetCurrency
-      };
+      });
     }
 
-    return {
+    return cacheResult({
       isPriceAvailable: true,
       deliveredPrice: railRes.finalSellingPriceTargetCurrency,
       totalSellingPrice: railRes.finalSellingPriceTargetCurrency,
@@ -1115,27 +1174,69 @@ export function calculateDeliveredPriceForUser(
       appliedMarkupPercent: isAdmin ? railRes.appliedMarkupPercent : 0,
       userTier,
       isCustomMargin: false,
-      currency: targetCurrency
-    };
+      currency: targetCurrency,
+      activeMarginMode: agencyPricing.activeMarginMode
+    });
   }
 
-  const agencyPricing = AppDatabase.getInstance().resolveAgencyPricingSettings({ user });
+  // Strictly mutually exclusive agency margin resolution:
+  // Product-Level Margin ON -> apply Product-Level Margin only (ignore Agent-Level)
+  // Product-Level Margin OFF -> apply Internal Agent-Level Margin only (ignore Product-Level)
   const isProductLevelEnabled = agencyPricing.productLevelMarginEnabled !== false;
-
-  const appliedMarkupPercent = isProductLevelEnabled
-    ? (product.b2bAgentMarkupPercent !== undefined
-        ? product.b2bAgentMarkupPercent
-        : (product.defaultMarkupPercent !== undefined ? product.defaultMarkupPercent : 20))
-    : agencyPricing.agentLevelMarginPercent;
   const isCustomMargin = !isProductLevelEnabled;
 
+  let appliedMarkupPercent = 0;
+  let effectiveMarginType: MarginType = 'PERCENTAGE';
+  let effectiveMarginFixed = 0;
+
+  if (!isProductLevelEnabled) {
+    if (!Number.isFinite(agencyPricing.agentLevelMarginPercent) || agencyPricing.agentLevelMarginPercent < 0) {
+      return cacheResult(makeUnavailableResult('Price unavailable — invalid agency margin configuration'));
+    }
+    appliedMarkupPercent = agencyPricing.agentLevelMarginPercent;
+    effectiveMarginType = 'PERCENTAGE';
+    effectiveMarginFixed = 0;
+  } else if ((product as any).marginStatus === 'INACTIVE') {
+    appliedMarkupPercent = 0;
+    effectiveMarginType = 'PERCENTAGE';
+    effectiveMarginFixed = 0;
+  } else if ((product as any).marginType === 'FIXED' && (product as any).marginFixed !== undefined) {
+    const fixedVal = Number((product as any).marginFixed);
+    if (!Number.isFinite(fixedVal) || fixedVal < 0) {
+      return cacheResult(makeUnavailableResult('Price unavailable — invalid product fixed margin configuration'));
+    }
+    effectiveMarginType = 'FIXED';
+    effectiveMarginFixed = fixedVal;
+    appliedMarkupPercent = 0;
+  } else {
+    const rawProductMarkup =
+      product.b2bAgentMarkupPercent !== undefined
+        ? Number(product.b2bAgentMarkupPercent)
+        : (product.defaultMarkupPercent !== undefined ? Number(product.defaultMarkupPercent) : 20);
+    if (!Number.isFinite(rawProductMarkup) || rawProductMarkup < 0) {
+      return cacheResult(makeUnavailableResult('Price unavailable — invalid product margin configuration'));
+    }
+    appliedMarkupPercent = rawProductMarkup;
+    effectiveMarginType = 'PERCENTAGE';
+    effectiveMarginFixed = 0;
+  }
+
   const isCapacity = isCapacityBasedProduct(product);
+  const productNativeCurrency = (product.nativeCurrency || product.currency || 'USD') as CurrencyCode;
+
   let baseAdultNet = product.adultNetPrice ?? product.adultNettCost ?? 0;
   const productRates = (product as any).rates;
   if (!baseAdultNet && productRates && productRates.length > 0) {
     const firstRate = productRates[0];
     baseAdultNet = firstRate.netPrice ?? (firstRate as any).adultNetPrice ?? 0;
   }
+  if (!baseAdultNet && product.ticketConfig?.ticketTiers && product.ticketConfig.ticketTiers.length > 0) {
+    const activeTier = product.ticketConfig.ticketTiers.find(t => t && t.status !== 'INACTIVE') || product.ticketConfig.ticketTiers[0];
+    if (activeTier && typeof activeTier.adultNetPrice === 'number') {
+      baseAdultNet = activeTier.adultNetPrice;
+    }
+  }
+
   let baseChildNet = product.childNetPrice ?? product.childNettCost ?? 0;
   if (!baseChildNet && productRates && productRates.length > 0) {
     const firstRate = productRates[0];
@@ -1143,33 +1244,50 @@ export function calculateDeliveredPriceForUser(
   } else if (!baseChildNet) {
     baseChildNet = baseAdultNet * 0.5;
   }
-  let baseInfantNet = product.infantNetPrice ?? product.infantNettCost ?? 0;
+  const baseInfantNet = product.infantNetPrice ?? product.infantNettCost ?? 0;
 
   if (isCapacity) {
-    // If product has configured capacity tiers, use the first tier as starting point
-    const firstTier = (product.tieredPricing && product.tieredPricing.length > 0) ? product.tieredPricing[0] : null;
+    const firstTier = (product.tieredPricing && product.tieredPricing.length > 0)
+      ? (product.tieredPricing.find(t => t.status !== 'INACTIVE') || product.tieredPricing[0])
+      : null;
     const vehicleCost = firstTier?.supplierNett ??
-                        firstTier?.nettPrice ?? 
-                        firstTier?.netCostPerPax ?? 
-                        product.vehicleConfig?.unitVehicleNetCost ?? 
-                        product.vehicleConfig?.totalTransferCost ?? 
-                        baseAdultNet ?? 
-                        500;
-    const startingCapacity = firstTier?.maxPax ?? 
-                             product.vehicleConfig?.maxSeats ?? 
-                             product.vehicleConfig?.passengerCapacity ?? 
-                             product.maxPax ?? 
+                        firstTier?.nettPrice ??
+                        firstTier?.netCostPerPax ??
+                        product.vehicleConfig?.unitVehicleNetCost ??
+                        product.vehicleConfig?.totalTransferCost ??
+                        baseAdultNet ??
+                        0;
+    if (!Number.isFinite(vehicleCost) || vehicleCost <= 0) {
+      return cacheResult(makeUnavailableResult('Price unavailable — vehicle base tariff missing', true));
+    }
+
+    const startingCapacity = firstTier?.maxPax ??
+                             product.vehicleConfig?.maxSeats ??
+                             product.vehicleConfig?.passengerCapacity ??
+                             product.maxPax ??
                              7;
     const vehicleModel = product.vehicleConfig?.vehicleModel || product.vehicleConfig?.vehicleName || product.name;
 
-    const tierMargin = isProductLevelEnabled
-      ? ((firstTier as any)?.b2bMargin ?? firstTier?.marginValue ?? appliedMarkupPercent)
-      : agencyPricing.agentLevelMarginPercent;
-    const tierMarginType = isProductLevelEnabled ? (firstTier?.marginType || 'PERCENTAGE') : 'PERCENTAGE';
+    const rawTierMargin = !isProductLevelEnabled
+      ? agencyPricing.agentLevelMarginPercent
+      : ((product as any).marginStatus === 'INACTIVE'
+          ? 0
+          : ((firstTier as any)?.b2bMargin ?? firstTier?.marginValue ?? (effectiveMarginType === 'FIXED' ? effectiveMarginFixed : appliedMarkupPercent)));
+    const tierMargin = Number(rawTierMargin);
+    if (!Number.isFinite(tierMargin) || tierMargin < 0) {
+      return cacheResult(makeUnavailableResult('Price unavailable — invalid capacity margin configuration', true));
+    }
+
+    const tierMarginType: MarginType = !isProductLevelEnabled
+      ? 'PERCENTAGE'
+      : ((product as any).marginStatus === 'INACTIVE'
+          ? 'PERCENTAGE'
+          : (firstTier?.marginType || effectiveMarginType));
     const tierTax = firstTier?.taxValue ?? product.taxPercent ?? 10;
     const tierSvcValue = firstTier?.serviceChargeValue ?? (product as any).serviceFeePercent ?? (product as any).serviceFeeFixed ?? 0;
     const tierSvcType = firstTier?.serviceChargeType ?? ((product as any).serviceFeePercent !== undefined ? 'PERCENTAGE' : 'FIXED');
 
+    const tierCurrency = (firstTier?.currency || productNativeCurrency || 'USD') as CurrencyCode;
     const unifiedRes = calculateUnifiedPrice({
       nettPrice: vehicleCost,
       quantity: 1,
@@ -1178,15 +1296,20 @@ export function calculateDeliveredPriceForUser(
       taxPercent: tierTax,
       serviceChargeType: tierSvcType as any,
       serviceChargeValue: tierSvcValue,
-      currency: product.currency || 'USD'
+      currency: tierCurrency
     });
 
     const rawVehicleSelling = unifiedRes.finalPrice;
+    const fxMeta = currencyEngine.convertWithMetadata(rawVehicleSelling, tierCurrency, targetCurrency);
+    if (!fxMeta.isValid) {
+      return cacheResult(makeUnavailableResult(fxMeta.error || `Missing or invalid exchange rate for ${tierCurrency} -> ${targetCurrency}`, true));
+    }
 
-    const totalVehicleSellingPrice = convertCurrency(rawVehicleSelling, product.currency, targetCurrency);
-    const perPersonStartingFrom = totalVehicleSellingPrice / Math.max(1, startingCapacity);
+    const totalVehicleSellingPrice = roundCurrencyAmount(fxMeta.convertedAmount, targetCurrency);
+    const perPersonStartingFrom = roundCurrencyAmount(totalVehicleSellingPrice / Math.max(1, startingCapacity), targetCurrency);
 
-    return {
+    return cacheResult({
+      isPriceAvailable: true,
       deliveredPrice: totalVehicleSellingPrice,
       totalSellingPrice: totalVehicleSellingPrice,
       rawPriceInBaseCurrency: rawVehicleSelling,
@@ -1202,20 +1325,34 @@ export function calculateDeliveredPriceForUser(
       perPersonStartingFrom,
       vehicleCapacity: startingCapacity,
       vehicleModel,
-      unitVehicleNetCost: isAdmin ? vehicleCost : undefined
-    };
+      unitVehicleNetCost: isAdmin ? vehicleCost : undefined,
+      activeMarginMode: agencyPricing.activeMarginMode
+    });
+  }
+
+  if (!Number.isFinite(baseAdultNet) || baseAdultNet <= 0) {
+    return cacheResult(makeUnavailableResult('Price unavailable — base tariff missing'));
   }
 
   const rawSellingInBase = calculateSellingPrice(
     baseAdultNet,
     appliedMarkupPercent,
     product.taxPercent ?? 10,
-    product.serviceFeeFixed ?? 0
+    (product as any).serviceFeePercent ?? 0,
+    effectiveMarginType,
+    effectiveMarginFixed,
+    Number((product as any).serviceFeeFixed) || 0
   );
 
-  const deliveredPrice = convertCurrency(rawSellingInBase, product.currency, targetCurrency);
+  const fxMeta = currencyEngine.convertWithMetadata(rawSellingInBase, productNativeCurrency, targetCurrency);
+  if (!fxMeta.isValid) {
+    return cacheResult(makeUnavailableResult(fxMeta.error || `Missing or invalid exchange rate for ${productNativeCurrency} -> ${targetCurrency}`));
+  }
 
-  const result: DeliveredPriceInfo = {
+  const deliveredPrice = roundCurrencyAmount(fxMeta.convertedAmount, targetCurrency);
+
+  return cacheResult({
+    isPriceAvailable: true,
     deliveredPrice,
     totalSellingPrice: deliveredPrice,
     rawPriceInBaseCurrency: rawSellingInBase,
@@ -1226,16 +1363,9 @@ export function calculateDeliveredPriceForUser(
     userTier,
     isCustomMargin: isAdmin ? isCustomMargin : false,
     currency: targetCurrency,
-    isCapacityBased: false
-  };
-
-  if (deliveredPriceCache.size >= MAX_DELIVERED_CACHE_SIZE) {
-    const firstKey = deliveredPriceCache.keys().next().value;
-    if (firstKey) deliveredPriceCache.delete(firstKey);
-  }
-  deliveredPriceCache.set(cacheKey, { result, timestamp: Date.now() });
-
-  return result;
+    isCapacityBased: false,
+    activeMarginMode: agencyPricing.activeMarginMode
+  });
 }
 
 export function calculateProductPrice(
@@ -2771,11 +2901,31 @@ export function calculatePackagePrice(request: PackagePricingRequest): PackagePr
   }
 
   // 3. Fallback for unconfigured or template packages
+  let fxFallbackValid = true;
   if (componentBreakdown.length === 0) {
-    const rawNetUSD = pkg.baseNetCostUSD || 2500;
-    const netTarget = convertCurrency(rawNetUSD, 'USD', targetCurrency);
-    servicesNetCost = netTarget;
-    servicesB2BSelling = roundCurrencyAmount(netTarget * 1.12, targetCurrency);
+    const rawNetUSD = pkg.baseNetCostUSD || (pkg as any).startingNetPrice || 0;
+    const pkgNativeCurr = (pkg.currency || 'USD') as CurrencyCode;
+    const fxMetaFallback = currencyEngine.convertWithMetadata(rawNetUSD, pkgNativeCurr, targetCurrency);
+    if (!fxMetaFallback.isValid || rawNetUSD <= 0) {
+      fxFallbackValid = false;
+    } else {
+      const agencyPricing = db.resolveAgencyPricingSettings({
+        companyId: reqCompanyId,
+        agencyName: reqAgencyName,
+        userId: request.user?.id,
+        user: request.user
+      });
+      if (agencyPricing.isMarginConfigValid === false) {
+        fxFallbackValid = false;
+      } else {
+        const netTarget = roundCurrencyAmount(fxMetaFallback.convertedAmount, targetCurrency);
+        const appliedFallbackMarginPct = agencyPricing.productLevelMarginEnabled
+          ? ((pkg as any).b2bAgentMarkupPercent ?? (pkg as any).defaultMarkupPercent ?? 12)
+          : agencyPricing.agentLevelMarginPercent;
+        servicesNetCost = netTarget;
+        servicesB2BSelling = roundCurrencyAmount(netTarget * (1 + appliedFallbackMarginPct / 100), targetCurrency);
+      }
+    }
   }
 
   // 4. Authoritative Total Price Determinations
@@ -2792,19 +2942,22 @@ export function calculatePackagePrice(request: PackagePricingRequest): PackagePr
   }
 
   const pricePerPerson = totalPax > 0 ? Math.max(0, roundCurrencyAmount(finalSellingPrice / totalPax, targetCurrency)) : finalSellingPrice;
-  const totalNetCostUSD = convertCurrency(totalNetCostTarget, targetCurrency, 'USD');
+  const totalNetCostFx = currencyEngine.convertWithMetadata(totalNetCostTarget, targetCurrency, 'USD');
+  const totalNetCostUSD = totalNetCostFx.isValid ? roundCurrencyAmount(totalNetCostFx.convertedAmount, 'USD') : 0;
   const markupAmount = roundCurrencyAmount(finalSellingPrice - totalNetCostTarget, targetCurrency);
   const effectiveMarkupPercent = totalNetCostTarget > 0 ? Math.round((markupAmount / totalNetCostTarget) * 100 * 10) / 10 : 0;
 
+  const isPackageSuccess = fxFallbackValid && finalSellingPrice > 0;
+
   const result: PackagePricingResult = {
-    success: true,
+    success: isPackageSuccess,
     packageId: pkg.id,
     packageTitle: pkg.title,
-    finalSellingPrice,
-    pricePerPerson,
+    finalSellingPrice: isPackageSuccess ? finalSellingPrice : 0,
+    pricePerPerson: isPackageSuccess ? pricePerPerson : 0,
     currency: targetCurrency,
     pax: { adults, children, infants, totalPax },
-    isAuthoritative: true,
+    isAuthoritative: isPackageSuccess,
     calculatedAt: new Date().toISOString(),
     rateId: `PKG-RATE-${pkg.id}`,
     rateVersion: 'CENTRALIZED-v2'
@@ -2830,6 +2983,205 @@ export function calculatePackagePrice(request: PackagePricingRequest): PackagePr
   }
 
   return result;
+}
+
+export interface VisaAgentPriceResult {
+  isPriceAvailable: boolean;
+  priceUnavailableReason?: string;
+  unitSellingPrice: number;
+  totalSellingPrice: number;
+  currency: CurrencyCode;
+  activeMarginMode: 'PRODUCT_LEVEL' | 'AGENT_LEVEL';
+  appliedSurcharges?: AppliedSurchargeDetail[];
+  surchargeTotal?: number;
+  // Strictly ADMIN/STAFF only — never populated for B2B Agents
+  internalUnitNetCost?: number;
+  internalAppliedMarkupPercent?: number;
+}
+
+/**
+ * Authoritative Central Visa Pricing Engine for B2B Agent Discovery, Catalog, Configurator & Cart Parity.
+ * Enforces strict agency-level margin exclusivity (Product-Level XOR Internal Agent-Level),
+ * FX validation (zero silent rate=1 fallback), and zero internal cost exposure for B2B Agents.
+ */
+export function calculateVisaPriceForAgent(
+  visa: VisaProduct | any,
+  user: User | null,
+  targetCurrency: CurrencyCode = 'USD',
+  options?: {
+    adults?: number;
+    children?: number;
+    infants?: number;
+    travelDate?: string;
+  }
+): VisaAgentPriceResult {
+  const role: UserRole = user?.role || 'B2B_AGENT';
+  const isAdmin =
+    role === 'ADMIN' ||
+    role === 'SUPER_ADMIN' ||
+    ((role === 'TEAM_MEMBER' || role === 'DMC_STAFF') &&
+      Boolean((user?.permissions as any)?.cmsFinance?.financialSummary || (user?.permissions as any)?.canManagePricing));
+
+  const db = AppDatabase.getInstance();
+  const agencyPricing = db.resolveAgencyPricingSettings({
+    companyId: user?.companyId,
+    agencyName: user?.agencyName || user?.companyName,
+    userId: user?.id,
+    user
+  });
+
+  const makeUnavailable = (reason: string): VisaAgentPriceResult => {
+    console.warn(`[PRICING] Visa price unavailable for ${visa?.id || 'UNKNOWN'}: ${reason}`);
+    return {
+      isPriceAvailable: false,
+      priceUnavailableReason: reason,
+      unitSellingPrice: 0,
+      totalSellingPrice: 0,
+      currency: targetCurrency,
+      activeMarginMode: agencyPricing.activeMarginMode
+    };
+  };
+
+  if (!visa || !visa.id) {
+    return makeUnavailable('Invalid visa product record');
+  }
+  if (agencyPricing.isMarginConfigValid === false) {
+    return makeUnavailable(agencyPricing.marginConfigError || 'Pricing unavailable — invalid agency margin configuration');
+  }
+
+  const nativeCurrency = (visa.currency || 'USD') as CurrencyCode;
+  const embassyFee = typeof visa.embassyFee === 'number'
+    ? visa.embassyFee
+    : (typeof visa.embassyFeeUSD === 'number' ? visa.embassyFeeUSD : 0);
+  const serviceFee = typeof visa.serviceFee === 'number'
+    ? visa.serviceFee
+    : (typeof visa.wholesaleNetUSD === 'number' ? visa.wholesaleNetUSD : 0);
+  const hasStructuredPricing = Boolean(visa.pricing && typeof visa.pricing.nettPrice === 'number');
+  const baseNetNative = hasStructuredPricing
+    ? Number(visa.pricing.nettPrice)
+    : (embassyFee + serviceFee);
+
+  const isProductLevelEnabled = agencyPricing.productLevelMarginEnabled !== false;
+  let unitSellingNative = 0;
+  let effectiveMarkupPercent = 0;
+
+  if (isProductLevelEnabled) {
+    // Product-Level Margin ON: use authoritative product-level visa selling price, ignore Agent-Level Margin
+    if ((visa as any).marginStatus === 'INACTIVE') {
+      unitSellingNative = baseNetNative;
+      effectiveMarkupPercent = 0;
+    } else if (
+      typeof visa.pricing?.finalPrice === 'number' &&
+      Number.isFinite(visa.pricing.finalPrice) &&
+      visa.pricing.finalPrice > 0
+    ) {
+      unitSellingNative = visa.pricing.finalPrice;
+      effectiveMarkupPercent = Number(visa.pricing.marginValue) || 0;
+    } else if (typeof visa.sellingPrice === 'number' && Number.isFinite(visa.sellingPrice) && visa.sellingPrice > 0) {
+      unitSellingNative = visa.sellingPrice;
+    } else if (typeof visa.suggestedSellingUSD === 'number' && Number.isFinite(visa.suggestedSellingUSD) && visa.suggestedSellingUSD > 0) {
+      unitSellingNative = visa.suggestedSellingUSD;
+    } else if (typeof visa.b2bAgentMarkupPercent === 'number' || typeof visa.defaultMarkupPercent === 'number') {
+      const prodPct = Number(visa.b2bAgentMarkupPercent ?? visa.defaultMarkupPercent ?? 0);
+      if (!Number.isFinite(prodPct) || prodPct < 0) {
+        return makeUnavailable('Price unavailable — invalid visa product margin configuration');
+      }
+      effectiveMarkupPercent = prodPct;
+      unitSellingNative = calculateSellingPrice(baseNetNative, prodPct, visa.taxPercent ?? 0, visa.serviceFeePercent ?? 0);
+    } else {
+      unitSellingNative = getAuthoritativeVisaUnitSellingPrice(visa);
+    }
+  } else {
+    // Product-Level Margin OFF: use Internal Agent-Level Margin ONLY, ignore Product-Level margins/sellingPrice
+    if (!Number.isFinite(agencyPricing.agentLevelMarginPercent) || agencyPricing.agentLevelMarginPercent < 0) {
+      return makeUnavailable('Price unavailable — invalid agency margin configuration');
+    }
+    if (!Number.isFinite(baseNetNative) || baseNetNative <= 0) {
+      return makeUnavailable('Price unavailable — visa base tariff missing');
+    }
+    effectiveMarkupPercent = agencyPricing.agentLevelMarginPercent;
+    if (hasStructuredPricing) {
+      const taxPct = Number(visa.pricing.taxValue) || 0;
+      const svcType = visa.pricing.serviceChargeType || 'FIXED';
+      const svcVal = Number(visa.pricing.serviceChargeValue) || 0;
+      const marginAmt = baseNetNative * (effectiveMarkupPercent / 100);
+      const taxAmt = marginAmt * (taxPct / 100);
+      const sub = baseNetNative + marginAmt + taxAmt;
+      const svcAmt = svcType === 'PERCENTAGE' ? sub * (svcVal / 100) : svcVal;
+      unitSellingNative = Math.round((sub + svcAmt) * 100) / 100;
+    } else {
+      unitSellingNative = calculateSellingPrice(baseNetNative, effectiveMarkupPercent, visa.taxPercent ?? 0, 0);
+    }
+  }
+
+  if (!Number.isFinite(unitSellingNative) || unitSellingNative <= 0) {
+    return makeUnavailable('Price unavailable — visa tariff not configured');
+  }
+
+  const unitFx = currencyEngine.convertWithMetadata(unitSellingNative, nativeCurrency, targetCurrency);
+  if (!unitFx.isValid) {
+    return makeUnavailable(unitFx.error || `Missing or invalid exchange rate for ${nativeCurrency} -> ${targetCurrency}`);
+  }
+
+  const unitSellingConverted = roundCurrencyAmount(unitFx.convertedAmount, targetCurrency);
+  const adults = Math.max(1, options?.adults ?? 1);
+  const children = Math.max(0, options?.children ?? 0);
+  const infants = Math.max(0, options?.infants ?? 0);
+  const totalApplicants = adults + children + infants;
+  const baseTotalNative = unitSellingNative * totalApplicants;
+
+  let surchargeConverted = 0;
+  let appliedSurcharges: AppliedSurchargeDetail[] = [];
+  if (options?.travelDate) {
+    const surchargeEval = evaluateApplicableSurcharges({
+      surcharges: visa.surcharges,
+      productId: visa.id,
+      productName: `${visa.country} ${visa.visaType}`,
+      category: 'Visa & Ancillary Services',
+      productType: 'Visa Services',
+      destinationId: visa.destinationId,
+      destinationName: visa.destinationName || visa.country,
+      country: visa.country,
+      serviceDate: options.travelDate,
+      baseNativeAmount: baseTotalNative,
+      nativeCurrency,
+      targetCurrency,
+      adults,
+      children,
+      infants,
+      quantity: 1,
+      defaultApplicationBasis: 'PER_PERSON'
+    });
+    const hasInvalidSurchargeFx = (surchargeEval.appliedSurcharges || []).some(
+      (s) => s.appliedAmountNative > 0 && (!Number.isFinite(s.appliedAmountConverted) || s.appliedAmountConverted <= 0)
+    );
+    if (hasInvalidSurchargeFx || !Number.isFinite(surchargeEval.totalSurchargeConverted)) {
+      return makeUnavailable(`Missing or invalid exchange rate for visa surcharge conversion`);
+    }
+    surchargeConverted = roundCurrencyAmount(surchargeEval.totalSurchargeConverted, targetCurrency);
+    appliedSurcharges = surchargeEval.appliedSurcharges;
+  }
+
+  const totalSellingConverted = roundCurrencyAmount(unitSellingConverted * totalApplicants + surchargeConverted, targetCurrency);
+
+  return {
+    isPriceAvailable: true,
+    unitSellingPrice: unitSellingConverted,
+    totalSellingPrice: totalSellingConverted,
+    currency: targetCurrency,
+    activeMarginMode: agencyPricing.activeMarginMode,
+    appliedSurcharges,
+    surchargeTotal: surchargeConverted,
+    ...(isAdmin
+      ? {
+          internalUnitNetCost: roundCurrencyAmount(
+            currencyEngine.convertWithMetadata(baseNetNative, nativeCurrency, targetCurrency).convertedAmount || 0,
+            targetCurrency
+          ),
+          internalAppliedMarkupPercent: effectiveMarkupPercent
+        }
+      : {})
+  };
 }
 
 /**

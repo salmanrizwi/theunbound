@@ -1,5 +1,4 @@
-import { ref, uploadBytes, getDownloadURL, deleteObject } from 'firebase/storage';
-import { getFirebaseStorage } from './firebase';
+import { getFirebaseStorageAsync } from './firebase';
 
 export const ALLOWED_THUMBNAIL_MIME_TYPES = new Set([
   'image/jpeg',
@@ -168,7 +167,7 @@ export async function uploadHomepageVideoThumbnail(
     .slice(0, 40) || 'thumbnail';
 
   const storagePath = `homepage/video-thumbnails/${safeSection}_${Date.now()}_${safeBaseName}.${optimized.ext}`;
-  const storage = getFirebaseStorage();
+  const storage = await getFirebaseStorageAsync();
 
   if (!storage) {
     const dataUrl = await blobToDataUrl(optimized.blob);
@@ -181,6 +180,7 @@ export async function uploadHomepageVideoThumbnail(
   }
 
   try {
+    const { ref, uploadBytes, getDownloadURL } = await import('firebase/storage');
     const storageRef = ref(storage, storagePath);
     const snapshot = await uploadBytes(storageRef, optimized.blob, {
       contentType: optimized.mimeType,
@@ -210,9 +210,10 @@ export async function uploadHomepageVideoThumbnail(
  */
 export async function deleteHomepageVideoThumbnail(storagePath?: string): Promise<void> {
   if (!storagePath || !storagePath.startsWith('homepage/video-thumbnails/')) return;
-  const storage = getFirebaseStorage();
+  const storage = await getFirebaseStorageAsync();
   if (!storage) return;
   try {
+    const { ref, deleteObject } = await import('firebase/storage');
     const storageRef = ref(storage, storagePath);
     await deleteObject(storageRef);
   } catch (err) {

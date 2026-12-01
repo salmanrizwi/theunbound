@@ -15,6 +15,8 @@ import {
   GoogleReview, 
   Quotation, 
   Booking,
+  BookingOrder,
+  BookingOrderStatus,
   BookingStatus,
   BookingStatusHistoryItem,
   BookingStatusUpdateSource,
@@ -188,8 +190,9 @@ import {
   distributeConsolidatedCommercialPrice,
   isItemEligibleForNewConsolidatedAllocation,
   normalizeRawCategoryToCanonicalId,
-  resolveAuthoritativeCategory,
+  revalidateBookingSupplierEligibilityForProduct,
   roundCurrency,
+  sortItemsByQuotationSequence,
   validateSupplierEligibilityForItems
 } from './supplierAllocationEngine';
 import {
@@ -219,7 +222,7 @@ import {
   resolveAuthoritativeCategory,
   buildMasterProductConfiguration,
   ensureMasterProductConfiguration
-} from './configuratorRegistry';
+} from './configuratorCore';
 import { canonicalImageService } from './imageService';
 import {
   DEFAULT_LEAD_STAGES,
@@ -246,23 +249,31 @@ import { INITIAL_JAPAN_RAIL_COMMERCIAL_PRODUCTS } from '../data/initialRailComme
 import type { FirestoreDiagnosticReport } from './firestoreDiagnostic';
 import { envService } from './environment';
 import { MasterDataService } from './masterDataService';
-import { auth, db as firestoreDb } from './firebase';
+import { auth, db as firestoreDb, testConnection } from './firebase';
 import { masterDataCache } from './masterDataCache';
 import { pricingCache } from './pricingCache';
 import { performanceMonitor } from './performanceMonitor';
 import { calculateEligibleBookingComponents } from './cashbackEngine';
 import { withBoundedTimeout } from './quotationOperationsService';
+import { fetchWithTimeout, withBoundedTimeout as withNetworkTimeout } from '../utils/networkTimeout';
+import { isConstrainedNetwork, isLowSpecDevice } from '../utils/deviceCapabilities';
 import { displayCurrencyService } from './displayCurrencyService';
 import {
   CanonicalAllocationStatus,
+  buildBookingItemFromQuoteItem,
   buildDocumentIdempotencyKey,
+  computeQuoteDayItemSequenceMap,
   detectConfirmedServiceAmendment,
+  extractAuthoritativeItineraryDays,
+  extractQuoteDayMaps,
+  extractQuoteNarrativeAndOverview,
   formatPassengerBreakdown,
   hydrateBookingServiceItem,
   mapCanonicalAllocationStatusToItemFields,
   resolveAuthoritativeProformaAmount,
   resolveCanonicalAllocationStatus,
   sortBookingItemsChronologically,
+  syncMissingServiceContentFromQuotation,
   validateCompleteVoucherReadiness
 } from './bookingOperationsSyncService';
 import {
@@ -292,7 +303,8 @@ import {
   collection, 
   doc, 
   getDoc,
-  getDocs, 
+  getDocs,
+  getDocsFromServer,
   setDoc, 
   deleteDoc, 
   onSnapshot, 
@@ -309,6 +321,66 @@ import {
   type Query,
   type DocumentSnapshot
 } from 'firebase/firestore';
+
+export enum FirestoreOperationType {
+  CREATE = 'create',
+  UPDATE = 'update',
+  DELETE = 'delete',
+  LIST = 'list',
+  GET = 'get',
+  WRITE = 'write',
+}
+
+export interface FirestoreErrorInfo {
+  error: string;
+  operationType: FirestoreOperationType;
+  path: string | null;
+  authInfo: {
+    userId?: string | null;
+    email?: string | null;
+    emailVerified?: boolean | null;
+    isAnonymous?: boolean | null;
+    tenantId?: string | null;
+    providerInfo?: {
+      providerId?: string | null;
+      email?: string | null;
+    }[];
+  };
+}
+
+export function buildFirestoreErrorInfo(
+  error: unknown,
+  operationType: FirestoreOperationType,
+  path: string | null
+): FirestoreErrorInfo {
+  return {
+    error: error instanceof Error ? error.message : String(error),
+    authInfo: {
+      userId: auth.currentUser?.uid,
+      email: auth.currentUser?.email,
+      emailVerified: auth.currentUser?.emailVerified,
+      isAnonymous: auth.currentUser?.isAnonymous,
+      tenantId: auth.currentUser?.tenantId,
+      providerInfo:
+        auth.currentUser?.providerData?.map((provider) => ({
+          providerId: provider.providerId,
+          email: provider.email,
+        })) || [],
+    },
+    operationType,
+    path,
+  };
+}
+
+export function handleFirestoreError(
+  error: unknown,
+  operationType: FirestoreOperationType,
+  path: string | null
+): never {
+  const errInfo = buildFirestoreErrorInfo(error, operationType, path);
+  console.error('Firestore Error: ', JSON.stringify(errInfo));
+  throw new Error(JSON.stringify(errInfo));
+}
 import { 
   getDefaultPermissionsForRole, 
   syncSessionUserPermissions, 
@@ -343,18 +415,13 @@ import {
   FIRESTORE_MAX_DOC_BYTES,
   SAFE_DOC_BYTE_THRESHOLD,
   estimateFirestoreDocumentBytes,
-  offloadInlineBinaryAssets,
-  splitQuotationVersionIntoSections,
-  reconstructQuotationVersionFromSections,
   buildCompactVersionSummary,
   compactMasterQuotationForFirestore,
   normalizeHydratedMasterQuotation,
-  computeDeterministicHexHash,
   deepCloneSafe,
-  stripRestrictedCommercialFieldsForRole,
-  verifyVersionRoundTripIntegrity,
-  type BinaryAssetUploadHandler
-} from './quotationVersionStorage';
+  stripRestrictedCommercialFieldsForRole
+} from './quotationMasterCompact';
+import type { BinaryAssetUploadHandler } from './quotationVersionStorage';
 import type { SplitVersionPersistenceAdapter } from './quotationVersionMigration';
 
 export function cleanForFirestore(data: any): any {
@@ -857,6 +924,12 @@ export class AppDatabase {
   private migratedLegacyQuoteIds: Set<string> = new Set();
   private pendingLegacyQuoteMigrations: Map<string, Promise<void>> = new Map();
   private hydratedImageStorageKeys: Set<string> = new Set();
+  private operationalAssetSyncErrors: Record<string, string | null> = {
+    master_vehicles: null,
+    master_yachts: null,
+    master_ferries: null
+  };
+  private hydratedAssetCollections: Set<string> = new Set();
   private productLookupCache: {
     key: string;
     byId: Map<string, Product>;
@@ -1206,6 +1279,9 @@ export class AppDatabase {
       ) {
         pricingCache.clearAll();
       }
+      if (key === 'companies' || key === 'system_users') {
+        pricingCache.bumpAgencyPricingVersion();
+      }
       if (key === 'saved_quotes') {
         this.quotesForUserCache.clear();
         this.quoteRawByKeyCache = null;
@@ -1363,13 +1439,16 @@ export class AppDatabase {
         'campaigns', 'automation_jobs', 'automation_logs', 'automation_idempotency',
         'surcharge_masters', 'surcharge_product_mappings', 'surcharge_history',
         'rail_stations', 'rail_routes', 'rail_rates', 'rail_seasons', 'rail_markup_rules',
-        'japan_rail_commercial_products'
+        'japan_rail_commercial_products', 'master_vehicles', 'master_yachts', 'master_ferries'
       ];
       const isAdminCollection = cmsCollections.includes(collectionName);
       const effectiveEmail = auth.currentUser?.email || currentAuthUser?.email || data?.updatedByEmail || 'business@theunbound.in';
-      const effectiveRole = (data?.updatedByRole === 'ADMIN' || isAdminCollection || isMasterAdminEmail(effectiveEmail) || currentAuthUser?.role === 'ADMIN' || (currentAuthUser?.role as any) === 'SUPER_ADMIN')
-        ? 'ADMIN'
-        : (currentAuthUser?.role || (auth.currentUser ? 'B2B_AGENT' : 'ADMIN'));
+      const isOperationalAssetCol = collectionName === 'master_vehicles' || collectionName === 'master_yachts' || collectionName === 'master_ferries';
+      const effectiveRole = isOperationalAssetCol
+        ? (currentAuthUser?.role || (isMasterAdminEmail(effectiveEmail) ? 'ADMIN' : (auth.currentUser ? 'B2B_AGENT' : '')))
+        : ((data?.updatedByRole === 'ADMIN' || isAdminCollection || isMasterAdminEmail(effectiveEmail) || currentAuthUser?.role === 'ADMIN' || (currentAuthUser?.role as any) === 'SUPER_ADMIN')
+            ? 'ADMIN'
+            : (currentAuthUser?.role || (auth.currentUser ? 'B2B_AGENT' : 'ADMIN')));
       const effectiveUid = auth.currentUser?.uid || currentAuthUser?.id || data?.updatedBy || data?.createdBy || 'usr-admin-business';
 
       let enrichedData: any = {
@@ -1410,13 +1489,16 @@ export class AppDatabase {
         'campaigns', 'automation_jobs', 'automation_logs', 'automation_idempotency',
         'surcharge_masters', 'surcharge_product_mappings', 'surcharge_history',
         'rail_stations', 'rail_routes', 'rail_rates', 'rail_seasons', 'rail_markup_rules',
-        'japan_rail_commercial_products'
+        'japan_rail_commercial_products', 'master_vehicles', 'master_yachts', 'master_ferries'
       ];
       const isAdminCollection = cmsCollections.includes(collectionName);
       const effectiveEmail = auth.currentUser?.email || currentAuthUser?.email || data?.updatedByEmail || 'business@theunbound.in';
-      const effectiveRole = (data?.updatedByRole === 'ADMIN' || isAdminCollection || isMasterAdminEmail(effectiveEmail) || currentAuthUser?.role === 'ADMIN' || (currentAuthUser?.role as any) === 'SUPER_ADMIN')
-        ? 'ADMIN'
-        : (currentAuthUser?.role || (auth.currentUser ? 'B2B_AGENT' : 'ADMIN'));
+      const isOperationalAssetCol = collectionName === 'master_vehicles' || collectionName === 'master_yachts' || collectionName === 'master_ferries';
+      const effectiveRole = isOperationalAssetCol
+        ? (currentAuthUser?.role || (isMasterAdminEmail(effectiveEmail) ? 'ADMIN' : (auth.currentUser ? 'B2B_AGENT' : '')))
+        : ((data?.updatedByRole === 'ADMIN' || isAdminCollection || isMasterAdminEmail(effectiveEmail) || currentAuthUser?.role === 'ADMIN' || (currentAuthUser?.role as any) === 'SUPER_ADMIN')
+            ? 'ADMIN'
+            : (currentAuthUser?.role || (auth.currentUser ? 'B2B_AGENT' : 'ADMIN')));
       const effectiveUid = auth.currentUser?.uid || currentAuthUser?.id || data?.updatedBy || data?.createdBy || 'usr-admin-business';
 
       let enrichedData: any = {
@@ -1524,6 +1606,12 @@ export class AppDatabase {
       `vip_ground_services_${recordId}`,
       `ConnectivityPlan_${recordId}`,
       `connectivity_plans_${recordId}`,
+      `VehicleMaster_${recordId}`,
+      `master_vehicles_${recordId}`,
+      `YachtMaster_${recordId}`,
+      `master_yachts_${recordId}`,
+      `FerryMaster_${recordId}`,
+      `master_ferries_${recordId}`,
       `User_${recordId}`
     ];
 
@@ -1956,6 +2044,13 @@ export class AppDatabase {
       if ((a.isPublished ?? '') !== (b.isPublished ?? '')) return false;
       if ((a.snapshotHash || '') !== (b.snapshotHash || '')) return false;
       if ((a.name || a.title || '') !== (b.name || b.title || '')) return false;
+      if ((a.model || '') !== (b.model || '')) return false;
+      if ((a.seatingCapacity ?? '') !== (b.seatingCapacity ?? '')) return false;
+      if ((a.luggageCapacity ?? '') !== (b.luggageCapacity ?? '')) return false;
+      if ((a.capacity ?? '') !== (b.capacity ?? '')) return false;
+      if ((a.hubId || '') !== (b.hubId || '')) return false;
+      if ((a.destinationId || '') !== (b.destinationId || '')) return false;
+      if ((a.route || '') !== (b.route || '')) return false;
       if (!aTime && !aVer && !a.snapshotHash) {
         return false;
       }
@@ -1995,7 +2090,7 @@ export class AppDatabase {
             }
           }
 
-          const item = transformDoc ? transformDoc(raw, docSnap.id) : (raw as T);
+          const item = transformDoc ? transformDoc(raw, docSnap.id) : ({ ...raw, id: (raw as any).id || docSnap.id } as T);
           if (item) {
             const itemIsSoftDeletedBooking =
               collectionName === 'bookings' &&
@@ -2010,6 +2105,10 @@ export class AppDatabase {
             }
           }
         });
+      }
+      if (collectionName === 'master_vehicles' || collectionName === 'master_yachts' || collectionName === 'master_ferries') {
+        this.operationalAssetSyncErrors[collectionName] = null;
+        this.hydratedAssetCollections.add(collectionName);
       }
       
       // In production mode, always commit authoritative Firestore state (including 0 items [])
@@ -2089,6 +2188,13 @@ export class AppDatabase {
         this.setItem(storageKey, list, true);
       }
     }, (err) => {
+      if (collectionName === 'master_vehicles' || collectionName === 'master_yachts' || collectionName === 'master_ferries') {
+        const errInfo = buildFirestoreErrorInfo(err, FirestoreOperationType.LIST, collectionName);
+        console.error('Firestore Error: ', JSON.stringify(errInfo));
+        this.operationalAssetSyncErrors[collectionName] = err?.message || `Failed to sync ${collectionName}`;
+        this.notify();
+        return;
+      }
       console.debug(`Firestore ${collectionName} sync note (non-blocking):`, err?.message || err);
     });
     return () => {
@@ -2177,24 +2283,128 @@ export class AppDatabase {
       entries.map(async ({ collectionName, storageKey }) => {
         if (masterDataCache.isFresh(collectionName)) return;
         try {
-          const snap = await getDocs(collection(firestoreDb, collectionName));
+          const snap = await withNetworkTimeout(
+            () => getDocs(collection(firestoreDb, collectionName)),
+            10000,
+            `Firestore read (${collectionName})`
+          );
           performanceMonitor.recordFirestoreRead(snap.size || 1);
           masterDataCache.markHydrated(collectionName);
+          if (collectionName === 'master_vehicles' || collectionName === 'master_yachts' || collectionName === 'master_ferries') {
+            this.operationalAssetSyncErrors[collectionName] = null;
+            this.hydratedAssetCollections.add(collectionName);
+          }
           if (snap.empty && envService.allowDemoData()) return;
           const list: any[] = [];
           snap.forEach((docSnap) => {
             const raw = docSnap.data();
             const id = raw.id || docSnap.id;
             if (raw.isDeleted === true || raw.status === 'DELETED') return;
-            if (deletedSet.has(docSnap.id) || deletedSet.has(id)) return;
+            const isExplicitlyActive = raw.isDeleted === false || raw.status === 'ACTIVE' || raw.status === 'INACTIVE' || raw.status === 'MAINTENANCE';
+            if (
+              !isExplicitlyActive && (
+                deletedSet.has(docSnap.id) ||
+                deletedSet.has(id) ||
+                deletedSet.has(`${collectionName}_${id}`) ||
+                (collectionName === 'master_vehicles' && deletedSet.has(`VehicleMaster_${id}`)) ||
+                (collectionName === 'master_yachts' && deletedSet.has(`YachtMaster_${id}`)) ||
+                (collectionName === 'master_ferries' && deletedSet.has(`FerryMaster_${id}`))
+              )
+            ) {
+              return;
+            }
             list.push({ ...raw, id });
           });
           this.setItem(storageKey, list, true);
-        } catch (err) {
-          console.debug(`[DB] One-shot hydration note (${collectionName}):`, err);
+        } catch (err: any) {
+          if (collectionName === 'master_vehicles' || collectionName === 'master_yachts' || collectionName === 'master_ferries') {
+            const errInfo = buildFirestoreErrorInfo(err, FirestoreOperationType.LIST, collectionName);
+            console.error('Firestore Error: ', JSON.stringify(errInfo));
+            this.operationalAssetSyncErrors[collectionName] = err?.message || `Failed to load ${collectionName}`;
+            this.notify();
+          } else {
+            console.debug(`[DB] One-shot hydration note (${collectionName}):`, err);
+          }
         }
       })
     );
+  }
+
+  public getOperationalAssetSyncError(collectionName: 'master_vehicles' | 'master_yachts' | 'master_ferries'): string | null {
+    return this.operationalAssetSyncErrors[collectionName] || null;
+  }
+
+  public isOperationalAssetCollectionHydrated(collectionName: 'master_vehicles' | 'master_yachts' | 'master_ferries'): boolean {
+    return this.hydratedAssetCollections.has(collectionName) || masterDataCache.isFresh(collectionName);
+  }
+
+  public async fetchOperationalAssetCollectionFromFirestore<T extends { id: string }>(
+    collectionName: 'master_vehicles' | 'master_yachts' | 'master_ferries'
+  ): Promise<T[]> {
+    const deletedSet = this.getDeletedEntityIds();
+    try {
+      const snap = await withNetworkTimeout(
+        getDocsFromServer(collection(firestoreDb, collectionName)),
+        12000,
+        `Firestore server read (${collectionName})`
+      );
+      performanceMonitor.recordFirestoreRead(snap.size || 1);
+      masterDataCache.markHydrated(collectionName);
+      this.operationalAssetSyncErrors[collectionName] = null;
+      this.hydratedAssetCollections.add(collectionName);
+
+      if (snap.empty && envService.allowDemoData()) {
+        return this.getItem<T[]>(collectionName, []);
+      }
+
+      const list: T[] = [];
+      snap.forEach((docSnap) => {
+        const raw = docSnap.data();
+        const id = raw.id || docSnap.id;
+        if (raw.isDeleted === true || raw.status === 'DELETED') return;
+        const isExplicitlyActive = raw.isDeleted === false || raw.status === 'ACTIVE' || raw.status === 'INACTIVE' || raw.status === 'MAINTENANCE';
+        if (
+          !isExplicitlyActive && (
+            deletedSet.has(docSnap.id) ||
+            deletedSet.has(id) ||
+            deletedSet.has(`${collectionName}_${id}`) ||
+            (collectionName === 'master_vehicles' && deletedSet.has(`VehicleMaster_${id}`)) ||
+            (collectionName === 'master_yachts' && deletedSet.has(`YachtMaster_${id}`)) ||
+            (collectionName === 'master_ferries' && deletedSet.has(`FerryMaster_${id}`))
+          )
+        ) {
+          return;
+        }
+        list.push({ ...raw, id } as T);
+      });
+      this.setItem(collectionName, list, true);
+      return list;
+    } catch (err: any) {
+      this.operationalAssetSyncErrors[collectionName] = err?.message || `Failed to load ${collectionName} from Firestore`;
+      this.notify();
+      handleFirestoreError(err, FirestoreOperationType.LIST, collectionName);
+    }
+  }
+
+  public async fetchVehiclesFromFirestore(): Promise<VehicleMaster[]> {
+    return this.fetchOperationalAssetCollectionFromFirestore<VehicleMaster>('master_vehicles');
+  }
+
+  public async refreshOperationalAssetMastersAsync(force: boolean = true): Promise<void> {
+    if (force) {
+      masterDataCache.invalidateHydration('master_vehicles');
+      masterDataCache.invalidateHydration('master_yachts');
+      masterDataCache.invalidateHydration('master_ferries');
+    }
+    const results = await Promise.allSettled([
+      this.fetchOperationalAssetCollectionFromFirestore<VehicleMaster>('master_vehicles'),
+      this.fetchOperationalAssetCollectionFromFirestore<YachtMaster>('master_yachts'),
+      this.fetchOperationalAssetCollectionFromFirestore<FerryMaster>('master_ferries')
+    ]);
+    const rejected = results.find((r): r is PromiseRejectedResult => r.status === 'rejected');
+    if (rejected) {
+      throw rejected.reason;
+    }
   }
 
   private secondaryHydrationPromise: Promise<void> | null = null;
@@ -2204,8 +2414,13 @@ export class AppDatabase {
    * and canonical image metadata lazily during browser idle time or on-demand route navigation.
    * Safe to call multiple times: deduplicates in-flight promises and respects masterDataCache TTL.
    */
-  public ensureSecondaryCollectionsHydrated(): Promise<void> {
-    if (this.secondaryHydrationPromise) return this.secondaryHydrationPromise;
+  public ensureSecondaryCollectionsHydrated(forceRefresh: boolean = false): Promise<void> {
+    if (forceRefresh) {
+      masterDataCache.invalidateHydration('master_vehicles');
+      masterDataCache.invalidateHydration('master_yachts');
+      masterDataCache.invalidateHydration('master_ferries');
+    }
+    if (!forceRefresh && this.secondaryHydrationPromise) return this.secondaryHydrationPromise;
 
     this.secondaryHydrationPromise = (async () => {
       try {
@@ -2223,7 +2438,11 @@ export class AppDatabase {
         ]);
 
         if (!masterDataCache.isFresh('custom_pages')) {
-          getDocs(collection(firestoreDb, 'custom_pages')).then((snapshot) => {
+          withNetworkTimeout(
+            () => getDocs(collection(firestoreDb, 'custom_pages')),
+            10000,
+            'Firestore read (custom_pages)'
+          ).then((snapshot) => {
             performanceMonitor.recordFirestoreRead(snapshot.size || 1);
             masterDataCache.markHydrated('custom_pages');
             if (!snapshot.empty) {
@@ -2241,7 +2460,11 @@ export class AppDatabase {
         }
 
         if (!masterDataCache.isFresh('image_metadata')) {
-          getDocs(collection(firestoreDb, 'image_metadata')).then((snapshot) => {
+          withNetworkTimeout(
+            () => getDocs(collection(firestoreDb, 'image_metadata')),
+            10000,
+            'Firestore read (image_metadata)'
+          ).then((snapshot) => {
             performanceMonitor.recordFirestoreRead(snapshot.size || 1);
             masterDataCache.markHydrated('image_metadata');
             if (!snapshot.empty) {
@@ -2272,7 +2495,11 @@ export class AppDatabase {
   private async hydrateCampaignsOneShot(): Promise<void> {
     if (masterDataCache.isFresh('campaigns')) return;
     try {
-      const snapshot = await getDocs(collection(firestoreDb, 'campaigns'));
+      const snapshot = await withNetworkTimeout(
+        () => getDocs(collection(firestoreDb, 'campaigns')),
+        10000,
+        'Firestore read (campaigns)'
+      );
       performanceMonitor.recordFirestoreRead(snapshot.size || 1);
       masterDataCache.markHydrated('campaigns');
       const deletedSet = this.getDeletedEntityIds();
@@ -2465,6 +2692,7 @@ export class AppDatabase {
       this.setItem('job_sheets', [], true);
       this.setItem('wishlist_folders', [], true);
       this.setItem('wishlist_items', [], true);
+      this.setItem('booking_orders', [], true);
       return;
     }
 
@@ -2503,6 +2731,7 @@ export class AppDatabase {
             this.syncCollectionSafely<B2BTask>('b2b_tasks', 'b2b_tasks'),
             this.syncCollectionSafely<CalendarTask>('calendar_tasks', 'calendar_tasks'),
             this.syncCollectionSafely<Supplier>('suppliers', 'suppliers'),
+            this.syncCollectionSafely<BookingOrder>('booking_orders', 'booking_orders'),
             this.syncCollectionSafely<LeadStageConfig>('lead_stages', 'lead_stages'),
             this.syncCollectionSafely<AccountManagerAssignmentHistory>('account_manager_assignment_history', 'account_manager_assignment_history')
           );
@@ -2548,6 +2777,8 @@ export class AppDatabase {
           // Hydrate Admin-only marketing campaigns once cleanly
           void this.hydrateCampaignsOneShot();
         } else {
+          // External B2B Agents & Buyers: never retain internal booking orders or allocations
+          this.setItem('booking_orders', [], true);
           // External B2B Agents: Query strictly scoped to their own records to satisfy firestore.rules
           const uid = fbUser.uid || user.id;
 
@@ -2628,6 +2859,7 @@ export class AppDatabase {
           );
 
           this.authenticatedUnsubscribers.push(
+            this.syncCollectionSafely<Company>('companies', 'companies'),
             this.syncQuerySafely<Quotation>(scopedQuotesQuery, 'saved_quotes'),
             this.syncQuerySafely<Booking>(scopedBookingsQuery, 'bookings'),
             this.syncQuerySafely<PassengerComplianceDocument>(scopedPassengerDocsQuery, 'booking_passenger_documents'),
@@ -2669,7 +2901,11 @@ export class AppDatabase {
       const tombEntry = collectionsToHydrate[0];
       if (force || !masterDataCache.isFresh(tombEntry.collectionName)) {
         try {
-          const snap = await getDocs(collection(firestoreDb, tombEntry.collectionName));
+          const snap = await withNetworkTimeout(
+            () => getDocs(collection(firestoreDb, tombEntry.collectionName)),
+            10000,
+            `Firestore read (${tombEntry.collectionName})`
+          );
           performanceMonitor.recordFirestoreRead(snap.size || 1);
           masterDataCache.markHydrated(tombEntry.collectionName);
           const current = this.getItem<string[]>('inventory_tombstones', []);
@@ -2696,7 +2932,11 @@ export class AppDatabase {
           }
           performanceMonitor.recordCacheMiss('hydrationTTL');
           try {
-            const snap = await getDocs(collection(firestoreDb, collectionName));
+            const snap = await withNetworkTimeout(
+              () => getDocs(collection(firestoreDb, collectionName)),
+              10000,
+              `Firestore read (${collectionName})`
+            );
             performanceMonitor.recordFirestoreRead(snap.size || 1);
             masterDataCache.markHydrated(collectionName);
             const list: any[] = [];
@@ -2720,6 +2960,7 @@ export class AppDatabase {
   private async initFirestoreSync(): Promise<void> {
     if (this.isFirestoreInitialized || typeof window === 'undefined') return;
     this.isFirestoreInitialized = true;
+    void testConnection();
 
     try {
       // 0. Synchronize Authoritative Inventory Tombstones
@@ -2759,7 +3000,11 @@ export class AppDatabase {
         this.syncCollectionSafely<SurchargeProductMapping>('surcharge_product_mappings', 'surcharge_product_mappings')
       );
 
-      // 2. Wave 1 (200ms): Essential Reference, Navigation, Visa & Rail Pricing Collections (One-shot parallel)
+      // 2. Wave 1: Essential Reference, Navigation, Visa & Rail Pricing Collections (One-shot parallel)
+      const constrained = isConstrainedNetwork() || isLowSpecDevice();
+      const wave1DelayMs = constrained ? 450 : 200;
+      const wave2DelayMs = constrained ? 3200 : 1800;
+
       setTimeout(() => {
         void this.hydrateCollectionsOneShot([
           { collectionName: 'regions', storageKey: 'regions' },
@@ -2774,7 +3019,11 @@ export class AppDatabase {
 
         // Hydrate menu_items once with deleted tombstone filtering
         if (!masterDataCache.isFresh('menu_items')) {
-          getDocs(collection(firestoreDb, 'menu_items')).then((snapshot) => {
+          withNetworkTimeout(
+            () => getDocs(collection(firestoreDb, 'menu_items')),
+            10000,
+            'Firestore read (menu_items)'
+          ).then((snapshot) => {
             performanceMonitor.recordFirestoreRead(snapshot.size || 1);
             masterDataCache.markHydrated('menu_items');
             if (!snapshot.empty) {
@@ -2793,7 +3042,11 @@ export class AppDatabase {
 
         // Hydrate rail_markup_rules once cleanly
         if (!masterDataCache.isFresh('rail_markup_rules')) {
-          getDocs(collection(firestoreDb, 'rail_markup_rules')).then((snapshot) => {
+          withNetworkTimeout(
+            () => getDocs(collection(firestoreDb, 'rail_markup_rules')),
+            10000,
+            'Firestore read (rail_markup_rules)'
+          ).then((snapshot) => {
             performanceMonitor.recordFirestoreRead(snapshot.size || 1);
             masterDataCache.markHydrated('rail_markup_rules');
             if (!snapshot.empty) {
@@ -2808,9 +3061,9 @@ export class AppDatabase {
             }
           }).catch(() => {});
         }
-      }, 200);
+      }, wave1DelayMs);
 
-      // 3. Wave 2 (Idle / 1800ms): Secondary public content, ancillary plans, fleet masters & image metadata
+      // 3. Wave 2 (Idle): Secondary public content, ancillary plans, fleet masters & image metadata
       // Deferred off the initial render critical path so older PCs and mobile connections become interactive immediately.
       const runWave2 = () => {
         void this.ensureSecondaryCollectionsHydrated();
@@ -2822,7 +3075,7 @@ export class AppDatabase {
         } else {
           runWave2();
         }
-      }, 1800);
+      }, wave2DelayMs);
 
       // Check if user is already authenticated at init
       if (auth.currentUser) {
@@ -5504,46 +5757,8 @@ export class AppDatabase {
     recordId: string,
     user: User | null
   ): Promise<SecureDeleteResult> {
-    const res = this.secureDeleteRecord(entityType, recordId, user);
-    if (!res.success) {
-      return res;
-    }
-    try {
-      const colMap: Record<string, string> = {
-        Product: 'products',
-        Hotel: 'hotels',
-        Package: 'b2b_packages',
-        B2BPackage: 'b2b_packages',
-        MasterRegion: 'master_regions',
-        Destination: 'destinations',
-        CityHub: 'city_hubs',
-        CustomPage: 'custom_pages',
-        Blog: 'blog_articles',
-        BlogArticle: 'blog_articles',
-        User: 'users',
-        Booking: 'bookings',
-        Lead: 'leads',
-        TravelLead: 'leads',
-        HotelRoom: 'hotel_rooms',
-        HotelRate: 'hotel_rates',
-        HotelMealPlan: 'hotel_meal_plans',
-        ProductRate: 'product_pricing_rates',
-        ProductCapacity: 'product_capacities',
-        TransferRoute: 'transfer_routes',
-        TransferRate: 'transfer_rates',
-        Visa: 'visas',
-        VisaRate: 'visa_rates',
-        TravelProtectionPlan: 'travel_protection_plans',
-        VipGroundService: 'vip_ground_services',
-        ConnectivityPlan: 'connectivity_plans',
-        PackageItem: 'package_items'
-      };
-      const col = colMap[entityType] || entityType.toLowerCase() + 's';
-      await this.deleteFirestoreDocAsync(col, recordId, { entityType });
-    } catch (e: any) {
-      console.warn(`[DB] deleteRecordAsync note (${entityType}/${recordId}):`, e);
-    }
-    return res;
+    const { executeDeleteRecordAsync } = await import('./dbAsyncCrudOps');
+    return executeDeleteRecordAsync(this, entityType, recordId, user);
   }
 
   // ==========================================
@@ -5741,66 +5956,8 @@ export class AppDatabase {
     user: User | null,
     options?: { forceHardDelete?: boolean }
   ): Promise<SecureDeleteResult> {
-    const res = this.secureDeleteRecord(entityType, recordId, user, options);
-    if (!res.success) return res;
-
-    let col = '';
-    switch (entityType) {
-      case 'Product': col = 'products'; break;
-      case 'Hotel': col = 'hotels'; break;
-      case 'Package': col = 'b2b_packages'; break;
-      case 'CityHub': col = 'city_hubs'; break;
-      case 'Destination': col = 'destinations'; break;
-      case 'MasterRegion': col = 'master_regions'; break;
-      case 'DestinationRegion': col = 'regions'; break;
-      case 'DestinationFAQ': col = 'faqs'; break;
-      case 'Blog': col = 'blog_articles'; break;
-      case 'Review': col = 'google_reviews'; break;
-      case 'Promotion': col = 'promotions'; break;
-      case 'GalleryImage': col = 'gallery_items'; break;
-      case 'Visa': case 'VisaRequirement': col = 'visas'; break;
-      case 'TravelProtectionPlan': col = 'travel_protection_plans'; break;
-      case 'VipGroundService': col = 'vip_ground_services'; break;
-      case 'ConnectivityPlan': col = 'connectivity_plans'; break;
-      case 'CustomPage': col = 'custom_pages'; break;
-      case 'MenuItem': col = 'menu_items'; break;
-      case 'Quote': col = 'quotations'; break;
-      case 'Lead': col = 'leads'; break;
-      case 'RosterResource': col = 'roster_resources'; break;
-      case 'CalendarTask': col = 'calendar_tasks'; break;
-      default: col = entityType.toLowerCase() + 's'; break;
-    }
-
-    if (col && !(entityType === 'Booking' && res.action !== 'DELETED')) {
-      await this.deleteFirestoreDocAsync(col, recordId, {
-        entityType,
-        recordId,
-        deletedBy: user?.email || user?.name || 'Admin'
-      });
-    }
-
-    if (entityType === 'User') {
-      try {
-        const actor = user || this.getCurrentUser();
-        const targetUser = this.getUserById(recordId);
-        await fetch(`/api/admin/users/${recordId}/delete`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            actorUid: actor?.id,
-            actorEmail: actor?.email,
-            actorRole: actor?.role,
-            targetEmail: targetUser?.email,
-            targetRole: targetUser?.role
-          })
-        }).catch(e => console.debug('[DB] Backend delete user notice:', e));
-      } catch (err) {
-        console.debug('[DB] Backend delete user notice:', err);
-      }
-    }
-
-    this.notify();
-    return res;
+    const { executeSecureDeleteRecordAsync } = await import('./dbAsyncCrudOps');
+    return executeSecureDeleteRecordAsync(this, entityType, recordId, user, options);
   }
 
   public async secureArchiveRecordAsync(
@@ -5808,45 +5965,8 @@ export class AppDatabase {
     recordId: string,
     user: User | null
   ): Promise<SecureDeleteResult> {
-    const res = this.secureArchiveRecord(entityType, recordId, user);
-    if (!res.success) return res;
-
-    let col = '';
-    switch (entityType) {
-      case 'User': col = 'users'; break;
-      case 'Product': col = 'products'; break;
-      case 'Hotel': col = 'hotels'; break;
-      case 'Package': col = 'b2b_packages'; break;
-      case 'CityHub': col = 'city_hubs'; break;
-      case 'Destination': col = 'destinations'; break;
-      case 'MasterRegion': col = 'master_regions'; break;
-      case 'DestinationRegion': col = 'regions'; break;
-      case 'DestinationFAQ': col = 'faqs'; break;
-      case 'Blog': col = 'blog_articles'; break;
-      case 'Review': col = 'google_reviews'; break;
-      case 'Promotion': col = 'promotions'; break;
-      case 'Visa': case 'VisaRequirement': col = 'visas'; break;
-      case 'TravelProtectionPlan': col = 'travel_protection_plans'; break;
-      case 'VipGroundService': col = 'vip_ground_services'; break;
-      case 'ConnectivityPlan': col = 'connectivity_plans'; break;
-      case 'CustomPage': col = 'custom_pages'; break;
-      default: col = entityType.toLowerCase() + 's'; break;
-    }
-
-    if (col) {
-      try {
-        await setDoc(doc(firestoreDb, col, recordId), {
-          status: 'ARCHIVED',
-          isArchived: true,
-          archivedAt: new Date().toISOString()
-        }, { merge: true });
-      } catch (e) {
-        console.debug('Firestore archive note:', e);
-      }
-    }
-
-    this.notify();
-    return res;
+    const { executeSecureArchiveRecordAsync } = await import('./dbAsyncCrudOps');
+    return executeSecureArchiveRecordAsync(this, entityType, recordId, user);
   }
 
   // ==========================================
@@ -6114,24 +6234,200 @@ export class AppDatabase {
   // OPERATIONAL ASSET MASTERS (Vehicles, Yachts, Ferries)
   // Authoritative operational master inventory
   // ==========================================
+  private assertAuthorizedAssetMutationActor(user?: User | null): User {
+    const allowedRoles = ['ADMIN', 'SUPER_ADMIN', 'TEAM_MEMBER', 'DMC_STAFF'];
+    const actor = user ?? currentAuthUser;
+    if (!actor || !allowedRoles.includes(actor.role)) {
+      throw new Error('Unauthorized: Only authenticated Administrators or internal team members may modify Operational Master Inventory records.');
+    }
+    return actor;
+  }
+
+  private generateCollisionSafeAssetId(prefix: string, existingIds: Set<string>): string {
+    for (let attempt = 0; attempt < 25; attempt += 1) {
+      const timePart = Date.now().toString(36).slice(-4);
+      const randPart = Math.random().toString(36).slice(2, 6);
+      const candidate = `${prefix}-${timePart}${randPart}`.replace(/[^a-zA-Z0-9_-]/g, '');
+      if (!existingIds.has(candidate)) {
+        return candidate;
+      }
+    }
+    return `${prefix}-${Date.now()}-${Math.floor(1000 + Math.random() * 9000)}`;
+  }
+
+  private buildAuthoritativeAssetMetadata(actor: User) {
+    const effectiveEmail = auth.currentUser?.email || actor.email || '';
+    const effectiveRole = actor.role;
+    const effectiveUid = auth.currentUser?.uid || actor.id;
+    return {
+      updatedBy: effectiveUid,
+      updatedByEmail: effectiveEmail,
+      updatedByRole: effectiveRole,
+      isDeleted: false
+    };
+  }
+
   public getVehicles(): VehicleMaster[] {
     const deleted = this.getDeletedEntityIds();
     const raw = this.getItem<VehicleMaster[]>('master_vehicles', this.getSeedBundle()?.INITIAL_VEHICLES || []);
-    return raw.filter(v => v && v.id && !deleted.has(v.id) && !deleted.has(`VehicleMaster_${v.id}`));
+    return raw.filter(
+      v =>
+        v &&
+        v.id &&
+        (v as any).isDeleted !== true &&
+        (v.status as string) !== 'DELETED' &&
+        (
+          (v as any).isDeleted === false ||
+          (
+            !deleted.has(v.id) &&
+            !deleted.has(`VehicleMaster_${v.id}`) &&
+            !deleted.has(`master_vehicles_${v.id}`)
+          )
+        )
+    );
+  }
+
+  public async saveVehicleAsync(
+    vehicle: VehicleMaster,
+    user?: User | null,
+    options?: { isNew?: boolean }
+  ): Promise<VehicleMaster> {
+    const actor = this.assertAuthorizedAssetMutationActor(user);
+    const list = this.getVehicles();
+    const existingIds = new Set(list.map(v => v.id));
+    let resolvedId = (vehicle.id || '').trim();
+    if (!resolvedId) {
+      resolvedId = this.generateCollisionSafeAssetId('veh', existingIds);
+    }
+
+    let existing = list.find(v => v.id === resolvedId);
+    if (options?.isNew && existing) {
+      throw new Error(`Duplicate Vehicle ID "${resolvedId}" already exists. Please use a unique ID.`);
+    }
+
+    // Check live Firestore document if editing or verifying existing record not yet in memory cache
+    if (!existing && !options?.isNew) {
+      try {
+        const existingSnap = await withBoundedTimeout(
+          getDocFromServer(doc(firestoreDb, 'master_vehicles', resolvedId)),
+          8000,
+          `Firestore read (master_vehicles/${resolvedId})`,
+          'FIRESTORE_READ_TIMEOUT'
+        );
+        if (existingSnap.exists()) {
+          const rawExisting = existingSnap.data() as VehicleMaster;
+          if ((rawExisting as any).isDeleted !== true && (rawExisting.status as string) !== 'DELETED') {
+            existing = { ...rawExisting, id: existingSnap.id };
+          }
+        }
+      } catch (readErr: any) {
+        // Ignore only if simply not found; propagate permission/network issues cleanly if write also fails
+        console.debug(`[DB] Pre-edit lookup note for master_vehicles/${resolvedId}:`, readErr?.message || readErr);
+      }
+    } else if (options?.isNew) {
+      try {
+        const collisionSnap = await withBoundedTimeout(
+          getDocFromServer(doc(firestoreDb, 'master_vehicles', resolvedId)),
+          8000,
+          `Firestore uniqueness check (master_vehicles/${resolvedId})`,
+          'FIRESTORE_READ_TIMEOUT'
+        );
+        if (collisionSnap.exists() && (collisionSnap.data() as any)?.isDeleted !== true) {
+          throw new Error(`Vehicle ID "${resolvedId}" already exists in Firestore.`);
+        }
+      } catch (checkErr: any) {
+        if (checkErr?.message?.includes('already exists in Firestore')) {
+          throw checkErr;
+        }
+      }
+    }
+
+    const now = new Date().toISOString();
+    const updated: VehicleMaster = {
+      ...(existing || {}),
+      ...vehicle,
+      id: resolvedId,
+      name: (vehicle.name || '').trim(),
+      model: (vehicle.model || '').trim(),
+      type: (vehicle.type || existing?.type || 'Executive MPV').trim(),
+      classification: (vehicle.classification || existing?.classification || 'Executive MPV / Van (4–7 Seats)').trim(),
+      manufacturer: (vehicle.manufacturer || existing?.manufacturer || 'Toyota').trim(),
+      seatingCapacity: Number(vehicle.seatingCapacity),
+      luggageCapacity: Number(vehicle.luggageCapacity ?? existing?.luggageCapacity ?? 0),
+      status: vehicle.status || existing?.status || 'ACTIVE',
+      updatedAt: now,
+      createdAt: existing?.createdAt || vehicle.createdAt || now
+    };
+
+    const firestorePayload = cleanForFirestore({
+      ...updated,
+      ...this.buildAuthoritativeAssetMetadata(actor)
+    });
+
+    const docPath = `master_vehicles/${updated.id}`;
+    try {
+      performanceMonitor.recordFirestoreWrite(1);
+      await withBoundedTimeout(
+        setDoc(doc(firestoreDb, 'master_vehicles', updated.id), firestorePayload, { merge: true }),
+        12000,
+        `Firestore write (${docPath})`,
+        'FIRESTORE_WRITE_TIMEOUT'
+      );
+      const readBackSnap = await withBoundedTimeout(
+        getDocFromServer(doc(firestoreDb, 'master_vehicles', updated.id)),
+        10000,
+        `Firestore verification (${docPath})`,
+        'FIRESTORE_READ_TIMEOUT'
+      );
+      if (!readBackSnap.exists()) {
+        throw new Error(`Firestore read-back verification failed for ${docPath}.`);
+      }
+      const persisted = { ...(readBackSnap.data() as VehicleMaster), id: readBackSnap.id };
+
+      this.unmarkEntityDeleted('master_vehicles', persisted.id);
+      const nextList = [...this.getVehicles()];
+      const idx = nextList.findIndex(v => v.id === persisted.id);
+      if (idx >= 0) {
+        nextList[idx] = persisted;
+      } else {
+        nextList.push(persisted);
+      }
+      this.setItem('master_vehicles', nextList);
+      this.logAudit(
+        actor,
+        (existing ? 'PRODUCT_UPDATED' : 'PRODUCT_CREATED') as any,
+        'Product' as any,
+        persisted.id,
+        `${existing ? 'Updated' : 'Created'} Vehicle Master record: ${persisted.name} (${persisted.model})`
+      );
+      this.notify();
+      return persisted;
+    } catch (err) {
+      handleFirestoreError(
+        err,
+        existing ? FirestoreOperationType.UPDATE : FirestoreOperationType.CREATE,
+        docPath
+      );
+    }
   }
 
   public saveVehicle(vehicle: VehicleMaster, user?: User | null): VehicleMaster {
-    if (user && user.role !== 'ADMIN' && user.role !== 'TEAM_MEMBER') {
-      throw new Error('Unauthorized: Only administrators may modify Vehicle Master records.');
-    }
+    const actor = this.assertAuthorizedAssetMutationActor(user);
     const list = this.getVehicles();
-    const idx = list.findIndex(v => v.id === vehicle.id);
+    const idx = vehicle.id ? list.findIndex(v => v.id === vehicle.id) : -1;
+    const existing = idx >= 0 ? list[idx] : undefined;
     const now = new Date().toISOString();
+    let resolvedId = (vehicle.id || '').trim();
+    if (!resolvedId) {
+      resolvedId = this.generateCollisionSafeAssetId('veh', new Set(list.map(v => v.id)));
+    }
     const updated: VehicleMaster = {
+      ...(existing || {}),
       ...vehicle,
-      id: vehicle.id || `veh-${Date.now()}-${Math.random().toString(36).substr(2, 4)}`,
+      id: resolvedId,
+      status: vehicle.status || existing?.status || 'ACTIVE',
       updatedAt: now,
-      createdAt: vehicle.createdAt || now
+      createdAt: existing?.createdAt || vehicle.createdAt || now
     };
     if (idx >= 0) {
       list[idx] = updated;
@@ -6142,7 +6438,7 @@ export class AppDatabase {
     this.setItem('master_vehicles', list);
     this.syncFirestoreDoc('master_vehicles', updated.id, updated);
     this.logAudit(
-      user || null,
+      actor,
       (idx >= 0 ? 'PRODUCT_UPDATED' : 'PRODUCT_CREATED') as any,
       'Product' as any,
       updated.id,
@@ -6152,10 +6448,38 @@ export class AppDatabase {
     return updated;
   }
 
-  public deleteVehicle(id: string, user?: User | null): boolean {
-    if (user && (user.role === 'B2B_AGENT' || user.role === 'BUYER')) {
-      throw new Error('Permission Denied: B2B Agents and Buyers cannot delete Vehicle inventory.');
+  public async deleteVehicleAsync(id: string, user?: User | null): Promise<boolean> {
+    const actor = this.assertAuthorizedAssetMutationActor(user);
+    const list = this.getVehicles();
+    const target = list.find(v => v.id === id);
+    const docPath = `master_vehicles/${id}`;
+
+    try {
+      await withBoundedTimeout(
+        deleteDoc(doc(firestoreDb, 'master_vehicles', id)),
+        12000,
+        `Firestore delete (${docPath})`,
+        'FIRESTORE_DELETE_TIMEOUT'
+      );
+      const filtered = list.filter(v => v.id !== id);
+      this.setItem('master_vehicles', filtered);
+      this.markEntityDeleted('master_vehicles', id, { name: target?.name, model: target?.model });
+      this.logAudit(
+        actor,
+        'PRODUCT_ARCHIVED' as any,
+        'Product' as any,
+        id,
+        `Deleted Vehicle Master record: ${target?.name || id}${target?.model ? ` (${target.model})` : ''}`
+      );
+      this.notify();
+      return true;
+    } catch (err) {
+      handleFirestoreError(err, FirestoreOperationType.DELETE, docPath);
     }
+  }
+
+  public deleteVehicle(id: string, user?: User | null): boolean {
+    const actor = this.assertAuthorizedAssetMutationActor(user);
     const list = this.getVehicles();
     const target = list.find(v => v.id === id);
     if (!target) return false;
@@ -6165,7 +6489,7 @@ export class AppDatabase {
     this.markEntityDeleted('master_vehicles', id, { name: target.name, model: target.model });
     this.deleteFirestoreDocAsync('master_vehicles', id);
     this.logAudit(
-      user || null,
+      actor,
       'PRODUCT_ARCHIVED' as any,
       'Product' as any,
       id,
@@ -6178,21 +6502,105 @@ export class AppDatabase {
   public getYachts(): YachtMaster[] {
     const deleted = this.getDeletedEntityIds();
     const raw = this.getItem<YachtMaster[]>('master_yachts', this.getSeedBundle()?.INITIAL_YACHTS || []);
-    return raw.filter(y => y && y.id && !deleted.has(y.id) && !deleted.has(`YachtMaster_${y.id}`));
+    return raw.filter(
+      y =>
+        y &&
+        y.id &&
+        (y as any).isDeleted !== true &&
+        (y.status as string) !== 'DELETED' &&
+        (
+          (y as any).isDeleted === false ||
+          (
+            !deleted.has(y.id) &&
+            !deleted.has(`YachtMaster_${y.id}`) &&
+            !deleted.has(`master_yachts_${y.id}`)
+          )
+        )
+    );
+  }
+
+  public async saveYachtAsync(
+    yacht: YachtMaster,
+    user?: User | null,
+    options?: { isNew?: boolean }
+  ): Promise<YachtMaster> {
+    const actor = this.assertAuthorizedAssetMutationActor(user);
+    const list = this.getYachts();
+    const resolvedId = (yacht.id || '').trim() || this.generateCollisionSafeAssetId('yacht', new Set(list.map(y => y.id)));
+    const existing = list.find(y => y.id === resolvedId);
+    if (options?.isNew && existing) {
+      throw new Error(`Duplicate Yacht ID "${resolvedId}" already exists.`);
+    }
+    const now = new Date().toISOString();
+    const updated: YachtMaster = {
+      ...(existing || {}),
+      ...yacht,
+      id: resolvedId,
+      name: (yacht.name || '').trim(),
+      model: (yacht.model || '').trim(),
+      status: yacht.status || existing?.status || 'ACTIVE',
+      updatedAt: now,
+      createdAt: existing?.createdAt || yacht.createdAt || now
+    };
+    const firestorePayload = cleanForFirestore({
+      ...updated,
+      ...this.buildAuthoritativeAssetMetadata(actor)
+    });
+    const docPath = `master_yachts/${updated.id}`;
+    try {
+      performanceMonitor.recordFirestoreWrite(1);
+      await withBoundedTimeout(
+        setDoc(doc(firestoreDb, 'master_yachts', updated.id), firestorePayload, { merge: true }),
+        12000,
+        `Firestore write (${docPath})`,
+        'FIRESTORE_WRITE_TIMEOUT'
+      );
+      const readBackSnap = await withBoundedTimeout(
+        getDocFromServer(doc(firestoreDb, 'master_yachts', updated.id)),
+        10000,
+        `Firestore verification (${docPath})`,
+        'FIRESTORE_READ_TIMEOUT'
+      );
+      const persisted = readBackSnap.exists()
+        ? ({ ...(readBackSnap.data() as YachtMaster), id: readBackSnap.id })
+        : updated;
+      this.unmarkEntityDeleted('master_yachts', persisted.id);
+      const nextList = [...this.getYachts()];
+      const idx = nextList.findIndex(y => y.id === persisted.id);
+      if (idx >= 0) nextList[idx] = persisted;
+      else nextList.push(persisted);
+      this.setItem('master_yachts', nextList);
+      this.logAudit(
+        actor,
+        (existing ? 'PRODUCT_UPDATED' : 'PRODUCT_CREATED') as any,
+        'Product' as any,
+        persisted.id,
+        `Saved Yacht Master record: ${persisted.name} (${persisted.model})`
+      );
+      this.notify();
+      return persisted;
+    } catch (err) {
+      handleFirestoreError(
+        err,
+        existing ? FirestoreOperationType.UPDATE : FirestoreOperationType.CREATE,
+        docPath
+      );
+    }
   }
 
   public saveYacht(yacht: YachtMaster, user?: User | null): YachtMaster {
-    if (user && user.role !== 'ADMIN' && user.role !== 'TEAM_MEMBER') {
-      throw new Error('Unauthorized: Only administrators may modify Yacht Master records.');
-    }
+    const actor = this.assertAuthorizedAssetMutationActor(user);
     const list = this.getYachts();
-    const idx = list.findIndex(y => y.id === yacht.id);
+    const idx = yacht.id ? list.findIndex(y => y.id === yacht.id) : -1;
+    const existing = idx >= 0 ? list[idx] : undefined;
     const now = new Date().toISOString();
     const updated: YachtMaster = {
+      ...(existing || {}),
       ...yacht,
-      id: yacht.id || `yacht-${Date.now()}-${Math.random().toString(36).substr(2, 4)}`,
+      id: (yacht.id || '').trim() || this.generateCollisionSafeAssetId('yacht', new Set(list.map(y => y.id))),
+      status: yacht.status || existing?.status || 'ACTIVE',
       updatedAt: now,
-      createdAt: yacht.createdAt || now
+      createdAt: existing?.createdAt || yacht.createdAt || now
     };
     if (idx >= 0) {
       list[idx] = updated;
@@ -6203,7 +6611,7 @@ export class AppDatabase {
     this.setItem('master_yachts', list);
     this.syncFirestoreDoc('master_yachts', updated.id, updated);
     this.logAudit(
-      user || null,
+      actor,
       (idx >= 0 ? 'PRODUCT_UPDATED' : 'PRODUCT_CREATED') as any,
       'Product' as any,
       updated.id,
@@ -6213,10 +6621,36 @@ export class AppDatabase {
     return updated;
   }
 
-  public deleteYacht(id: string, user?: User | null): boolean {
-    if (user && (user.role === 'B2B_AGENT' || user.role === 'BUYER')) {
-      throw new Error('Permission Denied: B2B Agents and Buyers cannot delete Yacht inventory.');
+  public async deleteYachtAsync(id: string, user?: User | null): Promise<boolean> {
+    const actor = this.assertAuthorizedAssetMutationActor(user);
+    const list = this.getYachts();
+    const target = list.find(y => y.id === id);
+    const docPath = `master_yachts/${id}`;
+    try {
+      await withBoundedTimeout(
+        deleteDoc(doc(firestoreDb, 'master_yachts', id)),
+        12000,
+        `Firestore delete (${docPath})`,
+        'FIRESTORE_DELETE_TIMEOUT'
+      );
+      this.setItem('master_yachts', list.filter(y => y.id !== id));
+      this.markEntityDeleted('master_yachts', id, { name: target?.name, model: target?.model });
+      this.logAudit(
+        actor,
+        'PRODUCT_ARCHIVED' as any,
+        'Product' as any,
+        id,
+        `Deleted Yacht Master record: ${target?.name || id}`
+      );
+      this.notify();
+      return true;
+    } catch (err) {
+      handleFirestoreError(err, FirestoreOperationType.DELETE, docPath);
     }
+  }
+
+  public deleteYacht(id: string, user?: User | null): boolean {
+    const actor = this.assertAuthorizedAssetMutationActor(user);
     const list = this.getYachts();
     const target = list.find(y => y.id === id);
     if (!target) return false;
@@ -6226,7 +6660,7 @@ export class AppDatabase {
     this.markEntityDeleted('master_yachts', id, { name: target.name, model: target.model });
     this.deleteFirestoreDocAsync('master_yachts', id);
     this.logAudit(
-      user || null,
+      actor,
       'PRODUCT_ARCHIVED' as any,
       'Product' as any,
       id,
@@ -6239,21 +6673,105 @@ export class AppDatabase {
   public getFerries(): FerryMaster[] {
     const deleted = this.getDeletedEntityIds();
     const raw = this.getItem<FerryMaster[]>('master_ferries', this.getSeedBundle()?.INITIAL_FERRIES || []);
-    return raw.filter(f => f && f.id && !deleted.has(f.id) && !deleted.has(`FerryMaster_${f.id}`));
+    return raw.filter(
+      f =>
+        f &&
+        f.id &&
+        (f as any).isDeleted !== true &&
+        (f.status as string) !== 'DELETED' &&
+        (
+          (f as any).isDeleted === false ||
+          (
+            !deleted.has(f.id) &&
+            !deleted.has(`FerryMaster_${f.id}`) &&
+            !deleted.has(`master_ferries_${f.id}`)
+          )
+        )
+    );
+  }
+
+  public async saveFerryAsync(
+    ferry: FerryMaster,
+    user?: User | null,
+    options?: { isNew?: boolean }
+  ): Promise<FerryMaster> {
+    const actor = this.assertAuthorizedAssetMutationActor(user);
+    const list = this.getFerries();
+    const resolvedId = (ferry.id || '').trim() || this.generateCollisionSafeAssetId('ferry', new Set(list.map(f => f.id)));
+    const existing = list.find(f => f.id === resolvedId);
+    if (options?.isNew && existing) {
+      throw new Error(`Duplicate Ferry ID "${resolvedId}" already exists.`);
+    }
+    const now = new Date().toISOString();
+    const updated: FerryMaster = {
+      ...(existing || {}),
+      ...ferry,
+      id: resolvedId,
+      name: (ferry.name || '').trim(),
+      route: (ferry.route || '').trim(),
+      status: ferry.status || existing?.status || 'ACTIVE',
+      updatedAt: now,
+      createdAt: existing?.createdAt || ferry.createdAt || now
+    };
+    const firestorePayload = cleanForFirestore({
+      ...updated,
+      ...this.buildAuthoritativeAssetMetadata(actor)
+    });
+    const docPath = `master_ferries/${updated.id}`;
+    try {
+      performanceMonitor.recordFirestoreWrite(1);
+      await withBoundedTimeout(
+        setDoc(doc(firestoreDb, 'master_ferries', updated.id), firestorePayload, { merge: true }),
+        12000,
+        `Firestore write (${docPath})`,
+        'FIRESTORE_WRITE_TIMEOUT'
+      );
+      const readBackSnap = await withBoundedTimeout(
+        getDocFromServer(doc(firestoreDb, 'master_ferries', updated.id)),
+        10000,
+        `Firestore verification (${docPath})`,
+        'FIRESTORE_READ_TIMEOUT'
+      );
+      const persisted = readBackSnap.exists()
+        ? ({ ...(readBackSnap.data() as FerryMaster), id: readBackSnap.id })
+        : updated;
+      this.unmarkEntityDeleted('master_ferries', persisted.id);
+      const nextList = [...this.getFerries()];
+      const idx = nextList.findIndex(f => f.id === persisted.id);
+      if (idx >= 0) nextList[idx] = persisted;
+      else nextList.push(persisted);
+      this.setItem('master_ferries', nextList);
+      this.logAudit(
+        actor,
+        (existing ? 'PRODUCT_UPDATED' : 'PRODUCT_CREATED') as any,
+        'Product' as any,
+        persisted.id,
+        `Saved Ferry Master record: ${persisted.name} (${persisted.route})`
+      );
+      this.notify();
+      return persisted;
+    } catch (err) {
+      handleFirestoreError(
+        err,
+        existing ? FirestoreOperationType.UPDATE : FirestoreOperationType.CREATE,
+        docPath
+      );
+    }
   }
 
   public saveFerry(ferry: FerryMaster, user?: User | null): FerryMaster {
-    if (user && user.role !== 'ADMIN' && user.role !== 'TEAM_MEMBER') {
-      throw new Error('Unauthorized: Only administrators may modify Ferry Master records.');
-    }
+    const actor = this.assertAuthorizedAssetMutationActor(user);
     const list = this.getFerries();
-    const idx = list.findIndex(f => f.id === ferry.id);
+    const idx = ferry.id ? list.findIndex(f => f.id === ferry.id) : -1;
+    const existing = idx >= 0 ? list[idx] : undefined;
     const now = new Date().toISOString();
     const updated: FerryMaster = {
+      ...(existing || {}),
       ...ferry,
-      id: ferry.id || `ferry-${Date.now()}-${Math.random().toString(36).substr(2, 4)}`,
+      id: (ferry.id || '').trim() || this.generateCollisionSafeAssetId('ferry', new Set(list.map(f => f.id))),
+      status: ferry.status || existing?.status || 'ACTIVE',
       updatedAt: now,
-      createdAt: ferry.createdAt || now
+      createdAt: existing?.createdAt || ferry.createdAt || now
     };
     if (idx >= 0) {
       list[idx] = updated;
@@ -6264,7 +6782,7 @@ export class AppDatabase {
     this.setItem('master_ferries', list);
     this.syncFirestoreDoc('master_ferries', updated.id, updated);
     this.logAudit(
-      user || null,
+      actor,
       (idx >= 0 ? 'PRODUCT_UPDATED' : 'PRODUCT_CREATED') as any,
       'Product' as any,
       updated.id,
@@ -6274,10 +6792,36 @@ export class AppDatabase {
     return updated;
   }
 
-  public deleteFerry(id: string, user?: User | null): boolean {
-    if (user && (user.role === 'B2B_AGENT' || user.role === 'BUYER')) {
-      throw new Error('Permission Denied: B2B Agents and Buyers cannot delete Ferry inventory.');
+  public async deleteFerryAsync(id: string, user?: User | null): Promise<boolean> {
+    const actor = this.assertAuthorizedAssetMutationActor(user);
+    const list = this.getFerries();
+    const target = list.find(f => f.id === id);
+    const docPath = `master_ferries/${id}`;
+    try {
+      await withBoundedTimeout(
+        deleteDoc(doc(firestoreDb, 'master_ferries', id)),
+        12000,
+        `Firestore delete (${docPath})`,
+        'FIRESTORE_DELETE_TIMEOUT'
+      );
+      this.setItem('master_ferries', list.filter(f => f.id !== id));
+      this.markEntityDeleted('master_ferries', id, { name: target?.name, route: target?.route });
+      this.logAudit(
+        actor,
+        'PRODUCT_ARCHIVED' as any,
+        'Product' as any,
+        id,
+        `Deleted Ferry Master record: ${target?.name || id}`
+      );
+      this.notify();
+      return true;
+    } catch (err) {
+      handleFirestoreError(err, FirestoreOperationType.DELETE, docPath);
     }
+  }
+
+  public deleteFerry(id: string, user?: User | null): boolean {
+    const actor = this.assertAuthorizedAssetMutationActor(user);
     const list = this.getFerries();
     const target = list.find(f => f.id === id);
     if (!target) return false;
@@ -6287,7 +6831,7 @@ export class AppDatabase {
     this.markEntityDeleted('master_ferries', id, { name: target.name, route: target.route });
     this.deleteFirestoreDocAsync('master_ferries', id);
     this.logAudit(
-      user || null,
+      actor,
       'PRODUCT_ARCHIVED' as any,
       'Product' as any,
       id,
@@ -7933,6 +8477,51 @@ export class AppDatabase {
     canonicalImageService.notify();
     this.setItem('products', products);
     this.syncAuthoritativeMarginCacheFromProduct(savedProd, prev, user, 'PRODUCT_MANAGEMENT', false);
+
+    // When a product's authoritative category changes in Product Management, revalidate
+    // supplier eligibility across active bookings referencing this product WITHOUT silently
+    // reassigning suppliers or overwriting confirmed historical booking category snapshots.
+    if (prev && String(prev.category || '').trim() !== String(savedProd.category || '').trim()) {
+      const allBookings = this.getAllBookingsRaw();
+      const allSuppliers = this.getSuppliers();
+      const productMap = new Map<string, Product>(products.filter(p => p?.id).map(p => [p.id, p]));
+      const hotelMap = new Map<string, Hotel>(this.getHotels().filter(h => h?.id).map(h => [h.id, h]));
+      let bookingsMutated = false;
+
+      const updatedBookings = allBookings.map(b => {
+        if (b.isDeleted || b.isArchived || !Array.isArray(b.items)) return b;
+        if (!b.items.some(it => it.productId === savedProd.id)) return b;
+        const reval = revalidateBookingSupplierEligibilityForProduct(
+          b,
+          savedProd,
+          allSuppliers,
+          productMap,
+          hotelMap
+        );
+        if (!reval.changed) return b;
+        bookingsMutated = true;
+        const nextBooking: Booking = {
+          ...reval.updatedBooking,
+          updatedAt: new Date().toISOString()
+        };
+        this.syncFirestoreDoc('bookings', nextBooking.id, nextBooking);
+        if (reval.flaggedItemIds.length > 0) {
+          this.logAudit(
+            user,
+            'SUPPLIER_ELIGIBILITY_REVIEW_FLAGGED',
+            'Booking',
+            nextBooking.id,
+            `Product "${savedProd.name}" category changed (${prev.category} -> ${savedProd.category}). Flagged ${reval.flaggedItemIds.length} booking service item(s) for Admin supplier eligibility review without silent reassignment.`
+          );
+        }
+        return nextBooking;
+      });
+
+      if (bookingsMutated) {
+        this.setItem('bookings', updatedBookings);
+      }
+    }
+
     pricingCache.clearAll();
     return savedProd;
   }
@@ -7942,191 +8531,8 @@ export class AppDatabase {
    * Ensures the exact product document is updated in Firestore and verified before updating UI state.
    */
   public async saveProductAsync(product: Product, user: User | null): Promise<Product> {
-    const { savedProd, products, existingIndex, prev, primaryImageDto } = this.prepareProductForSave(product, user);
-
-    this.unmarkEntityDeleted('products', savedProd.id);
-    this.unmarkEntityDeleted('Product', savedProd.id);
-
-    const effectiveEmail = auth.currentUser?.email || currentAuthUser?.email || (savedProd as any)?.updatedByEmail || 'business@theunbound.in';
-    const effectiveUid = auth.currentUser?.uid || currentAuthUser?.id || (savedProd as any)?.updatedBy || 'usr-admin-business';
-    const enrichedData = {
-      ...savedProd,
-      updatedByRole: 'ADMIN',
-      updatedByEmail: effectiveEmail,
-      updatedBy: effectiveUid,
-      isDeleted: false
-    };
-    const cleanData = cleanForFirestore(enrichedData);
-    const docRef = doc(firestoreDb, 'products', savedProd.id);
-
-    // 1. Wait for Firestore write to succeed (throws on failure)
-    await setDoc(docRef, cleanData, { merge: true });
-
-    // 2. Read back from Firestore to reliably verify the persisted value
-    const snap = await getDoc(docRef);
-    if (!snap.exists()) {
-      throw new Error(`Firestore read-back verification failed: Document products/${savedProd.id} was not found after write.`);
-    }
-    const persistedRaw = snap.data() as Product;
-    const persistedImages = canonicalImageService.extractPersistedProductImages(persistedRaw);
-    const expectedPrimaryCheck = canonicalImageService.validateImage(savedProd.heroImage);
-    const actualPrimaryCheck = canonicalImageService.validateImage(persistedImages[0]);
-    const expectedPrimary = expectedPrimaryCheck.isValid ? expectedPrimaryCheck.cleanUrl : (savedProd.heroImage || null);
-    const actualPrimary = actualPrimaryCheck.isValid ? actualPrimaryCheck.cleanUrl : (persistedImages[0] || null);
-
-    if (expectedPrimary !== actualPrimary) {
-      throw new Error(
-        `Firestore read-back image mismatch for ${savedProd.sku || savedProd.id}: expected "${expectedPrimary}", read back "${actualPrimary}".`
-      );
-    }
-
-    const verifiedProd: Product = {
-      ...savedProd,
-      ...persistedRaw,
-      id: savedProd.id,
-      images: persistedImages,
-      heroImage: actualPrimary,
-      imageUrl: actualPrimary,
-      primaryImageId: actualPrimary ? savedProd.primaryImageId : null,
-      primaryImage: actualPrimary ? savedProd.primaryImage : null
-    };
-
-    // Synchronize dual Japan Rail Commercial Products collection if Rail product
-    const isRail = savedProd.id === 'RAIL-JP-ORD-RESERVED' ||
-                   savedProd.id === 'RAIL-JP-GREEN-RESERVED' ||
-                   savedProd.category === 'Rail' ||
-                   savedProd.category === 'Rail / Shinkansen';
-    if (isRail) {
-      const railCode = (savedProd.id === 'RAIL-JP-GREEN-RESERVED' || (savedProd.sku && savedProd.sku.includes('GRN')))
-        ? 'GREEN_RESERVED'
-        : 'ORDINARY_RESERVED';
-      const railDocRef = doc(firestoreDb, 'japan_rail_commercial_products', savedProd.id);
-      const existingRailSnap = await getDoc(railDocRef);
-      const existingRailData = existingRailSnap.exists() ? existingRailSnap.data() : {};
-
-      const existingRailPricing = (existingRailData.pricingConfiguration && typeof existingRailData.pricingConfiguration === 'object')
-        ? existingRailData.pricingConfiguration
-        : {};
-      const railMarginType = savedProd.marginType === 'FIXED' ? 'FIXED' : 'PERCENTAGE';
-      const railMarginValue = railMarginType === 'FIXED'
-        ? Number(savedProd.marginFixed ?? 0)
-        : Number(savedProd.b2bAgentMarkupPercent ?? savedProd.defaultMarkupPercent ?? existingRailPricing.marginValue ?? 12);
-
-      const railCommercialDoc = {
-        ...existingRailData,
-        id: savedProd.id,
-        productCode: railCode,
-        productName: savedProd.name,
-        category: 'RAIL',
-        destinationId: savedProd.destinationId || 'dest-japan',
-        ...(Array.isArray(savedProd.destinationIds) ? { destinationIds: savedProd.destinationIds } : {}),
-        destinationName: savedProd.destinationName || 'Japan',
-        ...(savedProd.regionId ? { regionId: savedProd.regionId } : {}),
-        ...(savedProd.regionName ? { regionName: savedProd.regionName } : {}),
-        ...(Array.isArray(savedProd.regionIds) ? { regionIds: savedProd.regionIds } : {}),
-        ...(Array.isArray(savedProd.regionNames) ? { regionNames: savedProd.regionNames } : {}),
-        ...(savedProd.hubId ? { hubId: savedProd.hubId } : {}),
-        ...(Array.isArray(savedProd.hubIds) ? { hubIds: savedProd.hubIds } : {}),
-        ...(Array.isArray(savedProd.hubNames) ? { hubNames: savedProd.hubNames } : {}),
-        productType: railCode,
-        imageUrl: actualPrimary || '',
-        heroImage: actualPrimary || '',
-        images: persistedImages,
-        nativeCurrency: savedProd.nativeCurrency || savedProd.currency || 'JPY',
-        pricingConfiguration: {
-          ...existingRailPricing,
-          marginType: railMarginType,
-          marginValue: railMarginValue
-        },
-        status: savedProd.status,
-        updatedAt: new Date().toISOString(),
-        updatedBy: user?.name || user?.email || effectiveUid || 'Admin',
-        updatedByRole: 'ADMIN',
-        updatedByEmail: effectiveEmail,
-        isDeleted: false,
-        schemaVersion: 1
-      };
-
-      await setDoc(railDocRef, cleanForFirestore(railCommercialDoc), { merge: true });
-
-      // Verify read-back from japan_rail_commercial_products
-      const railReadSnap = await getDoc(railDocRef);
-      if (!railReadSnap.exists()) {
-        throw new Error(`Firestore read-back verification failed: Document japan_rail_commercial_products/${savedProd.id} not found.`);
-      }
-      const readBackRailData = railReadSnap.data();
-      const readBackRailImg = readBackRailData.imageUrl || (Array.isArray(readBackRailData.images) ? readBackRailData.images[0] : '');
-      if (expectedPrimary && readBackRailImg !== expectedPrimary) {
-        throw new Error(`Firestore read-back image mismatch for japan_rail_commercial_products/${savedProd.id}: expected "${expectedPrimary}", read back "${readBackRailImg}".`);
-      }
-
-      // Update local storage for japan_rail_commercial_products
-      const railList = this.getJapanRailCommercialProducts();
-      const rIdx = railList.findIndex(p => p.id === savedProd.id || p.productCode === railCode);
-      if (rIdx >= 0) {
-        railList[rIdx] = { ...railList[rIdx], ...railCommercialDoc } as JapanRailCommercialProduct;
-      } else {
-        railList.push(railCommercialDoc as unknown as JapanRailCommercialProduct);
-      }
-      this.setItem('japan_rail_commercial_products', railList, false);
-      if (actualPrimary) {
-        canonicalImageService.syncImage('RAIL', savedProd.id, actualPrimary, 'PRIMARY', savedProd.name);
-      }
-    }
-
-    // 3. Sync image_metadata non-blockingly
-    if (primaryImageDto && primaryImageDto.imageId && primaryImageDto.url) {
-      const metaPayload = {
-        imageId: primaryImageDto.imageId,
-        entityType: 'PRODUCT',
-        entityId: verifiedProd.id,
-        role: 'PRIMARY',
-        sourceUrl: primaryImageDto.url,
-        storageUrl: primaryImageDto.url,
-        altText: primaryImageDto.altText || verifiedProd.name,
-        status: 'SYNCED',
-        version: primaryImageDto.version,
-        updatedAt: new Date().toISOString(),
-        updatedByRole: 'ADMIN',
-        updatedByEmail: effectiveEmail,
-        updatedBy: effectiveUid
-      };
-      this.syncFirestoreDoc('image_metadata', primaryImageDto.imageId, metaPayload);
-      if (verifiedProd.sku && verifiedProd.sku !== verifiedProd.id) {
-        const skuImageId = canonicalImageService.computeImageId('PRODUCT', verifiedProd.sku, 'PRIMARY');
-        this.syncFirestoreDoc('image_metadata', skuImageId, { ...metaPayload, imageId: skuImageId, entityId: verifiedProd.sku });
-      }
-    }
-
-    // 4. Update local application state and notify listeners
-    if (existingIndex >= 0) {
-      products[existingIndex] = verifiedProd;
-      this.logAudit(
-        user,
-        'PRODUCT_UPDATED',
-        'Product',
-        verifiedProd.id,
-        `Updated product: ${verifiedProd.name} (SKU: ${verifiedProd.sku})`,
-        prev ? JSON.stringify({ name: prev.name, price: prev.adultNetPrice, heroImage: prev.heroImage }) : undefined,
-        JSON.stringify({ name: verifiedProd.name, price: verifiedProd.adultNetPrice, heroImage: verifiedProd.heroImage })
-      );
-    } else {
-      products.unshift(verifiedProd);
-      this.logAudit(
-        user,
-        'PRODUCT_CREATED',
-        'Product',
-        verifiedProd.id,
-        `Created new product: ${verifiedProd.name} (SKU: ${verifiedProd.sku})`
-      );
-    }
-
-    canonicalImageService.extractAllImagesFromRecord(verifiedProd, 'PRODUCT', verifiedProd.id);
-    canonicalImageService.notify();
-    this.setItem('products', products);
-    this.syncAuthoritativeMarginCacheFromProduct(verifiedProd, prev, user, 'PRODUCT_MANAGEMENT', true);
-    pricingCache.clearAll();
-    return verifiedProd;
+    const { executeSaveProductAsync } = await import('./dbAsyncCrudOps');
+    return executeSaveProductAsync(this, product, user, currentAuthUser);
   }
 
   private syncAuthoritativeMarginCacheFromProduct(
@@ -8360,84 +8766,8 @@ export class AppDatabase {
   }
 
   public async duplicateProductAsync(productId: string, user: User | null): Promise<Product> {
-    const product = this.getProductById(productId);
-    if (!product) {
-      throw new Error(`Product not found with ID: ${productId}`);
-    }
-
-    const newId = `prod-${Date.now()}-${Math.floor(1000 + Math.random() * 9000)}`;
-    const cleanImages = canonicalImageService.extractPersistedProductImages(product);
-    const primaryUrl = cleanImages[0] || null;
-    const nowIso = new Date().toISOString();
-
-    // Generate unique SKU
-    let candidateSku = `${product.sku || 'UB-PROD'}-COPY`;
-    const existingSkus = new Set(this.getProducts().map(p => (p.sku || '').toUpperCase().trim()));
-    let counter = 1;
-    while (existingSkus.has(candidateSku.toUpperCase())) {
-      counter++;
-      candidateSku = `${product.sku || 'UB-PROD'}-COPY-${counter}`;
-    }
-
-    const newName = `${product.name} (Copy)`;
-    const newTitle = `${product.title || product.name} (Copy)`;
-    const baseSlug = product.slug || (product.name || 'product').toLowerCase().replace(/[^a-z0-9]+/g, '-');
-    const newSlug = `${baseSlug}-copy-${Date.now().toString().slice(-4)}`;
-
-    const duplicated: Product = {
-      ...product,
-      id: newId,
-      product_id: newId,
-      sku: candidateSku,
-      name: newName,
-      title: newTitle,
-      slug: newSlug,
-      operatingDays: Array.isArray(product.operatingDays) ? [...product.operatingDays] : ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'],
-      images: cleanImages.length > 0 ? [...cleanImages] : [],
-      inclusions: Array.isArray(product.inclusions) ? [...product.inclusions] : [],
-      exclusions: Array.isArray(product.exclusions) ? [...product.exclusions] : [],
-      importantInformation: Array.isArray(product.importantInformation) ? [...product.importantInformation] : [],
-      surcharges: Array.isArray(product.surcharges) ? JSON.parse(JSON.stringify(product.surcharges)) : [],
-      validity: product.validity ? { ...product.validity } : undefined,
-      vehicleConfig: product.vehicleConfig ? JSON.parse(JSON.stringify(product.vehicleConfig)) : undefined,
-      tieredPricing: Array.isArray(product.tieredPricing) ? JSON.parse(JSON.stringify(product.tieredPricing)) : [],
-      capacityTiers: Array.isArray(product.capacityTiers) ? JSON.parse(JSON.stringify(product.capacityTiers)) : undefined,
-      restaurantConfig: product.restaurantConfig ? JSON.parse(JSON.stringify(product.restaurantConfig)) : undefined,
-      ticketConfig: product.ticketConfig ? JSON.parse(JSON.stringify(product.ticketConfig)) : undefined,
-      guideConfig: product.guideConfig ? JSON.parse(JSON.stringify(product.guideConfig)) : undefined,
-      ferryConfig: product.ferryConfig ? JSON.parse(JSON.stringify(product.ferryConfig)) : undefined,
-      optionalUpgradeProductIds: Array.isArray(product.optionalUpgradeProductIds) ? [...product.optionalUpgradeProductIds] : [],
-      destinationIds: Array.isArray(product.destinationIds) ? [...product.destinationIds] : (product.destinationId ? [product.destinationId] : []),
-      regionIds: Array.isArray(product.regionIds) ? [...product.regionIds] : (product.regionId ? [product.regionId] : []),
-      regionNames: Array.isArray(product.regionNames) ? [...product.regionNames] : (product.regionName ? [product.regionName] : []),
-      hubIds: Array.isArray(product.hubIds) ? [...product.hubIds] : (product.hubId ? [product.hubId] : []),
-      hubNames: Array.isArray(product.hubNames) ? [...product.hubNames] : (product.city ? [product.city] : []),
-      configuration: product.configuration ? JSON.parse(JSON.stringify(product.configuration)) : undefined,
-      heroImage: primaryUrl,
-      imageUrl: primaryUrl,
-      primaryImageId: primaryUrl ? canonicalImageService.computeImageId('PRODUCT', newId, 'PRIMARY') : null,
-      primaryImage: primaryUrl
-        ? {
-            imageId: canonicalImageService.computeImageId('PRODUCT', newId, 'PRIMARY'),
-            url: primaryUrl,
-            version: nowIso,
-            altText: newName,
-            lastSyncedAt: nowIso
-          }
-        : null,
-      status: 'DRAFT',
-      updatedAt: nowIso,
-      lastUpdated: nowIso.split('T')[0],
-      createdBy: user?.name || user?.email || 'Admin CMS',
-      updatedBy: user?.name || user?.email || 'Admin CMS',
-      isDeleted: false
-    } as Product;
-
-    delete (duplicated as any).docId;
-    delete (duplicated as any)._id;
-
-    const saved = await this.saveProductAsync(duplicated, user);
-    return saved;
+    const { executeDuplicateProductAsync } = await import('./dbAsyncCrudOps');
+    return executeDuplicateProductAsync(this, productId, user);
   }
 
   public duplicateProduct(productId: string, user: User | null): Product | null {
@@ -8536,58 +8866,8 @@ export class AppDatabase {
   }
 
   public async deleteProductAsync(productId: string, user: User | null): Promise<{ success: boolean; error?: string }> {
-    if (user) {
-      const auth = this.canUserWriteCMS(user, 'OPERATIONS', 'Product');
-      if (!auth.allowed) {
-        return { success: false, error: `Unauthorized delete attempt: ${auth.reason}` };
-      }
-    }
-
-    const products = this.getProducts();
-    const target = products.find(p => p.id === productId);
-    if (!target) {
-      return { success: false, error: 'Product not found.' };
-    }
-
-    // Check package references
-    const packages = this.getPackages();
-    const referencingPackages = packages.filter(pkg => 
-      pkg.productIds && pkg.productIds.includes(productId)
-    );
-    if (referencingPackages.length > 0) {
-      return {
-        success: false,
-        error: `Cannot delete product "${target.name}". It is referenced by ${referencingPackages.length} package(s): ${referencingPackages.map(p => p.title).slice(0, 3).join(', ')}`
-      };
-    }
-
-    // Check package line items
-    const pkgItems = this.getPackageItems();
-    const referencingItems = pkgItems.filter(pi => pi.itemId === productId && pi.itemType === 'product');
-    if (referencingItems.length > 0) {
-      return {
-        success: false,
-        error: `Cannot delete product "${target.name}". It is allocated in ${referencingItems.length} package line item(s).`
-      };
-    }
-
-    this.setItem('products', products.filter(p => p.id !== productId));
-
-    const deleted = await this.deleteFirestoreDocAsync('products', productId, {
-      productName: target.name,
-      sku: target.sku,
-      destinationId: target.destinationId
-    });
-
-    this.logAudit(
-      user,
-      'PRODUCT_ARCHIVED',
-      'Product',
-      productId,
-      `Deleted product: ${target.name} (SKU: ${target.sku})`
-    );
-
-    return { success: deleted };
+    const { executeDeleteProductAsync } = await import('./dbAsyncCrudOps');
+    return executeDeleteProductAsync(this, productId, user);
   }
 
   // ==========================================
@@ -8622,74 +8902,8 @@ export class AppDatabase {
   }
 
   public async saveMasterRegionAsync(region: MasterRegion, user: User | null): Promise<MasterRegion> {
-    const isExplicitAdmin = (user?.role === 'ADMIN' || (user as any)?.role === 'SUPER_ADMIN') ||
-      (user?.email && ['business@theunbound.in', 'admin@theunbound.com', 'marcus@theunbound.in'].includes(user.email.toLowerCase()));
-    if (!isExplicitAdmin && user) {
-      throw new Error('Unauthorized: Administrator privilege required to modify Master Regions.');
-    }
-
-    if (!region.name || !region.name.trim()) {
-      throw new Error('Master Region name is required.');
-    }
-    const cleanName = region.name.trim();
-    const cleanSlug = (region.slug || cleanName.toLowerCase().replace(/[^a-z0-9]+/g, '-')).trim();
-    const cleanCode = (region.code || cleanName.slice(0, 4).toUpperCase()).trim();
-
-    const existing = this.getMasterRegions();
-    const duplicate = existing.find(r => 
-      r.id !== region.id && (
-        r.name.toLowerCase() === cleanName.toLowerCase() ||
-        (r.slug && r.slug.toLowerCase() === cleanSlug.toLowerCase()) ||
-        (r.code && cleanCode && r.code.toUpperCase() === cleanCode.toUpperCase())
-      )
-    );
-    if (duplicate) {
-      throw new Error(`A Master Region with name "${cleanName}", slug "${cleanSlug}", or code "${cleanCode}" already exists (${duplicate.name}).`);
-    }
-
-    const regId = region.id && region.id.trim() ? region.id.trim() : `reg-${cleanSlug}`;
-    const now = new Date().toISOString();
-
-    const recordToSave: MasterRegion & {
-      updatedByRole: string;
-      updatedByEmail: string;
-      updatedBy: string;
-      createdBy?: string;
-      createdAt?: string;
-      updatedAt?: string;
-    } = {
-      ...region,
-      id: regId,
-      name: cleanName,
-      code: cleanCode,
-      slug: cleanSlug,
-      status: region.status || 'ACTIVE',
-      isPublished: region.isPublished ?? true,
-      displayOrder: Number(region.displayOrder) || (existing.length + 1),
-      createdBy: (region as any).createdBy || user?.id || 'usr-admin-business',
-      createdAt: (region as any).createdAt || now,
-      updatedBy: user?.id || 'usr-admin-business',
-      updatedByRole: 'ADMIN',
-      updatedByEmail: user?.email || 'business@theunbound.in',
-      updatedAt: now
-    };
-
-    this.unmarkEntityDeleted('master_regions', regId);
-    this.unmarkEntityDeleted('MasterRegion', regId);
-
-    const cleanData = cleanForFirestore(recordToSave);
-    await setDoc(doc(firestoreDb, 'master_regions', regId), cleanData, { merge: true });
-
-    const index = existing.findIndex(r => r.id === regId);
-    if (index >= 0) {
-      existing[index] = recordToSave;
-    } else {
-      existing.push(recordToSave);
-    }
-    this.setItem('master_regions', existing);
-
-    this.logAudit(user, 'DESTINATION_UPDATED', 'MasterRegion', regId, `${index >= 0 ? 'Updated' : 'Created'} Master Region: ${cleanName} (${cleanCode})`);
-    return recordToSave;
+    const { executeSaveMasterRegionAsync } = await import('./dbAsyncCrudOps');
+    return executeSaveMasterRegionAsync(this, region, user);
   }
 
   public deleteMasterRegion(regionId: string, user: User | null): void {
@@ -8703,25 +8917,8 @@ export class AppDatabase {
   }
 
   public async deleteMasterRegionAsync(regionId: string, user: User | null): Promise<boolean> {
-    const isExplicitAdmin = (user?.role === 'ADMIN' || (user as any)?.role === 'SUPER_ADMIN') ||
-      (user?.email && ['business@theunbound.in', 'admin@theunbound.com', 'marcus@theunbound.in'].includes(user.email.toLowerCase()));
-    if (!isExplicitAdmin && user) {
-      throw new Error('Unauthorized: Administrator privilege required to delete Master Regions.');
-    }
-
-    const regions = this.getMasterRegions();
-    const target = regions.find(r => r.id === regionId);
-    if (!target) return true;
-
-    const childDests = this.getDestinations().filter(d => d.regionId === regionId || d.regionName?.toLowerCase() === target.name.toLowerCase());
-    if (childDests.length > 0) {
-      throw new Error(`Cannot delete Master Region "${target.name}": It has ${childDests.length} child Destination(s) (${childDests.map(d => d.name).join(', ')}). Delete or reassign child destinations first.`);
-    }
-
-    await this.deleteFirestoreDocAsync('master_regions', regionId);
-    this.setItem('master_regions', regions.filter(r => r.id !== regionId));
-    this.logAudit(user, 'DESTINATION_UPDATED', 'MasterRegion', regionId, `Deleted Master Region: ${target.name}`);
-    return true;
+    const { executeDeleteMasterRegionAsync } = await import('./dbAsyncCrudOps');
+    return executeDeleteMasterRegionAsync(this, regionId, user);
   }
 
   public getDestinationsByMasterRegion(regionId: string): Destination[] {
@@ -8804,86 +9001,8 @@ export class AppDatabase {
   }
 
   public async saveDestinationAsync(destination: Destination, user: User | null): Promise<Destination> {
-    const isExplicitAdmin = (user?.role === 'ADMIN' || (user as any)?.role === 'SUPER_ADMIN') ||
-      (user?.email && ['business@theunbound.in', 'admin@theunbound.com', 'marcus@theunbound.in'].includes(user.email.toLowerCase()));
-    if (!isExplicitAdmin && user) {
-      throw new Error('Unauthorized: Administrator privilege required to modify Destinations.');
-    }
-
-    if (!destination.name || !destination.name.trim()) {
-      throw new Error('Destination name is required.');
-    }
-
-    const masterRegions = this.getMasterRegions();
-    const parentRegion = destination.regionId
-      ? masterRegions.find(r => r.id === destination.regionId.trim())
-      : masterRegions[0];
-
-    const cleanName = destination.name.trim();
-    const cleanSlug = (destination.slug || cleanName.toLowerCase().replace(/[^a-z0-9]+/g, '-')).trim();
-
-    const existing = this.getDestinations();
-    const duplicate = existing.find(d => 
-      d.id !== destination.id && (
-        d.name.toLowerCase() === cleanName.toLowerCase() ||
-        (d.slug && d.slug.toLowerCase() === cleanSlug.toLowerCase())
-      )
-    );
-    if (duplicate) {
-      throw new Error(`A Destination with name "${cleanName}" or slug "${cleanSlug}" already exists (${duplicate.name}).`);
-    }
-
-    const destId = destination.id && destination.id.trim() ? destination.id.trim() : `dest-${cleanSlug}`;
-    const now = new Date().toISOString();
-    const childRegions = this.getRegions().filter(r => r.destinationId === destId);
-
-    const normalizedStatus = (typeof destination.status === 'string' && destination.status.trim()
-      ? destination.status.trim().toUpperCase()
-      : 'INACTIVE') as Destination['status'];
-
-    const recordToSave: Destination & {
-      visibilityStatus: string;
-      updatedByRole: string;
-      updatedByEmail: string;
-      updatedBy: string;
-      createdBy?: string;
-      createdAt?: string;
-      updatedAt?: string;
-    } = {
-      ...destination,
-      id: destId,
-      name: cleanName,
-      slug: cleanSlug,
-      regionId: parentRegion?.id || destination.regionId || 'REG-001',
-      regionName: parentRegion?.name || destination.regionName || 'East Asia',
-      regions: childRegions,
-      status: normalizedStatus,
-      isActive: normalizedStatus === 'ACTIVE',
-      visibilityStatus: normalizedStatus,
-      createdBy: (destination as any).createdBy || user?.id || 'usr-admin-business',
-      createdAt: (destination as any).createdAt || now,
-      updatedBy: user?.id || 'usr-admin-business',
-      updatedByRole: 'ADMIN',
-      updatedByEmail: user?.email || 'business@theunbound.in',
-      updatedAt: now
-    };
-
-    this.unmarkEntityDeleted('destinations', destId);
-    this.unmarkEntityDeleted('Destination', destId);
-
-    const cleanData = cleanForFirestore(recordToSave);
-    await setDoc(doc(firestoreDb, 'destinations', destId), cleanData, { merge: true });
-
-    const index = existing.findIndex(d => d.id === destId);
-    if (index >= 0) {
-      existing[index] = recordToSave;
-    } else {
-      existing.push(recordToSave);
-    }
-    this.setItem('destinations', existing);
-
-    this.logAudit(user, 'DESTINATION_UPDATED', 'Destination', destId, `${index >= 0 ? 'Updated' : 'Created'} Destination: ${cleanName}`);
-    return recordToSave;
+    const { executeSaveDestinationAsync } = await import('./dbAsyncCrudOps');
+    return executeSaveDestinationAsync(this, destination, user);
   }
 
   public deleteDestination(destinationId: string, user: User | null): void {
@@ -8909,35 +9028,8 @@ export class AppDatabase {
   }
 
   public async deleteDestinationAsync(destinationId: string, user: User | null): Promise<boolean> {
-    const isExplicitAdmin = (user?.role === 'ADMIN' || (user as any)?.role === 'SUPER_ADMIN') ||
-      (user?.email && ['business@theunbound.in', 'admin@theunbound.com', 'marcus@theunbound.in'].includes(user.email.toLowerCase()));
-    if (!isExplicitAdmin && user) {
-      throw new Error('Unauthorized: Administrator privilege required to delete Destinations.');
-    }
-
-    const destinations = this.getDestinations();
-    const target = destinations.find(d => d.id === destinationId);
-    if (!target) return true;
-
-    const childRegions = this.getRegions().filter(r => r.destinationId === destinationId);
-    if (childRegions.length > 0) {
-      throw new Error(`Cannot delete Destination "${target.name}": It has ${childRegions.length} dependent Region(s) (${childRegions.map(r => r.name).join(', ')}). Delete or reassign child regions first.`);
-    }
-
-    const childHubs = this.getCityHubs().filter(h => h.destinationId === destinationId);
-    if (childHubs.length > 0) {
-      throw new Error(`Cannot delete Destination "${target.name}": It has ${childHubs.length} dependent City Hub(s) (${childHubs.map(h => h.name).join(', ')}). Delete or reassign child hubs first.`);
-    }
-
-    const childProducts = this.getProducts().filter(p => p.destinationId === destinationId);
-    if (childProducts.length > 0) {
-      throw new Error(`Cannot delete Destination "${target.name}": It has ${childProducts.length} dependent Product(s). Reassign or delete linked products first.`);
-    }
-
-    await this.deleteFirestoreDocAsync('destinations', destinationId);
-    this.setItem('destinations', destinations.filter(d => d.id !== destinationId));
-    this.logAudit(user, 'DESTINATION_UPDATED', 'Destination', destinationId, `Removed destination: ${target.name}`);
-    return true;
+    const { executeDeleteDestinationAsync } = await import('./dbAsyncCrudOps');
+    return executeDeleteDestinationAsync(this, destinationId, user);
   }
 
   // ==========================================
@@ -9019,76 +9111,8 @@ export class AppDatabase {
   }
 
   public async saveRegionAsync(region: DestinationRegionItem, user: User | null): Promise<DestinationRegionItem> {
-    const isExplicitAdmin = (user?.role === 'ADMIN' || (user as any)?.role === 'SUPER_ADMIN') ||
-      (user?.email && ['business@theunbound.in', 'admin@theunbound.com', 'marcus@theunbound.in'].includes(user.email.toLowerCase()));
-    if (!isExplicitAdmin && user) {
-      throw new Error('Unauthorized: Administrator privilege required to modify Regions.');
-    }
-
-    const masterData = MasterDataService.getInstance();
-    const validation = masterData.validateRegionRelationship(region.destinationId);
-    if (!validation.valid || !validation.destination) {
-      throw new Error(`Data Integrity Error: ${validation.error || 'Region must reference an existing Destination.'}`);
-    }
-    const parentDest = validation.destination;
-    const cleanName = (region.name || '').trim();
-    if (!cleanName) {
-      throw new Error('Region name is required.');
-    }
-    const cleanSlug = (region.slug || cleanName.toLowerCase().replace(/[^a-z0-9]+/g, '-')).trim();
-    const regions = this.getRegions();
-    const duplicate = regions.find(
-      r => r.id !== region.id && r.destinationId === parentDest.id && r.name.toLowerCase() === cleanName.toLowerCase()
-    );
-    if (duplicate) {
-      throw new Error(`A Region named "${cleanName}" already exists under Destination "${parentDest.name}".`);
-    }
-
-    const regId = region.id && region.id.trim() ? region.id.trim() : `region-${parentDest.slug || parentDest.id.toLowerCase()}-${cleanSlug}`;
-    const now = new Date().toISOString();
-
-    const recordToSave: DestinationRegionItem & Record<string, any> = {
-      ...region,
-      id: regId,
-      name: cleanName,
-      slug: cleanSlug,
-      destinationId: parentDest.id,
-      destinationName: parentDest.name,
-      status: region.status || 'ACTIVE',
-      isActive: (region.status || 'ACTIVE') === 'ACTIVE',
-      orderIndex: Number(region.orderIndex) || (regions.filter(r => r.destinationId === parentDest.id).length + 1),
-      updatedBy: user?.id || 'usr-admin-business',
-      updatedByRole: 'ADMIN',
-      updatedByEmail: user?.email || 'business@theunbound.in',
-      updatedAt: now
-    };
-
-    this.unmarkEntityDeleted('regions', regId);
-    this.unmarkEntityDeleted('DestinationRegion', regId);
-
-    const cleanData = cleanForFirestore(recordToSave);
-    await setDoc(doc(firestoreDb, 'regions', regId), cleanData, { merge: true });
-
-    const index = regions.findIndex(r => r.id === regId);
-    if (index >= 0) {
-      regions[index] = recordToSave;
-    } else {
-      regions.push(recordToSave);
-    }
-    this.setItem('regions', regions);
-
-    // Synchronize parent Destination's embedded regions array
-    const destinations = this.getDestinations();
-    const dIdx = destinations.findIndex(d => d.id === parentDest.id);
-    if (dIdx >= 0) {
-      const destRegions = regions.filter(r => r.destinationId === parentDest.id);
-      destinations[dIdx] = { ...destinations[dIdx], regions: destRegions };
-      this.setItem('destinations', destinations);
-      this.syncFirestoreDoc('destinations', parentDest.id, destinations[dIdx]);
-    }
-
-    this.logAudit(user, 'DESTINATION_UPDATED', 'DestinationRegion', regId, `${index >= 0 ? 'Updated' : 'Created'} Region: ${cleanName} under ${parentDest.name}`);
-    return recordToSave;
+    const { executeSaveRegionAsync } = await import('./dbAsyncCrudOps');
+    return executeSaveRegionAsync(this, region, user);
   }
 
   public deleteRegion(regionId: string, user: User | null): void {
@@ -9124,45 +9148,8 @@ export class AppDatabase {
   }
 
   public async deleteRegionAsync(regionId: string, user: User | null): Promise<boolean> {
-    const isExplicitAdmin = (user?.role === 'ADMIN' || (user as any)?.role === 'SUPER_ADMIN') ||
-      (user?.email && ['business@theunbound.in', 'admin@theunbound.com', 'marcus@theunbound.in'].includes(user.email.toLowerCase()));
-    if (!isExplicitAdmin && user) {
-      throw new Error('Unauthorized: Administrator privilege required to delete Regions.');
-    }
-
-    const regions = this.getRegions();
-    const target = regions.find(r => r.id === regionId);
-    if (!target) return true;
-
-    const childHubs = this.getCityHubs().filter(h => h.regionId === regionId);
-    if (childHubs.length > 0) {
-      throw new Error(`Cannot delete Region "${target.name}": It has ${childHubs.length} dependent City Hub(s) (${childHubs.map(h => h.name).join(', ')}). Delete or reassign child hubs first.`);
-    }
-
-    const childProducts = this.getProducts().filter(
-      p => p.regionId === regionId || (Array.isArray((p as any).regionIds) && (p as any).regionIds.includes(regionId))
-    );
-    if (childProducts.length > 0) {
-      throw new Error(`Cannot delete Region "${target.name}": It has ${childProducts.length} dependent Product(s). Reassign or delete linked products first.`);
-    }
-
-    await this.deleteFirestoreDocAsync('regions', regionId);
-    const remaining = regions.filter(r => r.id !== regionId);
-    this.setItem('regions', remaining);
-
-    const destinations = this.getDestinations();
-    const dIdx = destinations.findIndex(d => d.id === target.destinationId);
-    if (dIdx >= 0) {
-      destinations[dIdx] = {
-        ...destinations[dIdx],
-        regions: remaining.filter(r => r.destinationId === target.destinationId)
-      };
-      this.setItem('destinations', destinations);
-      this.syncFirestoreDoc('destinations', target.destinationId, destinations[dIdx]);
-    }
-
-    this.logAudit(user, 'DESTINATION_UPDATED', 'DestinationRegion', regionId, `Deleted region: ${target.name}`);
-    return true;
+    const { executeDeleteRegionAsync } = await import('./dbAsyncCrudOps');
+    return executeDeleteRegionAsync(this, regionId, user);
   }
 
   // ==========================================
@@ -9438,64 +9425,8 @@ export class AppDatabase {
   }
 
   public async saveBlogAsync(blog: BlogArticle, user: User | null): Promise<BlogArticle> {
-    if (!blog.title || !blog.title.trim()) {
-      throw new Error('Blog title is required.');
-    }
-    if (!blog.slug || !blog.slug.trim()) {
-      throw new Error('Blog slug is required.');
-    }
-
-    const dup = this.checkDuplicateRecord('BlogArticle', {
-      id: blog.id,
-      slug: blog.slug
-    });
-    if (dup.isDuplicate && dup.duplicateType === 'EXACT') {
-      throw new Error(dup.message || 'An active blog article with this slug already exists.');
-    }
-
-    const blogs = this.getBlogs();
-    const index = blogs.findIndex(b => b.id === blog.id);
-    let savedBlog: BlogArticle;
-    if (index >= 0) {
-      savedBlog = { ...blog, updatedAt: new Date().toISOString() };
-      blogs[index] = savedBlog;
-    } else {
-      savedBlog = {
-        ...blog,
-        id: blog.id || `blog-${Date.now()}`,
-        createdAt: (blog as any).createdAt || new Date().toISOString(),
-        updatedAt: new Date().toISOString()
-      };
-      blogs.unshift(savedBlog);
-    }
-
-    this.setItem('blogs', blogs);
-
-    this.unmarkEntityDeleted('blog_articles', savedBlog.id);
-    this.unmarkEntityDeleted('BlogArticle', savedBlog.id);
-
-    try {
-      const enrichedData = {
-        ...savedBlog,
-        isDeleted: false,
-        updatedByRole: 'ADMIN',
-        updatedByEmail: 'business@theunbound.in',
-        updatedBy: 'usr-admin-business'
-      };
-      await setDoc(doc(firestoreDb, 'blog_articles', savedBlog.id), cleanForFirestore(enrichedData), { merge: true });
-    } catch (err: any) {
-      console.warn(`[DB] Firestore saveBlogAsync warning (${savedBlog.id}):`, err?.message || err);
-    }
-
-    this.logAudit(
-      user,
-      index >= 0 ? 'BLOG_UPDATED' : 'BLOG_CREATED',
-      'Blog',
-      savedBlog.id,
-      `${index >= 0 ? 'Updated' : 'Created'} blog article: ${savedBlog.title}`
-    );
-
-    return savedBlog;
+    const { executeSaveBlogAsync } = await import('./dbAsyncCrudOps');
+    return executeSaveBlogAsync(this, blog, user);
   }
 
   public deleteBlog(blogId: string, user: User | null): void {
@@ -9509,22 +9440,8 @@ export class AppDatabase {
   }
 
   public async deleteBlogAsync(blogId: string, user: User | null): Promise<{ success: boolean; error?: string }> {
-    const blogs = this.getBlogs();
-    const target = blogs.find(b => b.id === blogId);
-    if (!target) {
-      return { success: false, error: 'Blog not found.' };
-    }
-
-    this.setItem('blogs', blogs.filter(b => b.id !== blogId));
-
-    const deleted = await this.deleteFirestoreDocAsync('blog_articles', blogId, {
-      title: target.title,
-      slug: target.slug
-    });
-
-    this.logAudit(user, 'BLOG_UPDATED', 'Blog', blogId, `Deleted blog article: ${target.title}`);
-
-    return { success: deleted };
+    const { executeDeleteBlogAsync } = await import('./dbAsyncCrudOps');
+    return executeDeleteBlogAsync(this, blogId, user);
   }
 
   public incrementBlogViews(blogId: string): void {
@@ -11114,1103 +11031,8 @@ export class AppDatabase {
     versionNumber: number;
     deduplicated: boolean;
   }> {
-    const targetQuoteId =
-      (params.quote.id && String(params.quote.id).trim()) ||
-      (params.quote.quoteNumber && String(params.quote.quoteNumber).trim()) ||
-      `quote-${Date.now()}`;
-    const reqKey = `${targetQuoteId}:${params.clientSaveRequestId}`;
-
-    // Idempotency return for rapid duplicate submissions with the same clientSaveRequestId
-    const cached = this.explicitQuoteSaveCache.get(reqKey);
-    if (cached && Date.now() - cached.timestamp < 120_000) {
-      return { ...cached.result, deduplicated: true };
-    }
-
-    const previousLock = this.explicitQuoteSaveLocks.get(targetQuoteId) || Promise.resolve();
-    let releaseLock!: () => void;
-    const currentLock = new Promise<void>(resolve => {
-      releaseLock = resolve;
-    });
-    const chainedLock = previousLock.then(() => currentLock, () => currentLock);
-    this.explicitQuoteSaveLocks.set(targetQuoteId, chainedLock);
-
-    try {
-      await previousLock.catch(() => undefined);
-
-      // Re-check idempotency after waiting on the quote lock
-      const postLockCached = this.explicitQuoteSaveCache.get(reqKey);
-      if (postLockCached && Date.now() - postLockCached.timestamp < 120_000) {
-        return { ...postLockCached.result, deduplicated: true };
-      }
-
-      const { user, changesSummary, restoredFromVersion, testHooks } = params;
-      const timestamp = new Date().toISOString();
-      const userName = user?.name || params.quote.createdByName || params.quote.agentName || 'Travel Consultant';
-      const userRole = user?.role || 'B2B_AGENT';
-      const maxDocBytes = Math.min(
-        SAFE_DOC_BYTE_THRESHOLD,
-        testHooks?.maxDocBytesOverride ?? SAFE_DOC_BYTE_THRESHOLD
-      );
-
-      const allQuotes = this.getAllSavedQuotes();
-      const existingIdx = allQuotes.findIndex(q => q.id === targetQuoteId);
-      const existingQuote = existingIdx >= 0 ? allQuotes[existingIdx] : null;
-      const localVersions = this.getQuotationVersions(targetQuoteId, null).filter(
-        v => v.manifestStatus !== 'FAILED' && v.manifestStatus !== 'PREPARING'
-      );
-
-      // Remote idempotency check in Firestore subcollection (only committed versions deduplicate)
-      const useFirestoreTx = typeof window !== 'undefined' && Boolean(auth.currentUser);
-      if (useFirestoreTx && params.clientSaveRequestId) {
-        try {
-          const dupQ = query(
-            collection(firestoreDb, 'quotations', targetQuoteId, 'versions'),
-            where('clientSaveRequestId', '==', params.clientSaveRequestId)
-          );
-          const dupSnap = await withBoundedTimeout(getDocs(dupQ), 8000, 'Firestore duplicate save check', 'FIRESTORE_READ_TIMEOUT');
-          if (!dupSnap.empty) {
-            for (const d of dupSnap.docs) {
-              const rawManifest = d.data() as QuoteVersionRecord;
-              if (rawManifest.manifestStatus === 'COMMITTED' || !rawManifest.manifestStatus) {
-                const verNum = Number(rawManifest.versionNumber || rawManifest.version || 1);
-                const fullVer =
-                  rawManifest.storageFormat === 'SPLIT_SECTIONS_V2'
-                    ? (await withBoundedTimeout(this.loadQuotationVersionFullAsync(targetQuoteId, verNum, user), 10000, 'Load deduplicated version')) || rawManifest
-                    : rawManifest;
-                const currentQ = this.getQuoteByIdAuthorized(targetQuoteId, user) || existingQuote || params.quote;
-                const dedupResult = {
-                  quote: !canUserViewInternalCostBreakdown(user) ? sanitizeQuoteForAgent(currentQ) : currentQ,
-                  versionRecord: !canUserViewInternalCostBreakdown(user) ? sanitizeQuoteVersionForAgent(fullVer) : fullVer,
-                  versionNumber: verNum,
-                  deduplicated: true
-                };
-                this.explicitQuoteSaveCache.set(reqKey, { timestamp: Date.now(), result: dedupResult });
-                return dedupResult;
-              }
-            }
-          }
-        } catch (dupErr) {
-          console.debug('[DB] Pre-save clientSaveRequestId check note:', dupErr);
-        }
-      }
-
-      const computeMaxVer = (q?: Partial<Quotation> | null, extraVers: QuoteVersionRecord[] = []) => {
-        const committedSummaryNums = (q?.versionSummaries || [])
-          .filter(s => s.manifestStatus !== 'FAILED' && s.manifestStatus !== 'PREPARING')
-          .map(s => Number(s.versionNumber || s.version || 0));
-        const committedHistoryNums = (q?.versionHistory || [])
-          .filter(v => v.manifestStatus !== 'FAILED' && v.manifestStatus !== 'PREPARING')
-          .map(v => Number(v.versionNumber || v.version || 0));
-        const extraNums = extraVers
-          .filter(v => v.manifestStatus !== 'FAILED' && v.manifestStatus !== 'PREPARING')
-          .map(v => Number(v.versionNumber || v.version || 0));
-        const nums = [
-          Number(q?.latestVersion || 0),
-          Number(q?.version || 0),
-          Number(q?.snapshotVersion || 0),
-          ...committedSummaryNums,
-          ...committedHistoryNums,
-          ...extraNums
-        ].filter(n => Number.isFinite(n) && n > 0);
-        return nums.length > 0 ? Math.max(...nums) : 0;
-      };
-
-      const quoteCurr = (params.quote.currency || existingQuote?.currency || 'USD').toUpperCase().trim();
-      const roundForCurr = (val: number) =>
-        quoteCurr === 'JPY' || quoteCurr === 'THB'
-          ? Math.round(val)
-          : Math.round((val + Number.EPSILON) * 100) / 100;
-
-      const agentMarginType: AgentMarginType = (params.quote.agentMarginType ?? params.quote.agent_margin_type ?? existingQuote?.agentMarginType ?? 'PERCENTAGE') as AgentMarginType;
-      const rawMarginValue = params.quote.agentMarginValue ?? params.quote.agent_margin_value ?? existingQuote?.agentMarginValue ?? (params.quote.overallMarkupPercent ?? 0);
-      const marginValidation = validateAgentAdditionalMarkup(rawMarginValue);
-      const validatedMarginValue = roundForCurr(Math.max(0, marginValidation.sanitizedValue));
-
-      const sanitizedItems = Array.isArray(params.quote.items)
-        ? params.quote.items.map(it => {
-            if (it.agentAdditionalMarkupValue !== undefined) {
-              const itemValCheck = validateAgentAdditionalMarkup(it.agentAdditionalMarkupValue);
-              return {
-                ...it,
-                agentAdditionalMarkupType: it.agentAdditionalMarkupType || 'PERCENTAGE',
-                agentAdditionalMarkupValue: roundForCurr(Math.max(0, itemValCheck.sanitizedValue))
-              };
-            }
-            return it;
-          })
-        : [];
-
-      const expAgencyCtx = resolveQuoteAgencyPricingContext(
-        {
-          companyId: (params.quote as any).companyId ?? (existingQuote as any)?.companyId,
-          agentAgency: params.quote.agentAgency ?? existingQuote?.agentAgency,
-          agentId: params.quote.agentId ?? existingQuote?.agentId ?? existingQuote?.createdBy,
-          createdBy: params.quote.createdBy ?? existingQuote?.createdBy,
-          productLevelMarginEnabled: params.quote.productLevelMarginEnabled ?? existingQuote?.productLevelMarginEnabled,
-          agentLevelMarginPercent: params.quote.agentLevelMarginPercent ?? existingQuote?.agentLevelMarginPercent,
-          activeMarginMode: params.quote.activeMarginMode ?? existingQuote?.activeMarginMode
-        },
-        user
-      );
-
-      const rawExpAdminTypeEarly = params.quote.adminManualMarginType ?? (params.quote as any).admin_manual_margin_type ?? existingQuote?.adminManualMarginType;
-      const rawExpAdminValEarly = params.quote.adminManualMarginValue ?? (params.quote as any).admin_manual_margin_value ?? existingQuote?.adminManualMarginValue;
-      const rawExpAdminModeEarly = params.quote.adminMarginMode ?? (params.quote as any).admin_margin_mode ?? existingQuote?.adminMarginMode ?? existingQuote?.pricingSnapshot?.adminMarginMode;
-      const hasExpAdminEarly = rawExpAdminValEarly !== undefined || rawExpAdminModeEarly !== undefined || rawExpAdminTypeEarly !== undefined;
-      const expAdminTypeEarly: 'PERCENTAGE' | 'FIXED' = rawExpAdminTypeEarly === 'FIXED' ? 'FIXED' : 'PERCENTAGE';
-      const expAdminModeEarly: 'REPLACE' | 'ADD' = rawExpAdminModeEarly === 'REPLACE' ? 'REPLACE' : 'ADD';
-      const expAdminValEarly = hasExpAdminEarly
-        ? validateAdminManualMargin(rawExpAdminValEarly, expAdminTypeEarly).sanitizedValue
-        : undefined;
-
-      const existingExpSourceItems =
-        existingQuote?.items &&
-        existingQuote.items.length > 0 &&
-        !existingQuote.items.some((ei: any) => Boolean(ei?.__dehydratedToVersionId))
-          ? existingQuote.items
-          : (existingQuote?.versionHistory?.[0]?.items || existingQuote?.items || []);
-      const existingExpItemById = new Map(existingExpSourceItems.map(ei => [ei.id, ei]));
-      const mergedExpItems = sanitizedItems.map(it => {
-        const ex = existingExpItemById.get(it.id);
-        if (!ex) return it;
-        if ((it as any).__dehydratedToVersionId || !it.product) {
-          const cleanStub = { ...it };
-          delete (cleanStub as any).__dehydratedToVersionId;
-          return {
-            ...ex,
-            ...cleanStub,
-            product: ex.product,
-            manualHotelDetails: ex.manualHotelDetails ?? it.manualHotelDetails,
-            calculation: (it as any).calculation?.totalNetCost !== undefined ? (it as any).calculation : ex.calculation
-          };
-        }
-        if (!canUserViewInternalCostBreakdown(user)) {
-          return {
-            ...it,
-            totalNetCost: (it as any).totalNetCost ?? (ex as any).totalNetCost,
-            product: ex.product ? { ...ex.product, ...(it.product || {}), adultNetPrice: ex.product.adultNetPrice, childNetPrice: ex.product.childNetPrice } : it.product,
-            manualHotelDetails: (ex.manualHotelDetails || it.manualHotelDetails)
-              ? { ...(ex.manualHotelDetails || {}), ...(it.manualHotelDetails || {}) }
-              : undefined,
-            calculation: (it as any).calculation?.totalNetCost !== undefined
-              ? (it as any).calculation
-              : (ex.calculation ? { ...ex.calculation, ...(it.calculation || {}), totalNetCost: ex.calculation.totalNetCost, markupAmount: ex.calculation.markupAmount, activeMarginMode: (ex.calculation as any).activeMarginMode } : (it as any).calculation)
-          };
-        }
-        return it;
-      });
-
-      const centralTotals = calculateQuoteTotal(
-        {
-          ...params.quote,
-          id: targetQuoteId,
-          companyId: expAgencyCtx.companyId ?? (params.quote as any).companyId,
-          agentAgency: expAgencyCtx.agencyName ?? params.quote.agentAgency,
-          agentId: expAgencyCtx.agentId ?? params.quote.agentId,
-          productLevelMarginEnabled: expAgencyCtx.productLevelMarginEnabled,
-          agentLevelMarginPercent: expAgencyCtx.agentLevelMarginPercent,
-          activeMarginMode: expAgencyCtx.activeMarginMode,
-          items: mergedExpItems,
-          agentMarginType,
-          agentMarginValue: validatedMarginValue,
-          ...(hasExpAdminEarly
-            ? {
-                adminManualMarginType: expAdminTypeEarly,
-                adminManualMarginValue: expAdminValEarly,
-                adminMarginMode: expAdminModeEarly
-              }
-            : {})
-        },
-        params.quote.activeOptionId,
-        undefined,
-        quoteCurr
-      );
-
-      const expAuthSnap = params.quote.authoritativeSnapshot;
-      const expAuthAdminMatches =
-        !hasExpAdminEarly ||
-        (
-          (expAuthSnap?.pricing?.adminMarginMode ?? 'ADD') === expAdminModeEarly &&
-          (expAuthSnap?.pricing?.adminManualMarginType ?? 'PERCENTAGE') === expAdminTypeEarly &&
-          Math.abs(Number(expAuthSnap?.pricing?.adminManualMarginValue ?? 0) - Number(expAdminValEarly ?? 0)) < 0.0001
-        );
-      const expAuthMarginMode =
-        expAuthSnap?.pricing?.activeMarginMode ??
-        (expAuthSnap?.pricing?.productLevelMarginEnabled !== undefined
-          ? (expAuthSnap.pricing.productLevelMarginEnabled ? 'PRODUCT_LEVEL' : 'AGENT_LEVEL')
-          : undefined);
-      const expAuthAgencyMatches =
-        !expAuthMarginMode ||
-        (expAuthMarginMode === expAgencyCtx.activeMarginMode &&
-          (expAgencyCtx.productLevelMarginEnabled ||
-            expAuthSnap?.pricing?.agentLevelMarginPercent === undefined ||
-            Math.abs(Number(expAuthSnap.pricing.agentLevelMarginPercent) - expAgencyCtx.agentLevelMarginPercent) < 0.001));
-      const isExpLocked = Boolean(
-        params.quote.isLocked ||
-        ['ISSUED', 'SENT', 'APPROVED', 'ACCEPTED', 'CONVERTED', 'BOOKED'].includes(String(params.quote.status || '').toUpperCase())
-      );
-      const expAuthOverridesMatch =
-        JSON.stringify(params.quote.surchargeOverrides || []) ===
-        JSON.stringify(expAuthSnap?.pricing?.surchargeOverrides || []);
-      const expHasProductMarkup = mergedExpItems.some(it => Number(it.agentAdditionalMarkupValue || 0) > 0);
-      const expAuthItemMarkupsMatch =
-        expHasProductMarkup === (Number(expAuthSnap?.pricing?.productLevelAgentMarkupTotal || 0) > 0);
-
-      const isExpAuthPricingValid = Boolean(
-        expAuthSnap?.pricing?.currency === quoteCurr &&
-        (
-          (isExpLocked && expAuthAdminMatches && expAuthOverridesMatch) ||
-          (
-            !isExpLocked &&
-            expAuthSnap.itinerary?.itemsCount === mergedExpItems.length &&
-            (expAuthSnap.pricing.agentMarginType || 'PERCENTAGE') === agentMarginType &&
-            Math.abs(Number(expAuthSnap.pricing.agentMarginValue || 0) - validatedMarginValue) < 0.0001 &&
-            Math.abs(Number(expAuthSnap.pricing.overallDiscountPercent || 0) - Number(params.quote.overallDiscountPercent || 0)) < 0.0001 &&
-            expAuthAdminMatches &&
-            expAuthAgencyMatches &&
-            expAuthOverridesMatch &&
-            expAuthItemMarkupsMatch &&
-            (centralTotals.finalCustomerSellingPrice <= 0 ||
-              Math.abs(Number(expAuthSnap.pricing.finalCustomerSellingPrice || 0) - centralTotals.finalCustomerSellingPrice) <= 0.05)
-          )
-        )
-      );
-      const authPricing = isExpAuthPricingValid ? expAuthSnap!.pricing : undefined;
-
-      const theUnboundBaseSellingPrice = authPricing
-        ? authPricing.theUnboundBaseSellingPrice
-        : centralTotals.theUnboundBaseSellingPrice > 0
-          ? centralTotals.theUnboundBaseSellingPrice
-          : roundForCurr(params.quote.theUnboundBaseSellingPrice ?? params.quote.baseFinalSellingPrice ?? params.quote.totalSellingPrice ?? 0);
-      const productLevelAgentMarkupTotal = authPricing ? (authPricing.productLevelAgentMarkupTotal ?? 0) : (centralTotals.productLevelAgentMarkupTotal ?? 0);
-      const overallAgentMarkupAmount = authPricing
-        ? (authPricing.overallAgentMarkupAmount ?? 0)
-        : (centralTotals.overallAgentMarkupAmount ?? (agentMarginType === 'PERCENTAGE' ? roundForCurr(theUnboundBaseSellingPrice * (validatedMarginValue / 100)) : roundForCurr(validatedMarginValue)));
-      const agentMarginAmount = authPricing ? authPricing.agentMarginAmount : roundForCurr(productLevelAgentMarkupTotal + overallAgentMarkupAmount);
-      const finalCustomerSellingPrice = authPricing
-        ? authPricing.finalCustomerSellingPrice
-        : Math.max(theUnboundBaseSellingPrice, centralTotals.finalCustomerSellingPrice > 0 ? centralTotals.finalCustomerSellingPrice : roundForCurr(theUnboundBaseSellingPrice + agentMarginAmount));
-
-      const authoritativeNetCost = centralTotals.totalNetCost > 0
-        ? centralTotals.totalNetCost
-        : (params.quote.totalNetCost ?? params.quote.internalNettCost ?? existingQuote?.totalNetCost ?? existingQuote?.internalNettCost ?? 0);
-
-      let resolvedClientUserId = params.quote.clientUserId;
-      if (!resolvedClientUserId && params.quote.clientEmail) {
-        const matched = this.getUsers().find(u => u.email.toLowerCase().trim() === params.quote.clientEmail?.toLowerCase().trim());
-        if (matched) resolvedClientUserId = matched.id;
-      }
-
-      const createdBy = existingQuote?.createdBy || params.quote.createdBy || user?.id || 'usr-anonymous';
-      const createdByName = existingQuote?.createdByName || params.quote.createdByName || user?.name || 'TheUnbound Consultant';
-      const createdByUserType = existingQuote?.createdByUserType || params.quote.createdByUserType || (user?.role as any) || 'B2B_AGENT';
-
-      // Offload any oversized inline base64 binary assets (> 2 KB) cleanly before splitting
-      const assetOffloadResult = await offloadInlineBinaryAssets(
-        {
-          quote: { ...params.quote, items: mergedExpItems }
-        },
-        targetQuoteId,
-        {
-          minByteThreshold: 2048,
-          uploadHandler: testHooks?.storageUploader,
-          enableStorageUpload: testHooks?.enableStorageUpload ?? (useFirestoreTx || Boolean(testHooks?.storageUploader))
-        }
-      );
-      const preparedInputQuote: Quotation = assetOffloadResult.payload.quote;
-      const preparedItems = preparedInputQuote.items || mergedExpItems;
-
-      const rawExpAdminType = preparedInputQuote.adminManualMarginType ?? (preparedInputQuote as any).admin_manual_margin_type ?? existingQuote?.adminManualMarginType;
-      const rawExpAdminVal = preparedInputQuote.adminManualMarginValue ?? (preparedInputQuote as any).admin_manual_margin_value ?? existingQuote?.adminManualMarginValue;
-      const rawExpAdminMode = preparedInputQuote.adminMarginMode ?? (preparedInputQuote as any).admin_margin_mode ?? existingQuote?.adminMarginMode ?? existingQuote?.pricingSnapshot?.adminMarginMode;
-      const hasExpAdminConfig = rawExpAdminVal !== undefined || rawExpAdminMode !== undefined || rawExpAdminType !== undefined;
-      const expAdminType: 'PERCENTAGE' | 'FIXED' = rawExpAdminType === 'FIXED' ? 'FIXED' : 'PERCENTAGE';
-      const expAdminMode: 'REPLACE' | 'ADD' = rawExpAdminMode === 'REPLACE' ? 'REPLACE' : 'ADD';
-      const expAdminVal = hasExpAdminConfig
-        ? validateAdminManualMargin(rawExpAdminVal, expAdminType).sanitizedValue
-        : undefined;
-      const expInternalBreakdown = (canUserViewInternalCostBreakdown(user) || hasExpAdminConfig) && preparedItems.length > 0
-        ? calculateQuoteInternalBreakdown({
-            items: preparedItems as any,
-            targetCurrency: quoteCurr as CurrencyCode,
-            agentMarginType,
-            agentMarginValue: validatedMarginValue,
-            overallDiscountPercent: Number(preparedInputQuote.overallDiscountPercent || 0),
-            userRole: user?.role,
-            user,
-            companyId: expAgencyCtx.companyId,
-            agencyName: expAgencyCtx.agencyName,
-            productLevelMarginEnabled: expAgencyCtx.productLevelMarginEnabled,
-            customAgentMarginPercent: expAgencyCtx.agentLevelMarginPercent,
-            scope: preparedInputQuote.quotationScope === 'LAND_ONLY' ? 'LAND_ONLY' : 'HOTEL_LAND',
-            routeHubs: preparedInputQuote.routeHubs || [],
-            adminManualMarginType: expAdminType,
-            adminManualMarginValue: expAdminVal,
-            adminMarginMode: expAdminMode,
-            preserveHistoricalSnapshot: Boolean(preparedInputQuote.isLocked),
-            historicalSnapshot: authPricing?.currencyConversionSnapshot || preparedInputQuote.currencyConversionSnapshot,
-            surchargeOverrides: preparedInputQuote.surchargeOverrides
-          })
-        : undefined;
-      const expAdminAmount = hasExpAdminConfig
-        ? roundForCurr(
-            expInternalBreakdown?.adminManualMarginAmount ??
-            preparedInputQuote.adminManualMarginAmount ??
-            (expAdminType === 'FIXED' ? (expAdminVal || 0) : (authoritativeNetCost * ((expAdminVal || 0) / 100)))
-          )
-        : undefined;
-      const expRevisedSellingPrice = hasExpAdminConfig
-        ? roundForCurr(
-            expInternalBreakdown?.revisedSellingPrice ??
-            preparedInputQuote.revisedSellingPrice ??
-            theUnboundBaseSellingPrice
-          )
-        : undefined;
-
-      const buildMasterAndVersionForNumber = (targetVer: number, priorVersions: QuoteVersionRecord[]) => {
-        const priorImmutableList = priorVersions
-          .filter(v => (v.versionNumber || v.version) !== targetVer)
-          .map(v => ({ ...v, isLatest: false }));
-
-        const pricingSnapshot: PricingSnapshot = {
-          ...(preparedInputQuote.pricingSnapshot || {}),
-          theUnboundBaseSellingPrice,
-          baseFinalSellingPrice: theUnboundBaseSellingPrice,
-          currency: quoteCurr as CurrencyCode,
-          agentMarginType,
-          agentMarginValue: validatedMarginValue,
-          agentMarginAmount,
-          productLevelAgentMarkupTotal,
-          overallAgentMarkupAmount,
-          totalAgentAdditionalMarkupAmount: agentMarginAmount,
-          finalCustomerSellingPrice,
-          hotelAccommodationTotal: authPricing ? authPricing.hotelAccommodationTotal : centralTotals.hotelTotalSellingPrice,
-          landPartTotal: authPricing ? authPricing.landPartTotal : centralTotals.landPartTotalSellingPrice,
-          surchargesTotal: authPricing ? authPricing.surchargesTotal : (expInternalBreakdown?.surchargesTotal ?? preparedInputQuote.surchargesTotal ?? 0),
-          appliedSurcharges: authPricing ? authPricing.appliedSurcharges : (expInternalBreakdown?.appliedSurcharges ?? preparedInputQuote.appliedSurcharges ?? []),
-          taxesTotal: authPricing ? authPricing.taxesTotal : (expInternalBreakdown?.taxAmount ?? preparedInputQuote.totalTaxes ?? 0),
-          serviceFeesTotal: authPricing ? authPricing.serviceFeesTotal : (expInternalBreakdown?.serviceFee ?? preparedInputQuote.pricingSnapshot?.serviceFeesTotal ?? 0),
-          discountsTotal: authPricing ? authPricing.discountsTotal : (centralTotals.discountAmount ?? 0),
-          totalSellingPrice: finalCustomerSellingPrice,
-          calculatedAt: timestamp,
-          pricingVersion: targetVer,
-          itemsCount: preparedItems.length,
-          totalPax: preparedInputQuote.totalPax || ((preparedInputQuote.adultsCount || 2) + (preparedInputQuote.childrenCount || 0) + (preparedInputQuote.infantsCount || 0)),
-          ...(hasExpAdminConfig
-            ? {
-                adminManualMarginType: expAdminType,
-                adminManualMarginValue: expAdminVal,
-                adminManualMarginAmount: expAdminAmount,
-                adminMarginMode: expAdminMode,
-                revisedSellingPrice: expRevisedSellingPrice
-              }
-            : {}),
-          currencyConversionSnapshot: authPricing?.currencyConversionSnapshot || preparedInputQuote.currencyConversionSnapshot || preparedInputQuote.pricingSnapshot?.currencyConversionSnapshot
-        };
-
-        const resolvedTerms = resolveAuthoritativeCommercialTerms({
-          ...preparedInputQuote,
-          commercialTermsSnapshot: preparedInputQuote.commercialTermsSnapshot ?? existingQuote?.commercialTermsSnapshot
-        }).plainText;
-
-        const nextActivityLog: QuoteActivityRecord[] = [
-          ...(preparedInputQuote.activityLog || existingQuote?.activityLog || []),
-          {
-            id: `act-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-            action: existingQuote ? 'SAVED' : 'CREATED',
-            timestamp,
-            userName,
-            userRole,
-            userType: createdByUserType,
-            details:
-              changesSummary ||
-              (restoredFromVersion
-                ? `Saved draft v${targetVer} (restored from v${restoredFromVersion})`
-                : `Explicitly saved draft v${targetVer} (${quoteCurr} ${finalCustomerSellingPrice.toLocaleString()})`),
-            quoteId: targetQuoteId,
-            quote_id: targetQuoteId,
-            leadId: preparedInputQuote.leadId || preparedInputQuote.linkedLeadId,
-            lead_id: preparedInputQuote.leadId || preparedInputQuote.linkedLeadId,
-            userId: user?.id,
-            user_id: user?.id,
-            action_type: existingQuote ? 'EXPLICIT_SAVE_DRAFT' : 'CREATED',
-            newMarginType: agentMarginType,
-            newMarginValue: validatedMarginValue,
-            newFinalCustomerSellingPrice: finalCustomerSellingPrice,
-            pricingVersion: targetVer
-          }
-        ];
-
-        const baseAuthSnap = preparedInputQuote.authoritativeSnapshot
-          ? { ...preparedInputQuote.authoritativeSnapshot, versionNumber: targetVer, updatedAt: timestamp }
-          : undefined;
-
-        const baseMaster: Quotation = {
-          ...preparedInputQuote,
-          id: targetQuoteId,
-          quoteId: targetQuoteId,
-          quoteNumber: preparedInputQuote.quoteNumber || targetQuoteId,
-          companyId: expAgencyCtx.companyId ?? (preparedInputQuote as any).companyId ?? (existingQuote as any)?.companyId,
-          agentId: preparedInputQuote.agentId ?? existingQuote?.agentId ?? expAgencyCtx.agentId,
-          agentAgency: preparedInputQuote.agentAgency ?? existingQuote?.agentAgency ?? expAgencyCtx.agencyName,
-          productLevelMarginEnabled: expInternalBreakdown?.productLevelMarginEnabled ?? expAgencyCtx.productLevelMarginEnabled,
-          agentLevelMarginPercent: expInternalBreakdown?.configuredAgentLevelMarginPercent ?? expAgencyCtx.agentLevelMarginPercent,
-          activeMarginMode: expInternalBreakdown?.activeMarginMode ?? expAgencyCtx.activeMarginMode,
-          version: targetVer,
-          versionNumber: targetVer,
-          snapshotVersion: targetVer,
-          latestVersion: targetVer,
-          latestVersionId: `${targetQuoteId}__v${targetVer}`,
-          latestSavedAt: timestamp,
-          latestSavedBy: userName,
-          versionCount: priorImmutableList.length + 1,
-          isLatestVersion: true,
-          restoredFromVersion: undefined,
-          items: preparedItems,
-          status: (preparedInputQuote.status === 'DRAFT' || !preparedInputQuote.status) ? 'SAVED' : preparedInputQuote.status,
-          proposalStatus: preparedInputQuote.proposalStatus || 'saved',
-          termsAndConditions: resolvedTerms,
-          theUnboundBaseSellingPrice,
-          baseFinalSellingPrice: theUnboundBaseSellingPrice,
-          base_final_selling_price: theUnboundBaseSellingPrice,
-          baseFinalSellingPriceCurrency: quoteCurr as CurrencyCode,
-          ...(hasExpAdminConfig
-            ? {
-                adminManualMarginType: expAdminType,
-                admin_manual_margin_type: expAdminType,
-                adminManualMarginValue: expAdminVal,
-                admin_manual_margin_value: expAdminVal,
-                adminManualMarginAmount: expAdminAmount,
-                admin_manual_margin_amount: expAdminAmount,
-                adminMarginMode: expAdminMode,
-                admin_margin_mode: expAdminMode,
-                revisedSellingPrice: expRevisedSellingPrice,
-                revised_selling_price: expRevisedSellingPrice
-              }
-            : {}),
-          agentMarginType,
-          agent_margin_type: agentMarginType,
-          agentMarginValue: validatedMarginValue,
-          agent_margin_value: validatedMarginValue,
-          agentMarginAmount,
-          agent_margin_amount: agentMarginAmount,
-          productLevelAgentMarkupTotal,
-          overallAgentMarkupAmount,
-          totalAgentAdditionalMarkupAmount: agentMarginAmount,
-          finalCustomerSellingPrice,
-          final_customer_selling_price: finalCustomerSellingPrice,
-          totalSellingPrice: finalCustomerSellingPrice,
-          hotelAccommodationTotal: pricingSnapshot.hotelAccommodationTotal,
-          landPartTotal: pricingSnapshot.landPartTotal,
-          surchargesTotal: pricingSnapshot.surchargesTotal,
-          appliedSurcharges: pricingSnapshot.appliedSurcharges,
-          pricingCalculatedAt: timestamp,
-          pricingVersion: targetVer,
-          pricingSnapshot,
-          pricing_snapshot: pricingSnapshot,
-          authoritativeSnapshot: baseAuthSnap,
-          totalNetCost: authoritativeNetCost,
-          internalNettCost: authoritativeNetCost,
-          supplierCost: existingQuote?.supplierCost ?? authoritativeNetCost,
-          internalMarkup: expInternalBreakdown?.existingMarginAmount ?? existingQuote?.internalMarkup ?? 0,
-          agentMarkup: agentMarginAmount,
-          totalMargin: Math.max(0, roundForCurr(finalCustomerSellingPrice - authoritativeNetCost)),
-          internalProfit: Math.max(0, roundForCurr(finalCustomerSellingPrice - authoritativeNetCost)),
-          createdBy,
-          createdByName,
-          createdByUserType,
-          updatedBy: userName,
-          updated_by: userName,
-          clientUserId: resolvedClientUserId,
-          activityLog: nextActivityLog,
-          updatedAt: timestamp,
-          lastActivityAt: timestamp,
-          createdAt: preparedInputQuote.createdAt || existingQuote?.createdAt || timestamp
-        };
-
-        const versionRec = this.buildImmutableVersionRecord(baseMaster, targetVer, user, {
-          previousVersionId: targetVer > 1 ? `${targetQuoteId}__v${targetVer - 1}` : undefined,
-          changesSummary,
-          clientSaveRequestId: params.clientSaveRequestId,
-          restoredFromVersion,
-          isLatest: true,
-          timestamp
-        });
-
-        baseMaster.versionHistory = [versionRec, ...priorImmutableList].sort(
-          (a, b) => (b.versionNumber || b.version || 0) - (a.versionNumber || a.version || 0)
-        );
-        baseMaster.versionSummaries = baseMaster.versionHistory.map(v => buildCompactVersionSummary(v));
-        return { baseMaster, versionRec };
-      };
-
-      // Step 1: Determine next sequential committed version number
-      let nextVersion = computeMaxVer(existingQuote, localVersions) + 1;
-      let mergedPriorVersions = [...localVersions];
-      const remoteCommittedSplitNums = new Set<number>();
-
-      // Seed split tracking from in-memory manifests so offline & test flows also backfill legacy arrays cleanly
-      localVersions.forEach(lv => {
-        if (lv.storageFormat === 'SPLIT_SECTIONS_V2' && lv.manifestStatus === 'COMMITTED') {
-          remoteCommittedSplitNums.add(Number(lv.versionNumber || lv.version || 0));
-        }
-      });
-
-      if (useFirestoreTx) {
-        const quoteRef = doc(firestoreDb, 'quotations', targetQuoteId);
-        const [remoteQuoteSnap, remoteVersSnap] = await withBoundedTimeout(
-          Promise.all([
-            getDoc(quoteRef),
-            getDocs(collection(firestoreDb, 'quotations', targetQuoteId, 'versions'))
-          ]),
-          12000,
-          'Read latest quotation versions from Firestore',
-          'FIRESTORE_READ_TIMEOUT'
-        );
-        const remoteData = remoteQuoteSnap.exists() ? (remoteQuoteSnap.data() as Quotation) : null;
-        const remoteCommittedVers: QuoteVersionRecord[] = [];
-        const staleAttemptIds: string[] = [];
-
-        remoteVersSnap.forEach(d => {
-          const v = d.data() as QuoteVersionRecord;
-          if ((v as any).isDeleted) return;
-          if (v.manifestStatus === 'FAILED' || v.manifestStatus === 'PREPARING') {
-            staleAttemptIds.push(d.id);
-            return;
-          }
-          const vNum = Number(v.versionNumber || v.version || 1);
-          if (v.storageFormat === 'SPLIT_SECTIONS_V2' && v.manifestStatus === 'COMMITTED') {
-            remoteCommittedSplitNums.add(vNum);
-          }
-          remoteCommittedVers.push({
-            ...v,
-            id: v.id || d.id,
-            quoteId: v.quoteId || targetQuoteId,
-            version: vNum,
-            versionNumber: vNum
-          });
-        });
-
-        const remoteMax = computeMaxVer(remoteData, remoteCommittedVers);
-        const localMax = computeMaxVer(existingQuote, localVersions);
-        nextVersion = Math.max(remoteMax, localMax, 0) + 1;
-
-        const mergedPriorMap = new Map<number, QuoteVersionRecord>();
-        const ingestCandidate = (v: QuoteVersionRecord, isSummaryStub = false) => {
-          if (v.manifestStatus === 'FAILED' || v.manifestStatus === 'PREPARING') return;
-          const vNum = Number(v.versionNumber || v.version || 0);
-          if (vNum <= 0) return;
-          const candidate = isSummaryStub ? ({ ...v, __isSummaryStub: true } as any) : { ...v, isLatest: false };
-          const prev = mergedPriorMap.get(vNum) as any;
-          if (!prev) {
-            mergedPriorMap.set(vNum, candidate);
-            return;
-          }
-          const prevIsStub = Boolean(prev.__isSummaryStub);
-          if (prevIsStub && !isSummaryStub) {
-            mergedPriorMap.set(vNum, candidate);
-          }
-        };
-
-        remoteCommittedVers.forEach(v => ingestCandidate(v, false));
-        (remoteData?.versionHistory || []).forEach(v => ingestCandidate(v, false));
-        localVersions.forEach(v => ingestCandidate(v, false));
-        (existingQuote?.versionHistory || []).forEach(v => ingestCandidate(v, false));
-        (remoteData?.versionSummaries || []).forEach(s =>
-          ingestCandidate({ ...s, quoteId: targetQuoteId } as unknown as QuoteVersionRecord, true)
-        );
-        mergedPriorVersions = Array.from(mergedPriorMap.values());
-
-        // Clean up any abandoned FAILED/PREPARING version doc matching target versionId so sequence stays clean
-        const targetVerIdCleanup = `${targetQuoteId}__v${nextVersion}`;
-        if (staleAttemptIds.includes(targetVerIdCleanup)) {
-          await withBoundedTimeout(
-            this.cleanupFailedOrPreparingVersionDocAsync(targetQuoteId, targetVerIdCleanup),
-            8000,
-            'Clean up stale preparing version',
-            'FIRESTORE_CLEANUP_TIMEOUT'
-          ).catch(() => undefined);
-        }
-      }
-
-      // Step 2: Build canonical master + full immutable QuoteVersionRecord
-      const firebaseAuthUid = typeof window !== 'undefined' ? auth.currentUser?.uid : undefined;
-      const built = buildMasterAndVersionForNumber(nextVersion, mergedPriorVersions);
-      const persistedMasterQuote: Quotation = {
-        ...built.baseMaster,
-        agentId: built.baseMaster.agentId || firebaseAuthUid || user?.id,
-        userId: firebaseAuthUid || (built.baseMaster as any).userId || built.baseMaster.agentId || user?.id
-      };
-      const fullVersionRecord: QuoteVersionRecord = {
-        ...built.versionRec,
-        agentId: built.versionRec.agentId || firebaseAuthUid || user?.id,
-        userId: firebaseAuthUid || built.versionRec.userId || user?.id
-      };
-
-      // Step 3: Split QuoteVersionRecord into modular sections + dynamic sub-chunks (guaranteeing <= maxDocBytes per doc)
-      // Sanitize internal commercial fields BEFORE computing section contentHashes when saved by an external B2B agent
-      const masterForSplit = canUserViewInternalCostBreakdown(user)
-        ? persistedMasterQuote
-        : this.stripInternalCommercialKeysForFirestore(persistedMasterQuote, user);
-      const versionForSplit = canUserViewInternalCostBreakdown(user)
-        ? fullVersionRecord
-        : this.stripInternalCommercialKeysForFirestore(fullVersionRecord, user);
-
-      const splitResult = splitQuotationVersionIntoSections(masterForSplit, versionForSplit, {
-        user,
-        maxDocBytes,
-        manifestStatus: 'PREPARING'
-      });
-
-      const stagedManifest = cleanForFirestore(
-        this.stripInternalCommercialKeysForFirestore(
-          {
-            ...splitResult.manifest,
-            agentId: splitResult.manifest.agentId || fullVersionRecord.agentId,
-            userId: firebaseAuthUid || splitResult.manifest.userId || fullVersionRecord.userId,
-            manifestStatus: 'PREPARING',
-            updatedByRole: userRole,
-            updatedByEmail: (typeof window !== 'undefined' ? auth.currentUser?.email : undefined) || user?.email || '',
-            isDeleted: false
-          },
-          user
-        )
-      );
-
-      // Step 4: Pre-flight size assertions on manifest, ALL section/chunk docs, and compacted master doc
-      const manifestEstBytes = estimateFirestoreDocumentBytes(
-        stagedManifest,
-        `quotations/${targetQuoteId}/versions/${stagedManifest.id}`
-      );
-      if (manifestEstBytes > maxDocBytes || manifestEstBytes >= FIRESTORE_MAX_DOC_BYTES) {
-        throw new Error(
-          `Split version manifest "${stagedManifest.id}" exceeds safety threshold (${manifestEstBytes} bytes > ${maxDocBytes} bytes).`
-        );
-      }
-
-      const preparedSectionPayloads = splitResult.sectionDocs.map(secDoc => {
-        const sanitizedSec = cleanForFirestore(
-          this.stripInternalCommercialKeysForFirestore(
-            {
-              ...secDoc,
-              agentId: secDoc.agentId || fullVersionRecord.agentId,
-              userId: firebaseAuthUid || secDoc.userId || fullVersionRecord.userId
-            },
-            user
-          )
-        );
-        const secEstBytes = estimateFirestoreDocumentBytes(
-          sanitizedSec,
-          `quotations/${targetQuoteId}/versions/${stagedManifest.id}/sections/${sanitizedSec.sectionId}`
-        );
-        if (secEstBytes > maxDocBytes || secEstBytes >= FIRESTORE_MAX_DOC_BYTES) {
-          throw new Error(
-            `Section document "${sanitizedSec.sectionId}" exceeds Firestore safety cap (${secEstBytes} bytes > ${maxDocBytes} bytes).`
-          );
-        }
-        return { doc: sanitizedSec as QuotationVersionSectionDocument, estimatedBytes: secEstBytes };
-      });
-
-      const compactMaster = compactMasterQuotationForFirestore(
-        persistedMasterQuote,
-        persistedMasterQuote.versionSummaries || [],
-        persistedMasterQuote.latestVersionId
-      );
-      const compactedMasterPayload = cleanForFirestore(
-        this.stripInternalCommercialKeysForFirestore(
-          {
-            ...compactMaster.masterDoc,
-            agentId: compactMaster.masterDoc.agentId || fullVersionRecord.agentId,
-            userId: firebaseAuthUid || compactMaster.masterDoc.userId || fullVersionRecord.userId,
-            updatedByRole: userRole,
-            updatedByEmail: (typeof window !== 'undefined' ? auth.currentUser?.email : undefined) || user?.email || '',
-            isDeleted: false
-          },
-          user
-        )
-      );
-      const compactedMasterEstBytes = estimateFirestoreDocumentBytes(
-        compactedMasterPayload,
-        `quotations/${targetQuoteId}`
-      );
-      if (compactedMasterEstBytes > maxDocBytes || compactedMasterEstBytes >= FIRESTORE_MAX_DOC_BYTES) {
-        throw new Error(
-          `Compacted master quotation "${targetQuoteId}" exceeds Firestore safety cap (${compactedMasterEstBytes} bytes).`
-        );
-      }
-
-      // Step 5: Staged Commit Pipeline (PREPARING -> write sections -> real Firestore readback verification -> COMMITTED -> update master)
-      const versionDocId = stagedManifest.id!;
-      this.memorySplitVersionManifests.set(versionDocId, stagedManifest);
-
-      let stagedSectionWrites: QuotationVersionSectionDocument[] = [];
-      let committedManifestFinal!: QuoteVersionRecord;
-
-      try {
-        if (useFirestoreTx) {
-          const versionRef = doc(firestoreDb, 'quotations', targetQuoteId, 'versions', versionDocId);
-          await withBoundedTimeout(
-            setDoc(versionRef, stagedManifest),
-            12000,
-            `Stage version manifest ${versionDocId}`,
-            'FIRESTORE_WRITE_TIMEOUT'
-          );
-
-          const writeSingleSectionWithRetry = async (secPayload: QuotationVersionSectionDocument): Promise<QuotationVersionSectionDocument> => {
-            const secRef = doc(firestoreDb, 'quotations', targetQuoteId, 'versions', versionDocId, 'sections', secPayload.sectionId);
-            let wrote = false;
-            let lastErr: any = null;
-            for (let attempt = 1; attempt <= 2 && !wrote; attempt += 1) {
-              try {
-                await withBoundedTimeout(
-                  setDoc(secRef, secPayload),
-                  12000,
-                  `Write split section ${secPayload.sectionId}`,
-                  'FIRESTORE_WRITE_TIMEOUT'
-                );
-                wrote = true;
-              } catch (err) {
-                lastErr = err;
-                if (attempt === 1) await new Promise(r => setTimeout(r, 150));
-              }
-            }
-            if (!wrote) {
-              throw lastErr || new Error(`Failed writing section ${secPayload.sectionId}`);
-            }
-            return secPayload;
-          };
-
-          if (testHooks?.failAfterSectionIndex !== undefined) {
-            for (let i = 0; i < preparedSectionPayloads.length; i += 1) {
-              if (i >= testHooks.failAfterSectionIndex) {
-                throw new Error(`Simulated section write failure at section index ${i} (${preparedSectionPayloads[i].doc.sectionId})`);
-              }
-              const persistedSec = await writeSingleSectionWithRetry(preparedSectionPayloads[i].doc);
-              stagedSectionWrites.push(persistedSec);
-            }
-          } else {
-            const SECTION_BATCH_SIZE = 6;
-            for (let b = 0; b < preparedSectionPayloads.length; b += SECTION_BATCH_SIZE) {
-              const batch = preparedSectionPayloads.slice(b, b + SECTION_BATCH_SIZE);
-              const batchResults = await Promise.all(
-                batch.map(entry => writeSingleSectionWithRetry(entry.doc))
-              );
-              stagedSectionWrites.push(...batchResults);
-            }
-          }
-
-          // Real Firestore Readback Verification BEFORE setting manifestStatus = COMMITTED
-          const readBackSnap = await withBoundedTimeout(
-            getDocs(collection(firestoreDb, 'quotations', targetQuoteId, 'versions', versionDocId, 'sections')),
-            12000,
-            `Verify readback of ${versionDocId} sections`,
-            'FIRESTORE_VERIFY_TIMEOUT'
-          );
-          const expectedIds = new Set(preparedSectionPayloads.map(p => p.doc.sectionId));
-          const verifiedReadBack = readBackSnap.docs
-            .map(d => d.data() as QuotationVersionSectionDocument)
-            .filter(d => d && expectedIds.has(d.sectionId));
-          if (verifiedReadBack.length !== preparedSectionPayloads.length) {
-            throw new Error(
-              `Firestore readback verification failed: persisted ${verifiedReadBack.length} of ${preparedSectionPayloads.length} expected sections.`
-            );
-          }
-          stagedSectionWrites = verifiedReadBack;
-        } else {
-          // Offline / test runtime executes exact same staged failure & section-count verification
-          for (let i = 0; i < preparedSectionPayloads.length; i += 1) {
-            if (testHooks?.failAfterSectionIndex !== undefined && i >= testHooks.failAfterSectionIndex) {
-              throw new Error(`Simulated section write failure at section index ${i} (${preparedSectionPayloads[i].doc.sectionId})`);
-            }
-            stagedSectionWrites.push(preparedSectionPayloads[i].doc);
-          }
-        }
-
-        // Completeness & round-trip integrity check BEFORE committing
-        if (stagedSectionWrites.length !== preparedSectionPayloads.length) {
-          throw new Error(
-            `Section write verification failed: wrote ${stagedSectionWrites.length} of ${preparedSectionPayloads.length} sections.`
-          );
-        }
-
-        const committedAt = new Date().toISOString();
-        committedManifestFinal = {
-          ...stagedManifest,
-          manifestStatus: 'COMMITTED',
-          committedAt,
-          isLatest: true,
-          updatedAt: committedAt
-        };
-        reconstructQuotationVersionFromSections(committedManifestFinal, stagedSectionWrites, {
-          verifyIntegrity: true
-        });
-
-        // Critical Backfill Safeguard: Before compacting `quotations/{targetQuoteId}` (`versionHistory: []`),
-        // ensure every legacy prior version (e.g. embedded v1..v3 or prior SINGLE_DOC_V1) is stored & round-trip verified as SPLIT_SECTIONS_V2.
-        await this.backfillPriorLegacyVersionsToSplitStorageAsync({
-          quoteId: targetQuoteId,
-          masterQuote: persistedMasterQuote,
-          priorVersions: mergedPriorVersions,
-          alreadyCommittedSplitNums: remoteCommittedSplitNums,
-          user,
-          userRole,
-          maxDocBytes,
-          useFirestoreTx,
-          persistenceAdapter: testHooks?.persistenceAdapter
-        });
-
-        if (useFirestoreTx) {
-          const versionRef = doc(firestoreDb, 'quotations', targetQuoteId, 'versions', versionDocId);
-          const quoteRef = doc(firestoreDb, 'quotations', targetQuoteId);
-          await withBoundedTimeout(
-            setDoc(
-              versionRef,
-              cleanForFirestore({
-                manifestStatus: 'COMMITTED',
-                committedAt,
-                isLatest: true,
-                updatedAt: committedAt
-              }),
-              { merge: true }
-            ),
-            12000,
-            `Commit version manifest ${versionDocId}`,
-            'FIRESTORE_COMMIT_TIMEOUT'
-          );
-          await withBoundedTimeout(
-            setDoc(quoteRef, compactedMasterPayload, { merge: true }),
-            12000,
-            `Update master quotation pointer ${targetQuoteId}`,
-            'FIRESTORE_COMMIT_TIMEOUT'
-          );
-        }
-      } catch (stageErr: any) {
-        const failReason = stageErr?.message || 'Staged split-document save aborted.';
-        const failedAt = new Date().toISOString();
-        const failedManifest: QuoteVersionRecord = {
-          ...stagedManifest,
-          manifestStatus: 'FAILED',
-          failureReason: failReason,
-          isLatest: false,
-          updatedAt: failedAt
-        };
-        this.memorySplitVersionManifests.set(versionDocId, failedManifest);
-        if (useFirestoreTx) {
-          try {
-            const versionRef = doc(firestoreDb, 'quotations', targetQuoteId, 'versions', versionDocId);
-            await withBoundedTimeout(
-              setDoc(
-                versionRef,
-                cleanForFirestore({
-                  manifestStatus: 'FAILED',
-                  failureReason: failReason,
-                  isLatest: false,
-                  updatedAt: failedAt
-                }),
-                { merge: true }
-              ),
-              5000,
-              `Mark ${versionDocId} FAILED`
-            );
-          } catch {
-            // Best-effort FAILED status transition
-          }
-        }
-        throw stageErr;
-      }
-
-      // Step 6: Commit succeeded — update local caches & split version store ONLY AFTER DB commit
-      this.memorySplitVersionManifests.set(versionDocId, committedManifestFinal);
-      this.memorySplitVersionSections.set(versionDocId, stagedSectionWrites);
-      this.lastCompactedFirestoreMasterByQuoteId.set(targetQuoteId, {
-        doc: compactedMasterPayload,
-        estimatedBytes: compactedMasterEstBytes
-      });
-
-      const finalizedFullVersion: QuoteVersionRecord = {
-        ...fullVersionRecord,
-        storageFormat: 'SPLIT_SECTIONS_V2',
-        schemaVersion: committedManifestFinal.schemaVersion,
-        manifestStatus: 'COMMITTED',
-        committedAt: committedManifestFinal.committedAt,
-        sections: committedManifestFinal.sections,
-        sectionIds: committedManifestFinal.sectionIds,
-        sectionCount: committedManifestFinal.sectionCount,
-        chunkCount: committedManifestFinal.chunkCount,
-        sectionsIntegrityHash: committedManifestFinal.sectionsIntegrityHash,
-        totalReconstructedBytes: committedManifestFinal.totalReconstructedBytes,
-        hasHydratedSections: true
-      };
-      this.hydratedSplitVersionCache.set(versionDocId, finalizedFullVersion);
-
-      const finalizedVersionHistory = [
-        finalizedFullVersion,
-        ...(persistedMasterQuote.versionHistory || []).filter(v => (v.versionNumber || v.version) !== nextVersion)
-      ].sort((a, b) => (b.versionNumber || b.version || 0) - (a.versionNumber || a.version || 0));
-
-      persistedMasterQuote.versionHistory = finalizedVersionHistory;
-      persistedMasterQuote.versionSummaries = finalizedVersionHistory.map(v => buildCompactVersionSummary(v));
-
-      const updatedQuotesList = [...allQuotes];
-      if (existingIdx >= 0) {
-        updatedQuotesList[existingIdx] = persistedMasterQuote;
-      } else {
-        updatedQuotesList.unshift(persistedMasterQuote);
-      }
-      this.setItem('saved_quotes', updatedQuotesList);
-      this.setItem(`quote_versions_${targetQuoteId}`, finalizedVersionHistory);
-
-      // Customer & CRM Lead linking ONLY after save confirmation
-      if (persistedMasterQuote.clientEmail || (persistedMasterQuote.clientName && persistedMasterQuote.clientName !== 'Client Name Pending')) {
-        const customerRecord = this.findOrCreateCustomerRecord({
-          agentId: createdByUserType === 'B2B_AGENT' ? (user?.id || persistedMasterQuote.agentId) : undefined,
-          name: persistedMasterQuote.clientName,
-          email: persistedMasterQuote.clientEmail,
-          phone: persistedMasterQuote.clientPhone,
-          company: persistedMasterQuote.clientCompany || user?.agencyName,
-          source: 'B2B_QUOTE_CREATION',
-          notes: typeof persistedMasterQuote.agentNotes === 'string' ? persistedMasterQuote.agentNotes : undefined,
-          isQuote: true
-        });
-        if (customerRecord) {
-          persistedMasterQuote.customerId = customerRecord.id;
-        }
-      }
-
-      const requestedLeadRef = (persistedMasterQuote.leadId ?? persistedMasterQuote.linkedLeadId ?? '').trim();
-      if (requestedLeadRef) {
-        const allLeads = this.getLeads();
-        const targetLead = allLeads.find(l => l.id === requestedLeadRef || l.leadNumber === requestedLeadRef);
-        if (targetLead) {
-          const mappedProducts: LeadProductItem[] = (persistedMasterQuote.items || []).map((item, idx) => ({
-            id: `lp-${persistedMasterQuote.id}-${idx}`,
-            productId: item.product?.id || `prod-${idx}`,
-            productName: item.product?.name || 'Custom Travel Service',
-            category: (item.product?.productType as any) || 'SERVICE',
-            destinationName: item.product?.destinationName || persistedMasterQuote.destination || 'Japan',
-            city: item.product?.city,
-            travelDate: item.travelDate,
-            quantity: 1,
-            adults: item.pax?.adults || 2,
-            children: item.pax?.children || 0,
-            infants: item.pax?.infants || 0,
-            unitNetCost: (item.calculation as any)?.totalNetCost || 0,
-            unitSellingPrice: item.calculation?.finalTotalSellingPrice || (item.calculation as any)?.sellingPriceFinal || 0,
-            totalNetCost: (item.calculation as any)?.totalNetCost || 0,
-            totalSellingPrice: item.calculation?.finalTotalSellingPrice || (item.calculation as any)?.sellingPriceFinal || 0,
-            marginPercent: (item.calculation as any)?.markupRate ? Math.round((item.calculation as any).markupRate * 100) : 15,
-            currency: persistedMasterQuote.currency || 'USD',
-            status: 'CONFIRMED',
-            selectedAddonNames: item.selectedAddonIds || []
-          }));
-          const quoteSnapshot: LeadQuoteSnapshot = {
-            quoteId: persistedMasterQuote.id,
-            quoteNumber: persistedMasterQuote.quoteNumber,
-            version: nextVersion,
-            quoteDate: timestamp,
-            status: persistedMasterQuote.status,
-            totalNetCost: persistedMasterQuote.totalNetCost || 0,
-            marginAmount: persistedMasterQuote.internalProfit ?? persistedMasterQuote.totalMargin ?? 0,
-            marginPercent: persistedMasterQuote.overallMarkupPercent || 15,
-            taxAmount: persistedMasterQuote.authoritativeSnapshot?.pricing?.taxesTotal ?? persistedMasterQuote.totalTaxes ?? 0,
-            feesAmount: persistedMasterQuote.authoritativeSnapshot?.pricing?.serviceFeesTotal ?? persistedMasterQuote.pricingSnapshot?.serviceFeesTotal ?? 0,
-            finalSellingPrice:
-              persistedMasterQuote.authoritativeSnapshot?.pricing?.finalCustomerSellingPrice ??
-              persistedMasterQuote.finalCustomerSellingPrice ??
-              persistedMasterQuote.totalSellingPrice ??
-              0,
-            currency: persistedMasterQuote.currency,
-            itemsCount: (persistedMasterQuote.items || []).length
-          };
-          const quoteVersions: LeadQuoteVersion[] = finalizedVersionHistory.map(v => ({
-            version: v.version,
-            createdAt: v.updatedAt,
-            createdBy: v.updatedBy,
-            createdByUserType: (v.savedByRole as any) || 'B2B_AGENT',
-            totalItems: (v.items || persistedMasterQuote.items || []).length,
-            totalNetCost: v.totalNetCost || 0,
-            totalSellingPrice: v.totalSellingPrice,
-            marginPercent: v.marginPercent || persistedMasterQuote.overallMarkupPercent || 15,
-            taxTotal: persistedMasterQuote.totalTaxes || 0,
-            currency: v.currency || persistedMasterQuote.currency,
-            changesSummary: v.changesSummary
-          }));
-          const linkedLead = this.captureLeadFromSource({
-            leadId: targetLead.id,
-            contactName: persistedMasterQuote.clientName || targetLead.contactName,
-            email: persistedMasterQuote.clientEmail || targetLead.email,
-            phone: persistedMasterQuote.clientPhone || targetLead.phone,
-            agencyName: persistedMasterQuote.clientCompany || targetLead.agencyName,
-            companyName: persistedMasterQuote.clientCompany || targetLead.companyName,
-            userId: resolvedClientUserId || targetLead.userId || user?.id,
-            userType: createdByUserType === 'B2B_AGENT' ? 'B2B_AGENT' : 'BUYER',
-            b2bAgentId: createdByUserType === 'B2B_AGENT' ? user?.id : targetLead.b2bAgentId,
-            source: 'QUOTATION_SAVED',
-            destinationName: persistedMasterQuote.destination || targetLead.destinationName,
-            travelDates: persistedMasterQuote.travelStartDate && persistedMasterQuote.travelEndDate ? `${persistedMasterQuote.travelStartDate} to ${persistedMasterQuote.travelEndDate}` : targetLead.travelDates,
-            travelStartDate: persistedMasterQuote.travelStartDate || targetLead.travelStartDate,
-            travelEndDate: persistedMasterQuote.travelEndDate || targetLead.travelEndDate,
-            paxAdults: persistedMasterQuote.adultsCount || persistedMasterQuote.totalPax || targetLead.paxAdults || 2,
-            paxChildren: persistedMasterQuote.childrenCount !== undefined ? persistedMasterQuote.childrenCount : (targetLead.paxChildren || 0),
-            travelRequirements: (typeof persistedMasterQuote.agentNotes === 'string' ? persistedMasterQuote.agentNotes : '') || persistedMasterQuote.title || targetLead.travelRequirements || 'Quotation customized for client',
-            estimatedBudget: persistedMasterQuote.totalSellingPrice,
-            currency: persistedMasterQuote.currency,
-            quoteId: persistedMasterQuote.id,
-            quoteNumber: persistedMasterQuote.quoteNumber,
-            quoteVersion: nextVersion,
-            quoteSnapshot,
-            quoteVersions,
-            requestedProducts: mappedProducts
-          }, user);
-          persistedMasterQuote.leadId = linkedLead.id;
-          persistedMasterQuote.linkedLeadId = linkedLead.id;
-          (persistedMasterQuote as any).leadNumber = linkedLead.leadNumber;
-        }
-      }
-
-      this.logAudit(
-        user,
-        existingQuote ? 'SETTINGS_UPDATED' : 'BOOKING_CREATED',
-        'Quotation',
-        persistedMasterQuote.id,
-        `EXPLICIT_SAVE_DRAFT quote ${persistedMasterQuote.quoteNumber} v${nextVersion} (${persistedMasterQuote.title})`
-      );
-
-      this.quotationSaveListeners.forEach(listener => {
-        try {
-          listener(persistedMasterQuote, user, !existingQuote, existingQuote ? 'SAVED' : 'CREATED');
-        } catch {}
-      });
-
-      const returnedQuote = !canUserViewInternalCostBreakdown(user)
-        ? sanitizeQuoteForAgent(persistedMasterQuote)
-        : persistedMasterQuote;
-      const returnedVersion = !canUserViewInternalCostBreakdown(user)
-        ? sanitizeQuoteVersionForAgent(finalizedFullVersion)
-        : finalizedFullVersion;
-
-      const finalResult = {
-        quote: returnedQuote,
-        versionRecord: returnedVersion,
-        versionNumber: nextVersion,
-        deduplicated: false
-      };
-      const cacheNow = Date.now();
-      if (this.explicitQuoteSaveCache.size > 80) {
-        for (const [k, entry] of this.explicitQuoteSaveCache.entries()) {
-          if (cacheNow - entry.timestamp > 600_000) {
-            this.explicitQuoteSaveCache.delete(k);
-          }
-        }
-      }
-      this.explicitQuoteSaveCache.set(reqKey, { timestamp: cacheNow, result: finalResult });
-      return finalResult;
-    } finally {
-      releaseLock();
-      if (this.explicitQuoteSaveLocks.get(targetQuoteId) === chainedLock) {
-        this.explicitQuoteSaveLocks.delete(targetQuoteId);
-      }
-    }
+    const { executeSaveQuotationExplicitVersion } = await import('./quotationVersionPersistenceOps');
+    return executeSaveQuotationExplicitVersion(this, params);
   }
 
   public deleteQuote(quoteId: string, user: User | null): boolean {
@@ -12680,6 +11502,11 @@ export class AppDatabase {
     const agentMarkup = authPricing ? authPricing.agentMarginAmount : (quote.agentMarginAmount ?? 0);
     const internalProfit = Math.max(0, effectiveTotalAmount - authoritativeNetCost);
 
+    const quoteNarrativeOverview = extractQuoteNarrativeAndOverview(quote);
+    const quoteDayMaps = extractQuoteDayMaps(quote);
+    const quoteItineraryDays = extractAuthoritativeItineraryDays(quote);
+    const quoteSeqResult = computeQuoteDayItemSequenceMap(quote);
+
     const newBookingDraft: Booking = {
       id: newBookingId,
       bookingId: newBookingId,
@@ -12705,6 +11532,12 @@ export class AppDatabase {
       agentVisibilityStatus: 'VISIBLE',
       destination: quote.destination,
       destinationName: quote.destination,
+      ...(quoteNarrativeOverview ? { itineraryOverview: quoteNarrativeOverview, bookingNarrative: quoteNarrativeOverview } : {}),
+      ...(quoteItineraryDays.length > 0 ? { itineraryDays: quoteItineraryDays } : {}),
+      ...(Object.keys(quoteDayMaps.dayOverviews).length > 0 ? { dayOverviews: quoteDayMaps.dayOverviews } : {}),
+      ...(Object.keys(quoteDayMaps.dayDescriptions).length > 0 ? { dayDescriptions: quoteDayMaps.dayDescriptions } : {}),
+      ...(Object.keys(quoteDayMaps.dayThemes).length > 0 ? { dayThemes: quoteDayMaps.dayThemes } : {}),
+      ...(Object.keys(quoteDayMaps.dayNotes).length > 0 ? { dayNotes: quoteDayMaps.dayNotes } : {}),
       travelStartDate: quote.travelStartDate || new Date(Date.now() + 14 * 86400000).toISOString().split('T')[0],
       travelEndDate: quote.travelEndDate || new Date(Date.now() + 24 * 86400000).toISOString().split('T')[0],
       totalAmount: effectiveTotalAmount,
@@ -12770,129 +11603,52 @@ export class AppDatabase {
       commercialTermsSnapshot: quote.commercialTermsSnapshot,
       termsAndConditions: quote.termsAndConditions,
       notificationEmailsSent: [],
-      items: quote.items.map(item => {
-        const bdItem = (centralBookingTotals.breakdown?.items || []).find(bi => bi.itemId === item.id);
-        const itemFinalSellingPrice = bdItem?.finalCustomerSellingPrice
-          || item.finalCustomerSellingPrice
-          || item.calculation?.finalTotalSellingPrice
-          || (item.calculation as any)?.sellingPriceFinal
-          || item.product?.sellingPriceStartingFrom
-          || 0;
-        const itemNetCost = roundCurrency(
-          Number(bdItem?.supplierNettCost ?? (item.calculation as any)?.totalNetCost ?? 0)
-        );
-        const masterProduct = item.product?.id
-          ? this.getProducts().find(p => p.id === item.product?.id) || item.product
-          : item.product;
-        const hotelIdRef = (item as any).hotelId || (item.product as any)?.hotelId;
-        const masterHotel = hotelIdRef
-          ? this.getHotels().find(h => h.id === hotelIdRef) || null
-          : null;
-        const isHotelItem = Boolean((item as any).isHotel || (item as any).isManualHotel || item.product?.isManualHotel || masterHotel);
-        const resolvedCat = resolveAuthoritativeCategory(
-          {
-            id: item.id || 'tmp',
-            productId: item.product?.id || '',
-            productName: item.product?.name || '',
-            category: item.product?.category || item.product?.productType,
-            productType: item.product?.productType,
-            hotelId: hotelIdRef,
-            isHotel: isHotelItem,
-            travelDate: item.travelDate || quote.travelStartDate || '',
-            adults: item.pax?.adults ?? 2,
-            children: item.pax?.children ?? 0,
-            infants: item.pax?.infants ?? 0,
-            totalPax: (item.pax?.adults ?? 2) + (item.pax?.children ?? 0) + (item.pax?.infants ?? 0),
-            unitSellingPrice: itemFinalSellingPrice,
-            totalPrice: itemFinalSellingPrice,
-            currency: quote.currency || 'USD',
-            supplierStatus: 'PENDING_DISPATCH'
-          } as BookingItem,
-          masterProduct as Product | null,
-          masterHotel
-        );
-        const descSnap = (item.contentSnapshot as any)?.description || (item.contentSnapshot as any)?.shortDescription || masterProduct?.description || masterHotel?.description;
-        const narrativeSnap = (item.contentSnapshot as any)?.narrative || (masterProduct as any)?.narrative || (masterHotel as any)?.narrative;
-        const overviewSnap = (item.contentSnapshot as any)?.overview || (masterProduct as any)?.overview || (masterHotel as any)?.overview;
-        const resolvedTierId =
-          item.ticketTierId ||
-          (item.calculation as any)?.selectedTicketTierId ||
-          item.selected_options?.ticketTierId ||
-          item.configuration_snapshot?.ticketTierId;
-        const resolvedTierName =
-          item.ticketTierName ||
-          (item.calculation as any)?.selectedTicketTierName ||
-          item.selected_options?.ticketTierName ||
-          item.configuration_snapshot?.ticketTierName;
-        const resolvedTierDescription =
-          item.ticketTierDescription ||
-          (item.calculation as any)?.selectedTicketTierDescription ||
-          item.selected_options?.ticketTierDescription ||
-          item.configuration_snapshot?.ticketTierDescription;
+      items: sortItemsByQuotationSequence(
+        quote.items.map((item, idx) => {
+          const bdItem = (centralBookingTotals.breakdown?.items || []).find(bi => bi.itemId === item.id);
+          const itemFinalSellingPrice = bdItem?.finalCustomerSellingPrice
+            || item.finalCustomerSellingPrice
+            || item.calculation?.finalTotalSellingPrice
+            || (item.calculation as any)?.sellingPriceFinal
+            || item.product?.sellingPriceStartingFrom
+            || 0;
+          const itemNetCost = roundCurrency(
+            Number(
+              bdItem?.supplierNettCost ??
+                (item.calculation as any)?.totalNetCost ??
+                (item.calculation as any)?.totalNettCost ??
+                (item as any).netPrice ??
+                (item as any).supplierPrice ??
+                (item as any).unitNetPrice ??
+                0
+            )
+          );
+          const targetProductId = item.product?.id || item.productId;
+          const masterProduct = targetProductId
+            ? this.getProducts().find(p => p.id === targetProductId) || item.product || null
+            : item.product || null;
+          const hotelIdRef = (item as any).hotelId || (item.product as any)?.hotelId;
+          const masterHotel = hotelIdRef
+            ? this.getHotels().find(h => h.id === hotelIdRef) || null
+            : null;
+          const seqInfo =
+            (item.id ? quoteSeqResult.byItemId.get(item.id) : undefined) ||
+            (item.quotationItemId ? quoteSeqResult.byItemId.get(item.quotationItemId) : undefined) ||
+            quoteSeqResult.byIndex[idx];
 
-        return {
-          id: item.id || `bitem-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
-          productId: item.product?.id || 'prod-custom',
-          productName: item.product?.name || 'Custom Travel Service',
-          productSku: item.product?.sku || 'SKU-CUSTOM',
-          destinationName: item.product?.destinationName || quote.destination || 'Japan',
-          city: item.product?.city || 'Tokyo',
-          category: resolvedCat.sourceCategoryLabel || item.product?.category || item.product?.productType || 'Activity',
-          categoryId: resolvedCat.categoryId,
-          sourceCategoryLabel: resolvedCat.sourceCategoryLabel,
-          productType: item.product?.productType,
-          service_type: (item as any).service_type,
-          itemType: (item as any).itemType,
-          hotelId: hotelIdRef,
-          isHotel: isHotelItem,
-          isManualHotel: Boolean((item as any).isManualHotel || item.product?.isManualHotel),
-          manualHotelDetails: (item as any).manualHotelDetails,
-          accommodationType: (item as any).accommodationType || item.product?.accommodationType,
-          travelDate: item.travelDate || quote.travelStartDate || new Date().toISOString().split('T')[0],
-          serviceTime: item.serviceTime,
-          ...(resolvedTierId ? { ticketTierId: resolvedTierId } : {}),
-          ...(resolvedTierName ? { ticketTierName: resolvedTierName } : {}),
-          ...(resolvedTierDescription ? { ticketTierDescription: resolvedTierDescription } : {}),
-          adults: item.pax?.adults ?? 2,
-          children: item.pax?.children ?? 0,
-          infants: item.pax?.infants ?? 0,
-          totalPax: (item.pax?.adults ?? 2) + (item.pax?.children ?? 0) + (item.pax?.infants ?? 0),
-          selectedAddonNames: [],
-          unitNetPrice: itemNetCost,
-          netPrice: itemNetCost > 0 ? itemNetCost : undefined,
-          unitSellingPrice: itemFinalSellingPrice,
-          sellingPrice: roundCurrency(itemFinalSellingPrice),
-          totalPrice: itemFinalSellingPrice,
-          currency: quote.currency || 'USD',
-          supplierStatus: 'PENDING_DISPATCH' as const,
-          supplierNotes: item.notes,
-          serviceTime: item.serviceTime,
-          ticketTierId:
-            item.ticketTierId ||
-            (item.calculation as any)?.selectedTicketTierId ||
-            item.selected_options?.ticketTierId ||
-            item.configuration_snapshot?.ticketTierId ||
-            item.metadata?.ticketTierId,
-          ticketTierName:
-            item.ticketTierName ||
-            (item.calculation as any)?.selectedTicketTierName ||
-            item.selected_options?.ticketTierName ||
-            item.configuration_snapshot?.ticketTierName ||
-            item.metadata?.ticketTierName,
-          ticketTierDescription:
-            item.ticketTierDescription ||
-            (item.calculation as any)?.selectedTicketTierDescription ||
-            item.selected_options?.ticketTierDescription ||
-            item.configuration_snapshot?.ticketTierDescription,
-          serviceDescription: descSnap,
-          serviceNarrative: narrativeSnap,
-          serviceOverview: overviewSnap,
-          inclusions: item.contentSnapshot?.inclusions || item.product?.inclusions,
-          exclusions: item.contentSnapshot?.exclusions || item.product?.exclusions,
-          visaSnapshot: item.visaSnapshot,
-          contentSnapshot: item.contentSnapshot
-        };
-      })
+          return buildBookingItemFromQuoteItem({
+            item,
+            quote,
+            masterProduct: masterProduct as Product | null,
+            masterHotel,
+            finalSellingPrice: itemFinalSellingPrice,
+            netCost: itemNetCost,
+            daySequence: seqInfo?.reliable ? seqInfo.daySequence : undefined,
+            dayItemSequence: seqInfo?.reliable ? seqInfo.dayItemSequence : undefined,
+            quotationSequence: seqInfo?.reliable ? seqInfo.quotationSequence : (item.quotationSequence ?? (idx + 1))
+          });
+        })
+      )
     };
 
     // Initialize immutable baseline BookingPricingSnapshot (Version 1)
@@ -13037,99 +11793,8 @@ export class AppDatabase {
     user: User | null,
     specialNotes?: string
   ): Promise<Booking | null> {
-    const quote = typeof quoteOrId === 'string' ? this.getQuoteByIdAuthorized(quoteOrId, user) : quoteOrId;
-    if (!quote) return null;
-
-    const hasFirebaseSession = typeof window !== 'undefined' && Boolean(auth.currentUser);
-    const bookings = this.getAllBookings();
-    const localExisting = bookings.find(b => b.quoteId === quote.id);
-    if (localExisting) {
-      return (user?.role === 'B2B_AGENT' || user?.role === 'BUYER')
-        ? this.sanitizeBookingForExternalUser(localExisting)
-        : localExisting;
-    }
-
-    if (hasFirebaseSession && auth.currentUser) {
-      try {
-        const allowInternal = canUserViewInternalCostBreakdown(user);
-        const dupQuery = allowInternal
-          ? query(collection(firestoreDb, 'bookings'), where('quoteId', '==', quote.id), limit(1))
-          : query(
-              collection(firestoreDb, 'bookings'),
-              where('quoteId', '==', quote.id),
-              where('submittedByUserId', '==', auth.currentUser.uid),
-              limit(1)
-            );
-        const remoteSnap = await withBoundedTimeout(
-          getDocs(dupQuery),
-          10000,
-          'Check Existing Booking',
-          'FIRESTORE_READ_TIMEOUT'
-        );
-        if (!remoteSnap.empty) {
-          const existingRemote = remoteSnap.docs[0].data() as Booking;
-          const merged = [existingRemote, ...bookings.filter(b => b.id !== existingRemote.id)];
-          this.setItem('bookings', merged);
-          return (user?.role === 'B2B_AGENT' || user?.role === 'BUYER')
-            ? this.sanitizeBookingForExternalUser(existingRemote)
-            : existingRemote;
-        }
-      } catch (lookupErr: any) {
-        // Non-fatal if composite index is absent on scoped query; continue with client lock + create
-        console.debug('[DB] Remote booking duplicate precheck note:', lookupErr?.message || lookupErr);
-      }
-    }
-
-    const prevBookingsSnapshot = [...bookings];
-    const prevQuotesSnapshot = [...this.getAllSavedQuotes()];
-    const converted = this.convertQuotationToBooking(quote, user, specialNotes);
-    if (!converted) return null;
-
-    const latestFullBooking = this.getAllBookings().find(b => b.id === converted.id) || converted;
-    const allowInternal = canUserViewInternalCostBreakdown(user);
-    const firestoreBookingPayload: any = allowInternal
-      ? { ...latestFullBooking }
-      : this.sanitizeBookingForExternalUser(latestFullBooking);
-    if (!allowInternal) {
-      delete firestoreBookingPayload.totalSupplierCost;
-      delete firestoreBookingPayload.isInternalManualBooking;
-      if (hasFirebaseSession && auth.currentUser?.uid) {
-        firestoreBookingPayload.submittedByUserId = auth.currentUser.uid;
-        if (!firestoreBookingPayload.submittingAgentId && !firestoreBookingPayload.agentId && !firestoreBookingPayload.userId) {
-          firestoreBookingPayload.submittingAgentId = auth.currentUser.uid;
-        }
-      }
-    }
-
-    const bookingSynced = await this.syncFirestoreDocAsync('bookings', latestFullBooking.id, firestoreBookingPayload);
-    if (hasFirebaseSession && !bookingSynced) {
-      // Rollback local bookings and quotes cache so UI never presents an unpersisted confirmed booking
-      this.setItem('bookings', prevBookingsSnapshot);
-      this.setItem('saved_quotes', prevQuotesSnapshot);
-      throw new Error('Failed to persist confirmed booking to Firestore within timeout. Please retry.');
-    }
-
-    const updatedMasterQuote = this.getAllSavedQuotes().find(q => q.id === quote.id);
-    if (updatedMasterQuote) {
-      const quoteSynced = await this.syncFirestoreDocAsync(
-        'quotations',
-        quote.id,
-        this.stripInternalCommercialKeysForFirestore(updatedMasterQuote, user)
-      );
-      if (hasFirebaseSession && !quoteSynced) {
-        console.warn(`[DB] Booking ${latestFullBooking.id} persisted, but quotation status sync to Firestore timed out.`);
-      }
-    }
-
-    const leadId = quote.leadId || quote.linkedLeadId;
-    if (leadId) {
-      const updatedLead = this.getLeads().find(l => l.id === leadId || l.leadNumber === leadId);
-      if (updatedLead) {
-        this.syncFirestoreDocAsync('leads', updatedLead.id, updatedLead).catch(() => undefined);
-      }
-    }
-
-    return converted;
+    const { executeConvertQuotationToBookingAsync } = await import('./dbAsyncCrudOps');
+    return executeConvertQuotationToBookingAsync(this, quoteOrId, user, specialNotes);
   }
 
   // ==========================================
@@ -13268,127 +11933,8 @@ export class AppDatabase {
   }
 
   public async savePackageAsync(pkg: B2BPackage, user?: User | null): Promise<B2BPackage> {
-    if (user) {
-      const auth = this.canUserWriteCMS(user, 'OPERATIONS', 'Package');
-      if (!auth.allowed) {
-        throw new Error(`Unauthorized write attempt: ${auth.reason}`);
-      }
-    }
-
-    if (!pkg.title || !pkg.title.trim()) {
-      throw new Error('Package title is required.');
-    }
-
-    const pkgs = this.getPackages();
-    const prevPkgsSnapshot = [...pkgs];
-    let idx = pkgs.findIndex(p => p.id === pkg.id);
-    if (idx < 0) {
-      // Check if an existing package matches by slug or title in the same destination for idempotent update
-      const dupIdx = pkgs.findIndex(
-        p =>
-          p.destinationId === pkg.destinationId &&
-          ((pkg.slug && (p.slug || '').toLowerCase() === pkg.slug.toLowerCase()) ||
-            (p.title || '').trim().toLowerCase() === pkg.title.trim().toLowerCase())
-      );
-      if (dupIdx >= 0) {
-        idx = dupIdx;
-        pkg = { ...pkg, id: pkgs[dupIdx].id, package_id: pkgs[dupIdx].id };
-      }
-    }
-    const timestamp = new Date().toISOString();
-    const isNew = idx < 0;
-
-    const status = pkg.status || (pkg.isPublished ? 'PUBLISHED' : 'DRAFT');
-    const isPublished = pkg.status ? pkg.status === 'PUBLISHED' : Boolean(pkg.isPublished);
-
-    canonicalImageService.extractAllImagesFromRecord(pkg, 'PACKAGE', pkg.id);
-    const pkgPrimaryDto = canonicalImageService.getCanonicalImageDto(pkg, 'PACKAGE');
-
-    const hasExplicitPkgGuide = typeof pkg.licensedGuideIncluded === 'boolean';
-    const normalizedItineraryForSave = Array.isArray(pkg.itinerary)
-      ? pkg.itinerary.map(day => ({
-          ...day,
-          guideIncluded:
-            pkg.licensedGuideIncluded === false
-              ? false
-              : day.guideIncluded === true
-                ? true
-                : day.guideIncluded === false
-                  ? false
-                  : false
-        }))
-      : pkg.itinerary;
-
-    const updatedPkg: B2BPackage = {
-      ...pkg,
-      package_id: pkg.id,
-      title: pkg.title || pkg.name || 'Custom Package Itinerary',
-      name: pkg.title || pkg.name || 'Custom Package Itinerary',
-      heroImage: pkg.heroImage || pkgPrimaryDto.url,
-      primaryImageId: pkgPrimaryDto.imageId,
-      primaryImage: pkgPrimaryDto as any,
-      ...(hasExplicitPkgGuide
-        ? {
-            licensedGuideIncluded: pkg.licensedGuideIncluded === true,
-            licensedGuideAuditStatus: 'EXPLICIT' as const
-          }
-        : {}),
-      itinerary: normalizedItineraryForSave,
-      status,
-      isPublished,
-      updatedBy: user?.name || user?.email || 'Admin CMS',
-      updatedAt: timestamp
-    };
-
-    if (isNew) {
-      updatedPkg.createdAt = pkg.createdAt || timestamp;
-      updatedPkg.createdBy = pkg.createdBy || user?.name || 'Admin CMS';
-      pkgs.unshift(updatedPkg);
-    } else {
-      pkgs[idx] = updatedPkg;
-    }
-
-    this.setItem('b2b_packages', pkgs);
-    canonicalImageService.notify();
-
-    this.unmarkEntityDeleted('b2b_packages', pkg.id);
-    this.unmarkEntityDeleted('Package', pkg.id);
-    this.unmarkEntityDeleted('B2BPackage', pkg.id);
-
-    const hasFirebaseSession = typeof window !== 'undefined' && Boolean(auth.currentUser);
-    try {
-      const firebaseEmail = typeof window !== 'undefined' ? auth.currentUser?.email : undefined;
-      const firebaseUid = typeof window !== 'undefined' ? auth.currentUser?.uid : undefined;
-      const enrichedData = {
-        ...updatedPkg,
-        isDeleted: false,
-        updatedByRole: user?.role === 'SUPER_ADMIN' ? 'SUPER_ADMIN' : 'ADMIN',
-        updatedByEmail: firebaseEmail || user?.email || 'business@theunbound.in',
-        updatedBy: firebaseUid || user?.id || 'usr-admin-business'
-      };
-      await withBoundedTimeout(
-        setDoc(doc(firestoreDb, 'b2b_packages', pkg.id), cleanForFirestore(enrichedData), { merge: true }),
-        15000,
-        `Save Master Package (${pkg.title})`,
-        'FIRESTORE_WRITE_TIMEOUT'
-      );
-    } catch (err: any) {
-      console.warn(`[DB] Firestore savePackageAsync error (${pkg.id}):`, err?.message || err);
-      if (hasFirebaseSession) {
-        this.setItem('b2b_packages', prevPkgsSnapshot);
-        throw new Error(err?.message || `Failed to save Master Package "${pkg.title}" to Firestore.`);
-      }
-    }
-
-    this.logAudit(
-      user || null,
-      isNew ? 'PACKAGE_CREATE' as any : 'PACKAGE_UPDATE' as any,
-      'Package',
-      pkg.id,
-      `${isNew ? 'Created' : 'Updated'} package "${updatedPkg.title}" (${updatedPkg.destinationName})`
-    );
-
-    return updatedPkg;
+    const { executeSavePackageAsync } = await import('./dbAsyncCrudOps');
+    return executeSavePackageAsync(this, pkg, user);
   }
 
   public duplicatePackage(id: string, user?: User | null): B2BPackage | null {
@@ -13450,29 +11996,8 @@ export class AppDatabase {
   }
 
   public async deletePackageAsync(id: string, user?: User | null): Promise<{ success: boolean; error?: string }> {
-    if (user) {
-      const auth = this.canUserWriteCMS(user, 'OPERATIONS', 'Package');
-      if (!auth.allowed) {
-        return { success: false, error: `Unauthorized delete attempt: ${auth.reason}` };
-      }
-    }
-
-    const packages = this.getPackages();
-    const target = packages.find(p => p.id === id);
-    if (!target) {
-      return { success: false, error: 'Package not found.' };
-    }
-
-    this.setItem('b2b_packages', packages.filter(p => p.id !== id));
-
-    const deleted = await this.deleteFirestoreDocAsync('b2b_packages', id, {
-      title: target.title,
-      destinationId: target.destinationId
-    });
-
-    this.logAudit(user || null, 'PACKAGE_DELETE' as any, 'Package', id, `Deleted package "${target.title}"`);
-
-    return { success: deleted };
+    const { executeDeletePackageAsync } = await import('./dbAsyncCrudOps');
+    return executeDeletePackageAsync(this, id, user);
   }
 
   // ==========================================
@@ -14252,93 +12777,16 @@ export class AppDatabase {
     firestorePersisted: boolean;
     error?: string;
   }> {
-    const { finalBooking, enrichedAdjustment, supersededInvoices, revisedInvoice } =
-      this.prepareInvoiceSynchronizationForDiscount(
-        updatedBooking,
-        newSnapshot,
-        adjustment,
-        actor
-      );
-
-    if (syncToFirestore && auth.currentUser) {
-      try {
-        if (initialSnapshotToPersist) {
-          const okInit = await this.syncFirestoreDocAsync(
-            'booking_pricing_snapshots',
-            initialSnapshotToPersist.snapshotId,
-            initialSnapshotToPersist
-          );
-          if (!okInit) {
-            return {
-              booking: finalBooking,
-              adjustment: enrichedAdjustment,
-              revisedInvoice,
-              supersededInvoices,
-              firestorePersisted: false,
-              error: 'Failed to persist baseline pricing snapshot to Firestore.'
-            };
-          }
-        }
-        // Single append-only create write to booking_manual_discounts (associatedInvoiceVersions already attached!)
-        const okAdj = await this.syncFirestoreDocAsync(
-          'booking_manual_discounts',
-          enrichedAdjustment.adjustmentId,
-          enrichedAdjustment
-        );
-        const okSnap = await this.syncFirestoreDocAsync(
-          'booking_pricing_snapshots',
-          newSnapshot.snapshotId,
-          newSnapshot
-        );
-        for (const sup of supersededInvoices) {
-          await this.syncFirestoreDocAsync('invoices', sup.id, sup);
-        }
-        if (revisedInvoice) {
-          await this.syncFirestoreDocAsync('invoices', revisedInvoice.id, revisedInvoice);
-        }
-        const okBooking = await this.syncFirestoreDocAsync(
-          'bookings',
-          finalBooking.id,
-          finalBooking
-        );
-        if (!okAdj || !okSnap || !okBooking) {
-          return {
-            booking: finalBooking,
-            adjustment: enrichedAdjustment,
-            revisedInvoice,
-            supersededInvoices,
-            firestorePersisted: false,
-            error: 'Failed to persist manual discount snapshot and booking update to Firestore.'
-          };
-        }
-      } catch (err: any) {
-        return {
-          booking: finalBooking,
-          adjustment: enrichedAdjustment,
-          revisedInvoice,
-          supersededInvoices,
-          firestorePersisted: false,
-          error: err?.message || 'Firestore persistence failed while committing manual discount.'
-        };
-      }
-    }
-
-    const saved = this.commitBookingManualDiscountSnapshot(
-      finalBooking,
+    const { executeCommitBookingManualDiscountSnapshotAsync } = await import('./dbAsyncCrudOps');
+    return executeCommitBookingManualDiscountSnapshotAsync(
+      this,
+      updatedBooking,
       newSnapshot,
-      enrichedAdjustment,
+      adjustment,
       actor,
-      false,
-      initialSnapshotToPersist,
-      { supersededInvoices, revisedInvoice }
+      syncToFirestore,
+      initialSnapshotToPersist
     );
-    return {
-      booking: saved,
-      adjustment: enrichedAdjustment,
-      revisedInvoice,
-      supersededInvoices,
-      firestorePersisted: Boolean(syncToFirestore && auth.currentUser)
-    };
   }
 
   public getBookingManualDiscountAdjustments(bookingId?: string): BookingManualDiscountAdjustment[] {
@@ -14654,6 +13102,12 @@ export class AppDatabase {
       agentId?: string;
       assignedTeamMemberId?: string;
       assignmentNotes?: string;
+      itineraryOverview?: string;
+      bookingNarrative?: string;
+      dayOverviews?: Record<number, string>;
+      dayDescriptions?: Record<number, string>;
+      dayThemes?: Record<number, string>;
+      dayNotes?: Record<number, string>;
     },
     user: User | null
   ): Booking {
@@ -14692,6 +13146,12 @@ export class AppDatabase {
     let quoteHotelTotal: number | undefined = data.hotelAccommodationTotal;
     let quoteLandTotal: number | undefined = data.landPartTotal;
 
+    let quoteItineraryOverview: string | undefined = data.itineraryOverview;
+    let quoteDayOverviews: Record<number, string> | undefined = data.dayOverviews;
+    let quoteDayDescriptions: Record<number, string> | undefined = data.dayDescriptions;
+    let quoteDayThemes: Record<number, string> | undefined = data.dayThemes;
+    let quoteDayNotes: Record<number, string> | undefined = data.dayNotes;
+
     if (data.quoteId) {
       const rawQuote = this.getRawQuoteById(data.quoteId);
       if (rawQuote) {
@@ -14703,6 +13163,20 @@ export class AppDatabase {
         quotePricingSnapshot = quotePricingSnapshot ?? rawQuote.pricingSnapshot ?? rawQuote.pricing_snapshot;
         quoteHotelTotal = quoteHotelTotal ?? rawQuote.hotelAccommodationTotal;
         quoteLandTotal = quoteLandTotal ?? rawQuote.landPartTotal;
+        const extractedMaps = extractQuoteDayMaps(rawQuote);
+        quoteItineraryOverview = quoteItineraryOverview ?? extractQuoteNarrativeAndOverview(rawQuote);
+        if (!quoteDayOverviews && Object.keys(extractedMaps.dayOverviews).length > 0) {
+          quoteDayOverviews = extractedMaps.dayOverviews;
+        }
+        if (!quoteDayDescriptions && Object.keys(extractedMaps.dayDescriptions).length > 0) {
+          quoteDayDescriptions = extractedMaps.dayDescriptions;
+        }
+        if (!quoteDayThemes && Object.keys(extractedMaps.dayThemes).length > 0) {
+          quoteDayThemes = extractedMaps.dayThemes;
+        }
+        if (!quoteDayNotes && Object.keys(extractedMaps.dayNotes).length > 0) {
+          quoteDayNotes = extractedMaps.dayNotes;
+        }
       }
     } else {
       internalProfit = Math.max(0, (data.totalAmount || 0) - (internalNettCost || 0));
@@ -14892,6 +13366,11 @@ export class AppDatabase {
       linkedQuoteId: data.quoteId,
       customerId: customerRecord?.id,
       destinationName: data.destinationName,
+      ...(quoteItineraryOverview ? { itineraryOverview: quoteItineraryOverview, bookingNarrative: data.bookingNarrative || quoteItineraryOverview } : {}),
+      ...(quoteDayOverviews && Object.keys(quoteDayOverviews).length > 0 ? { dayOverviews: quoteDayOverviews } : {}),
+      ...(quoteDayDescriptions && Object.keys(quoteDayDescriptions).length > 0 ? { dayDescriptions: quoteDayDescriptions } : {}),
+      ...(quoteDayThemes && Object.keys(quoteDayThemes).length > 0 ? { dayThemes: quoteDayThemes } : {}),
+      ...(quoteDayNotes && Object.keys(quoteDayNotes).length > 0 ? { dayNotes: quoteDayNotes } : {}),
       userId: user?.id,
       userRole: user?.role || 'BUYER',
       customer: data.customer,
@@ -20374,38 +18853,58 @@ export class AppDatabase {
       return existingBooking;
     }
 
-    // Map items from quote to booking items
-    const bookingItems: BookingItem[] = (quote.items || []).map((item, idx) => ({
-      id: item.id || `bi-${Date.now()}-${idx}`,
-      productId: item.productId || item.product?.id || `prod-${idx}`,
-      productName: item.product?.name || item.customTitle || item.title || 'Confirmed Service',
-      destination: quote.destination,
-      destinationName: quote.destination,
-      city: item.product?.city || 'Tokyo',
-      category: item.product?.category || (item.product?.productType as any) || 'GROUND_SERVICE',
-      productType: item.product?.productType,
-      service_type: (item as any).service_type,
-      itemType: (item as any).itemType,
-      hotelId: (item as any).hotelId || (item.product as any)?.hotelId,
-      isHotel: Boolean((item as any).isHotel || (item as any).isManualHotel || item.product?.isManualHotel),
-      isManualHotel: Boolean((item as any).isManualHotel || item.product?.isManualHotel),
-      manualHotelDetails: (item as any).manualHotelDetails,
-      accommodationType: (item as any).accommodationType || item.product?.accommodationType,
-      travelDate: item.travelDate || quote.travelStartDate || new Date().toISOString().split('T')[0],
-      adults: item.pax?.adults || quote.adultsCount || 2,
-      children: item.pax?.children || quote.childrenCount || 0,
-      infants: item.pax?.infants || quote.infantsCount || 0,
-      totalPax: (item.pax?.adults || 2) + (item.pax?.children || 0),
-      unitSellingPrice: item.finalCustomerSellingPrice || item.calculation?.finalTotalSellingPrice || item.calculation?.sellingPriceFinal || 0,
-      totalPrice: item.finalCustomerSellingPrice || item.calculation?.finalTotalSellingPrice || item.calculation?.sellingPriceFinal || 0,
-      currency: quote.currency || 'USD',
-      supplierConfirmationStatus: 'Confirmed',
-      operationalStatus: 'Processing',
-      voucherStatus: 'Ready to Generate',
-      supplierName: 'TheUnbound Authorized Ground Partner',
-      supplierConfirmationRef: `CONF-${Math.floor(10000 + Math.random() * 90000)}`,
-      meetingPoint: options?.pickupLocation || 'Hotel Lobby / Airport Arrival Terminal'
-    }));
+    // Map items from quote to booking items using authoritative Day-wise sequence, narrative & operational mapper
+    const masterProducts = this.getProducts();
+    const masterHotels = this.getHotels();
+    const quoteDayMaps = extractQuoteDayMaps(quote);
+    const quoteItineraryDays = extractAuthoritativeItineraryDays(quote);
+    const quoteSeqResult = computeQuoteDayItemSequenceMap(quote);
+    const quoteJourneyOverview = extractQuoteNarrativeAndOverview(quote);
+
+    const bookingItems: BookingItem[] = sortItemsByQuotationSequence(
+      (quote.items || []).map((item, idx) => {
+        const sellingAmt =
+          item.finalCustomerSellingPrice ||
+          item.calculation?.finalTotalSellingPrice ||
+          item.calculation?.sellingPriceFinal ||
+          0;
+        const netAmt =
+          (item.calculation as any)?.totalNetCost ??
+          (item.calculation as any)?.totalNettCost ??
+          (item.pricing_snapshot as any)?.totalNetCost ??
+          0;
+        const masterProduct = masterProducts.find(p => p.id === (item.product?.id || item.productId)) || item.product || null;
+        const hotelIdRef = (item as any).hotelId || (item.product as any)?.hotelId;
+        const masterHotel = hotelIdRef ? masterHotels.find(h => h.id === hotelIdRef) || null : null;
+        const seqInfo =
+          (item.id ? quoteSeqResult.byItemId.get(item.id) : undefined) ||
+          (item.quotationItemId ? quoteSeqResult.byItemId.get(item.quotationItemId) : undefined) ||
+          quoteSeqResult.byIndex[idx];
+
+        const mapped = buildBookingItemFromQuoteItem({
+          item,
+          quote,
+          masterProduct,
+          masterHotel,
+          finalSellingPrice: sellingAmt,
+          netCost: netAmt,
+          daySequence: seqInfo?.reliable ? seqInfo.daySequence : undefined,
+          dayItemSequence: seqInfo?.reliable ? seqInfo.dayItemSequence : undefined,
+          quotationSequence: seqInfo?.reliable ? seqInfo.quotationSequence : (item.quotationSequence ?? (idx + 1))
+        });
+
+        return {
+          ...mapped,
+          id: mapped.id || `bi-${Date.now()}-${idx}`,
+          supplierConfirmationStatus: 'Confirmed',
+          operationalStatus: 'Processing',
+          voucherStatus: 'Ready to Generate',
+          supplierName: mapped.supplierName || 'TheUnbound Authorized Ground Partner',
+          supplierConfirmationRef: mapped.supplierConfirmationRef || `CONF-${Math.floor(10000 + Math.random() * 90000)}`,
+          meetingPoint: options?.pickupLocation || mapped.meetingPoint || 'Hotel Lobby / Airport Arrival Terminal'
+        };
+      })
+    );
 
     const bookingTotals = calculateQuoteTotal(quote, quote.activeOptionId, undefined, quote.currency);
     const authoritativeBookingAmount = bookingTotals.finalCustomerSellingPrice > 0
@@ -20430,6 +18929,13 @@ export class AppDatabase {
       pricingSnapshot: quote.pricingSnapshot || quote.pricing_snapshot,
       sourceSnapshotVersion: quote.snapshotVersion ?? quote.authoritativeSnapshot?.versionNumber,
       sourceSnapshotHash: quote.snapshotHash ?? quote.authoritativeSnapshot?.snapshotHash,
+      itineraryOverview: quoteJourneyOverview,
+      bookingNarrative: quoteJourneyOverview,
+      ...(quoteItineraryDays.length > 0 ? { itineraryDays: quoteItineraryDays } : {}),
+      dayOverviews: Object.keys(quoteDayMaps.dayOverviews).length > 0 ? quoteDayMaps.dayOverviews : undefined,
+      dayDescriptions: Object.keys(quoteDayMaps.dayDescriptions).length > 0 ? quoteDayMaps.dayDescriptions : undefined,
+      dayThemes: Object.keys(quoteDayMaps.dayThemes).length > 0 ? quoteDayMaps.dayThemes : undefined,
+      dayNotes: Object.keys(quoteDayMaps.dayNotes).length > 0 ? quoteDayMaps.dayNotes : undefined,
       customer: {
         leadTravelerName: options?.leadTravelerName || quote.clientName || 'Lead Traveler',
         bookerName: quote.clientName,
@@ -20569,17 +19075,8 @@ export class AppDatabase {
   }
 
   private async cleanupFailedOrPreparingVersionDocAsync(quoteId: string, versionId: string): Promise<void> {
-    if (!quoteId || !versionId) return;
-    if (typeof window === 'undefined' || !auth.currentUser) return;
-    try {
-      const secSnap = await getDocs(collection(firestoreDb, 'quotations', quoteId, 'versions', versionId, 'sections'));
-      for (const sDoc of secSnap.docs) {
-        await deleteDoc(sDoc.ref).catch(() => undefined);
-      }
-      await deleteDoc(doc(firestoreDb, 'quotations', quoteId, 'versions', versionId)).catch(() => undefined);
-    } catch (err) {
-      console.debug(`[DB] cleanupFailedOrPreparingVersionDocAsync note (${versionId}):`, err);
-    }
+    const { executeCleanupFailedOrPreparingVersionDocAsync } = await import('./dbAsyncCrudOps');
+    return executeCleanupFailedOrPreparingVersionDocAsync(quoteId, versionId);
   }
 
   private applyVersionFieldsToMasterQuotation(q: Quotation, verRec: QuoteVersionRecord): Quotation {
@@ -20661,33 +19158,8 @@ export class AppDatabase {
     versionIdOrNumber: string | number,
     user: User | null = null
   ): Promise<Quotation | null> {
-    if (!quoteId || !versionIdOrNumber) return null;
-    const cacheKey = `${quoteId}:${versionIdOrNumber}`;
-    const inFlight = this.pendingMasterHydrations.get(cacheKey);
-    if (inFlight) return inFlight;
-
-    const task = (async (): Promise<Quotation | null> => {
-      try {
-        const verNum =
-          typeof versionIdOrNumber === 'number'
-            ? versionIdOrNumber
-            : Number(String(versionIdOrNumber).split('__v').pop() || 0) || 1;
-        const loadedVer = await this.loadQuotationVersionFullAsync(quoteId, verNum, user);
-        if (!loadedVer) return null;
-        const existingQuotes = this.getAllSavedQuotes();
-        const idx = existingQuotes.findIndex(q => q.id === quoteId);
-        if (idx < 0) return null;
-        const hydrated = this.applyVersionFieldsToMasterQuotation(existingQuotes[idx], loadedVer);
-        existingQuotes[idx] = hydrated;
-        this.setItem('saved_quotes', existingQuotes, false);
-        return this.getQuoteByIdAuthorized(quoteId, user);
-      } finally {
-        this.pendingMasterHydrations.delete(cacheKey);
-      }
-    })();
-
-    this.pendingMasterHydrations.set(cacheKey, task);
-    return task;
+    const { executeHydrateMasterQuotationFromVersionAsync } = await import('./dbAsyncCrudOps');
+    return executeHydrateMasterQuotationFromVersionAsync(this, quoteId, versionIdOrNumber, user);
   }
 
   /**
@@ -20706,207 +19178,8 @@ export class AppDatabase {
     useFirestoreTx: boolean;
     persistenceAdapter?: SplitVersionPersistenceAdapter;
   }): Promise<void> {
-    const {
-      quoteId,
-      masterQuote,
-      priorVersions,
-      alreadyCommittedSplitNums,
-      user,
-      userRole,
-      maxDocBytes,
-      useFirestoreTx,
-      persistenceAdapter
-    } = params;
-    const migratedAt = new Date().toISOString();
-    const allowInternalCosts = canUserViewInternalCostBreakdown(user);
-    const sanitizedMasterQuote = stripRestrictedCommercialFieldsForRole(masterQuote, allowInternalCosts);
-
-    for (const prior of priorVersions) {
-      if ((prior as any).__isSummaryStub) continue;
-      if (prior.manifestStatus === 'FAILED' || prior.manifestStatus === 'PREPARING') continue;
-      const vNum = Number(prior.versionNumber || prior.version || 0);
-      if (vNum <= 0) continue;
-
-      const verId = `${quoteId}__v${vNum}`;
-      const alreadyInMemory = this.memorySplitVersionManifests.get(verId);
-      if (
-        alreadyCommittedSplitNums.has(vNum) ||
-        (alreadyInMemory?.storageFormat === 'SPLIT_SECTIONS_V2' && alreadyInMemory?.manifestStatus === 'COMMITTED')
-      ) {
-        continue;
-      }
-
-      const firebaseUid = typeof window !== 'undefined' ? auth.currentUser?.uid : undefined;
-      const enrichedPrior: QuoteVersionRecord = {
-        ...prior,
-        id: verId,
-        quoteId,
-        version: vNum,
-        versionNumber: vNum,
-        agentId: prior.agentId || masterQuote.agentId || firebaseUid || user?.id,
-        userId: firebaseUid || prior.userId || masterQuote.userId || user?.id,
-        isLatest: false,
-        isImmutable: true,
-        migrationStatus: prior.migrationStatus || 'MIGRATED_FROM_V1',
-        migratedAt: prior.migratedAt || migratedAt
-      };
-
-      // Sanitize BEFORE computing section hashes / contentHashes when saved by a B2B agent
-      const sanitizedPrior = stripRestrictedCommercialFieldsForRole(enrichedPrior, allowInternalCosts);
-
-      const split = splitQuotationVersionIntoSections(sanitizedMasterQuote, sanitizedPrior, {
-        maxDocBytes,
-        manifestStatus: 'PREPARING',
-        preserveHistoricalIsolation: true
-      });
-
-      const stagedPriorManifest = cleanForFirestore(
-        stripRestrictedCommercialFieldsForRole(
-          {
-            ...split.manifest,
-            manifestStatus: 'PREPARING',
-            updatedByRole: userRole,
-            migrationStatus: 'MIGRATED_FROM_V1',
-            migrationState: 'IN_PROGRESS',
-            migratedAt
-          },
-          allowInternalCosts
-        )
-      ) as QuoteVersionRecord;
-
-      const manifestBytes = estimateFirestoreDocumentBytes(
-        stagedPriorManifest,
-        `quotations/${quoteId}/versions/${verId}`
-      );
-      if (manifestBytes > maxDocBytes || manifestBytes >= FIRESTORE_MAX_DOC_BYTES) {
-        throw new Error(
-          `Legacy backfill manifest "${verId}" exceeds Firestore safety cap (${manifestBytes} bytes > ${maxDocBytes} bytes).`
-        );
-      }
-
-      const priorSections = split.sectionDocs.map(secDoc => {
-        const sanitizedSec = cleanForFirestore(
-          stripRestrictedCommercialFieldsForRole(
-            {
-              ...secDoc,
-              agentId: secDoc.agentId || sanitizedPrior.agentId,
-              userId: secDoc.userId || sanitizedPrior.userId
-            },
-            allowInternalCosts
-          )
-        ) as QuotationVersionSectionDocument;
-        const secEst = estimateFirestoreDocumentBytes(
-          sanitizedSec,
-          `quotations/${quoteId}/versions/${verId}/sections/${sanitizedSec.sectionId}`
-        );
-        if (secEst > maxDocBytes || secEst >= FIRESTORE_MAX_DOC_BYTES) {
-          throw new Error(
-            `Legacy backfill section "${sanitizedSec.sectionId}" (${verId}) exceeds safety cap (${secEst} bytes).`
-          );
-        }
-        return sanitizedSec;
-      });
-
-      const committedAt = prior.committedAt || prior.updatedAt || migratedAt;
-      let finalCommittedManifest: QuoteVersionRecord;
-      let finalCommittedSections: QuotationVersionSectionDocument[];
-
-      if (useFirestoreTx || persistenceAdapter) {
-        try {
-          const { persistVerifiedSplitVersionAsync } = await import('./quotationVersionMigration');
-          const persisted = await persistVerifiedSplitVersionAsync({
-            quoteId,
-            versionId: verId,
-            originalLogicalVersion: sanitizedPrior,
-            stagedManifest: stagedPriorManifest,
-            sectionDocs: priorSections,
-            isLatest: false,
-            committedAt,
-            migrationStatus: 'MIGRATED_FROM_V1',
-            adapter: persistenceAdapter
-          });
-          finalCommittedManifest = persisted.committedManifest;
-          finalCommittedSections = persisted.readBackSections;
-        } catch (err: any) {
-          if (useFirestoreTx) {
-            await setDoc(
-              doc(firestoreDb, 'quotations', quoteId),
-              cleanForFirestore({
-                migrationState: 'VERIFICATION_FAILED',
-                versionMigrationStates: {
-                  ...(masterQuote.versionMigrationStates || {}),
-                  [verId]: {
-                    state: 'VERIFICATION_FAILED',
-                    updatedAt: new Date().toISOString(),
-                    error: err?.message || 'Verification failed',
-                    failingFieldPaths:
-                      err?.verificationReport?.failingFieldPaths?.map((f: any) => f.path) || []
-                  }
-                }
-              }),
-              { merge: true }
-            ).catch(() => undefined);
-          }
-          throw err;
-        }
-      } else {
-        const verifiedAt = new Date().toISOString();
-        finalCommittedManifest = {
-          ...stagedPriorManifest,
-          manifestStatus: 'COMMITTED',
-          migrationStatus: 'MIGRATED_FROM_V1',
-          migrationState: 'COMMITTED',
-          committedAt,
-          verifiedAt,
-          isLatest: false
-        };
-        finalCommittedSections = priorSections;
-
-        // Mandatory 12-domain canonical round-trip lossless verification before approving master compaction
-        const reconstructed = reconstructQuotationVersionFromSections(
-          finalCommittedManifest,
-          finalCommittedSections,
-          { verifyIntegrity: true }
-        );
-        const verificationReport = verifyVersionRoundTripIntegrity({
-          originalVersion: sanitizedPrior,
-          reconstructedVersion: reconstructed,
-          manifest: finalCommittedManifest,
-          sectionDocs: finalCommittedSections
-        });
-        if (!verificationReport.passed) {
-          const topPaths = verificationReport.failingFieldPaths
-            .slice(0, 8)
-            .map(f => `${f.path} (${f.reason})`)
-            .join('; ');
-          const err: any = new Error(
-            `Legacy backfill round-trip verification failed for ${verId}. Hash ${verificationReport.originalCanonicalHash} vs ${verificationReport.reconstructedCanonicalHash}. Failing paths: ${topPaths}`
-          );
-          err.verificationReport = verificationReport;
-          throw err;
-        }
-      }
-
-      this.memorySplitVersionManifests.set(verId, finalCommittedManifest);
-      this.memorySplitVersionSections.set(verId, finalCommittedSections);
-      this.hydratedSplitVersionCache.set(verId, {
-        ...sanitizedPrior,
-        storageFormat: 'SPLIT_SECTIONS_V2',
-        manifestStatus: 'COMMITTED',
-        migrationStatus: 'MIGRATED_FROM_V1',
-        migrationState: 'COMMITTED',
-        committedAt: finalCommittedManifest.committedAt,
-        verifiedAt: finalCommittedManifest.verifiedAt,
-        sections: finalCommittedManifest.sections,
-        sectionIds: finalCommittedManifest.sectionIds,
-        sectionCount: finalCommittedManifest.sectionCount,
-        chunkCount: finalCommittedManifest.chunkCount,
-        sectionsIntegrityHash: finalCommittedManifest.sectionsIntegrityHash,
-        totalReconstructedBytes: finalCommittedManifest.totalReconstructedBytes,
-        hasHydratedSections: true
-      });
-      alreadyCommittedSplitNums.add(vNum);
-    }
+    const { executeBackfillPriorLegacyVersionsToSplitStorage } = await import('./quotationVersionPersistenceOps');
+    return executeBackfillPriorLegacyVersionsToSplitStorage(this, params);
   }
 
   /**
@@ -20955,94 +19228,8 @@ export class AppDatabase {
     user: User | null = null,
     options: { bypassCache?: boolean } = {}
   ): Promise<QuoteVersionRecord | null> {
-    if (!quoteId) return null;
-    const rawQuote = this.getAllSavedQuotes().find(q => q.id === quoteId || q.quoteNumber === quoteId);
-    const resolvedQuoteId = rawQuote?.id || quoteId;
-    const verNum =
-      typeof versionNumberOrId === 'number'
-        ? versionNumberOrId
-        : Number(String(versionNumberOrId).split('__v').pop() || 0);
-    const resolvedVersionId =
-      typeof versionNumberOrId === 'string' && versionNumberOrId.includes('__v')
-        ? versionNumberOrId
-        : `${resolvedQuoteId}__v${verNum}`;
-
-    if (!options.bypassCache) {
-      const memHydrated = this.hydratedSplitVersionCache.get(resolvedVersionId);
-      if (memHydrated) {
-        return user === null || canUserViewInternalCostBreakdown(user)
-          ? memHydrated
-          : sanitizeQuoteVersionForAgent(memHydrated);
-      }
-    }
-
-    // Check existing merged versions first
-    let allVersions = this.getQuotationVersions(resolvedQuoteId, null);
-    let manifest = allVersions.find(v => v.id === resolvedVersionId || (verNum > 0 && v.version === verNum));
-
-    // Fetch manifest directly from Firestore if not cached locally
-    if ((!manifest || !manifest.storageFormat) && typeof window !== 'undefined' && auth.currentUser) {
-      try {
-        const mSnap = await getDoc(doc(firestoreDb, 'quotations', resolvedQuoteId, 'versions', resolvedVersionId));
-        performanceMonitor.recordFirestoreRead(1);
-        if (mSnap.exists()) {
-          const mData = mSnap.data() as QuoteVersionRecord;
-          if (!(mData as any).isDeleted && mData.manifestStatus !== 'FAILED' && mData.manifestStatus !== 'PREPARING') {
-            manifest = {
-              ...mData,
-              id: mData.id || mSnap.id,
-              quoteId: mData.quoteId || resolvedQuoteId,
-              version: Number(mData.versionNumber || mData.version || verNum || 1),
-              versionNumber: Number(mData.versionNumber || mData.version || verNum || 1)
-            };
-          }
-        }
-      } catch (err) {
-        console.debug(`[DB] loadQuotationVersionFullAsync manifest fetch note (${resolvedVersionId}):`, err);
-      }
-    }
-
-    if (!manifest) return null;
-
-    let fullRecord: QuoteVersionRecord = manifest;
-    if (manifest.storageFormat === 'SPLIT_SECTIONS_V2' && !manifest.hasHydratedSections) {
-      let sectionDocs: QuotationVersionSectionDocument[] = [];
-      const memSecs = this.memorySplitVersionSections.get(manifest.id || resolvedVersionId);
-      if (memSecs && memSecs.length > 0 && !options.bypassCache) {
-        sectionDocs = memSecs;
-      } else if (typeof window !== 'undefined' && auth.currentUser) {
-        const secSnap = await getDocs(
-          collection(firestoreDb, 'quotations', resolvedQuoteId, 'versions', manifest.id || resolvedVersionId, 'sections')
-        );
-        performanceMonitor.recordFirestoreRead(secSnap.size || 1);
-        sectionDocs = secSnap.docs.map(d => d.data() as QuotationVersionSectionDocument);
-        if (sectionDocs.length > 0) {
-          this.memorySplitVersionSections.set(manifest.id || resolvedVersionId, sectionDocs);
-        }
-      }
-
-      if (sectionDocs.length > 0) {
-        fullRecord = reconstructQuotationVersionFromSections(manifest, sectionDocs, {
-          verifyIntegrity: true
-        });
-      }
-    } else if (!manifest.storageFormat || manifest.storageFormat === 'SINGLE_DOC_V1') {
-      fullRecord = { ...manifest, hasHydratedSections: true };
-    }
-
-    this.hydratedSplitVersionCache.set(resolvedVersionId, fullRecord);
-
-    // Overlay onto cached `quote_versions_{quoteId}` without overwriting other versions
-    const existingSub = this.getItem<QuoteVersionRecord[]>(`quote_versions_${resolvedQuoteId}`, []);
-    const sIdx = existingSub.findIndex(v => (v.id && v.id === resolvedVersionId) || v.version === fullRecord.version);
-    const nextSub = [...existingSub];
-    if (sIdx >= 0) nextSub[sIdx] = fullRecord;
-    else nextSub.unshift(fullRecord);
-    this.setItem(`quote_versions_${resolvedQuoteId}`, nextSub, false);
-
-    return user === null || canUserViewInternalCostBreakdown(user)
-      ? fullRecord
-      : sanitizeQuoteVersionForAgent(fullRecord);
+    const { executeLoadQuotationVersionFull } = await import('./quotationVersionPersistenceOps');
+    return executeLoadQuotationVersionFull(this, quoteId, versionNumberOrId, user, options);
   }
 
   /**
@@ -21054,29 +19241,8 @@ export class AppDatabase {
     logicalSections: QuotationVersionSectionId[],
     user: User | null = null
   ): Promise<QuotationVersionSectionDocument[]> {
-    const verNum =
-      typeof versionNumberOrId === 'number'
-        ? versionNumberOrId
-        : Number(String(versionNumberOrId).split('__v').pop() || 0);
-    const versionId =
-      typeof versionNumberOrId === 'string' && versionNumberOrId.includes('__v')
-        ? versionNumberOrId
-        : `${quoteId}__v${verNum}`;
-
-    let sectionDocs = this.memorySplitVersionSections.get(versionId) || [];
-    if (sectionDocs.length === 0 && typeof window !== 'undefined' && auth.currentUser) {
-      const snap = await getDocs(
-        collection(firestoreDb, 'quotations', quoteId, 'versions', versionId, 'sections')
-      );
-      performanceMonitor.recordFirestoreRead(snap.size || 1);
-      sectionDocs = snap.docs.map(d => d.data() as QuotationVersionSectionDocument);
-      this.memorySplitVersionSections.set(versionId, sectionDocs);
-    }
-
-    const filtered = sectionDocs.filter(s => logicalSections.includes(s.logicalSection));
-    return user === null || canUserViewInternalCostBreakdown(user)
-      ? filtered
-      : (this.stripInternalCommercialKeysForFirestore(filtered, user) as QuotationVersionSectionDocument[]);
+    const { executeLoadQuotationVersionSectionsAsync } = await import('./dbAsyncCrudOps');
+    return executeLoadQuotationVersionSectionsAsync(this, quoteId, versionNumberOrId, logicalSections, user);
   }
 
   /**
@@ -21084,51 +19250,8 @@ export class AppDatabase {
    * filters out uncommitted PREPARING / FAILED saves, preserves already-hydrated sections, and caches cleanly.
    */
   public async fetchQuotationVersionsFromFirestoreAsync(quoteId: string, user: User | null = null): Promise<QuoteVersionRecord[]> {
-    if (!quoteId) return [];
-    if (typeof window !== 'undefined' && auth.currentUser) {
-      try {
-        const snap = await getDocs(collection(firestoreDb, 'quotations', quoteId, 'versions'));
-        performanceMonitor.recordFirestoreRead(snap.size || 1);
-        if (!snap.empty) {
-          const prevCached = this.getItem<QuoteVersionRecord[]>(`quote_versions_${quoteId}`, []);
-          const prevMap = new Map<string, QuoteVersionRecord>();
-          prevCached.forEach(p => {
-            if (p.id) prevMap.set(p.id, p);
-          });
-
-          const remoteList: QuoteVersionRecord[] = [];
-          snap.forEach(docSnap => {
-            const raw = docSnap.data() as QuoteVersionRecord;
-            if ((raw as any).isDeleted === true) return;
-            if (raw.manifestStatus === 'FAILED' || raw.manifestStatus === 'PREPARING') return;
-            const verId = raw.id || docSnap.id;
-            const hydrated = this.hydratedSplitVersionCache.get(verId) || prevMap.get(verId);
-            if (hydrated && hydrated.hasHydratedSections && raw.storageFormat === 'SPLIT_SECTIONS_V2') {
-              remoteList.push({
-                ...raw,
-                ...hydrated,
-                id: verId,
-                quoteId: raw.quoteId || quoteId,
-                version: Number(raw.versionNumber || raw.version || 1),
-                versionNumber: Number(raw.versionNumber || raw.version || 1)
-              });
-            } else {
-              remoteList.push({
-                ...raw,
-                id: verId,
-                quoteId: raw.quoteId || quoteId,
-                version: Number(raw.versionNumber || raw.version || 1),
-                versionNumber: Number(raw.versionNumber || raw.version || 1)
-              });
-            }
-          });
-          this.setItem(`quote_versions_${quoteId}`, remoteList, false);
-        }
-      } catch (err) {
-        console.debug(`[DB] fetchQuotationVersionsFromFirestoreAsync note (${quoteId}):`, err);
-      }
-    }
-    return this.getQuotationVersions(quoteId, user);
+    const { executeFetchQuotationVersionsFromFirestoreAsync } = await import('./dbAsyncCrudOps');
+    return executeFetchQuotationVersionsFromFirestoreAsync(this, quoteId, user);
   }
 
   /**
@@ -21760,82 +19883,8 @@ export class AppDatabase {
   }
 
   public async saveHotelAsync(hotel: Hotel, user: User | null): Promise<Hotel> {
-    if (user) {
-      const auth = this.canUserWriteCMS(user, 'OPERATIONS', 'Hotel');
-      if (!auth.allowed) {
-        throw new Error(`Unauthorized write attempt: ${auth.reason}`);
-      }
-    }
-
-    if (!hotel.name || !hotel.name.trim()) {
-      throw new Error('Hotel name is required.');
-    }
-
-    const dup = this.checkDuplicateRecord('Hotel', {
-      id: hotel.id,
-      name: hotel.name,
-      code: hotel.code,
-      destinationId: hotel.destinationId,
-      hubId: hotel.cityId
-    });
-    if (dup.isDuplicate && dup.duplicateType === 'EXACT') {
-      throw new Error(dup.message || 'An active hotel with this Code or Name already exists.');
-    }
-
-    const hotels = this.getHotels();
-    const index = hotels.findIndex(h => h.id === hotel.id);
-    canonicalImageService.extractAllImagesFromRecord(hotel, 'HOTEL', hotel.id);
-    const primaryDto = canonicalImageService.getCanonicalImageDto(hotel, 'HOTEL');
-    const hotelWithImages: Hotel = {
-      ...hotel,
-      heroImage: primaryDto.url,
-      images: canonicalImageService.getGalleryImages('HOTEL', hotel.id, hotel.city || 'Tokyo'),
-      primaryImageId: primaryDto.imageId,
-      primaryImage: primaryDto as any
-    };
-    let savedHotel: Hotel;
-    if (index >= 0) {
-      savedHotel = { ...hotelWithImages, hotel_id: hotel.id, updatedAt: new Date().toISOString() };
-      hotels[index] = savedHotel;
-    } else {
-      savedHotel = {
-        ...hotelWithImages,
-        hotel_id: hotel.id,
-        createdAt: (hotel as any).createdAt || new Date().toISOString(),
-        updatedAt: new Date().toISOString()
-      };
-      hotels.unshift(savedHotel);
-    }
-
-    this.setItem('hotels', hotels);
-    canonicalImageService.notify();
-
-    // Unmark any tombstone
-    this.unmarkEntityDeleted('hotels', savedHotel.id);
-    this.unmarkEntityDeleted('Hotel', savedHotel.id);
-
-    try {
-      const enrichedData = {
-        ...savedHotel,
-        isDeleted: false,
-        updatedByRole: 'ADMIN',
-        updatedByEmail: 'business@theunbound.in',
-        updatedBy: 'usr-admin-business'
-      };
-      await setDoc(doc(firestoreDb, 'hotels', savedHotel.id), cleanForFirestore(enrichedData), { merge: true });
-    } catch (err: any) {
-      console.warn(`[DB] Firestore saveHotelAsync warning (${savedHotel.id}):`, err?.message || err);
-    }
-
-    this.logAudit(
-      user,
-      index >= 0 ? 'PRODUCT_UPDATED' : 'PRODUCT_CREATED',
-      'Hotel',
-      savedHotel.id,
-      `${index >= 0 ? 'Updated' : 'Created'} hotel property: ${savedHotel.name} (${savedHotel.code || savedHotel.id})`
-    );
-
-    return savedHotel;
+    const { executeSaveHotelAsync } = await import('./dbAsyncCrudOps');
+    return executeSaveHotelAsync(this, hotel, user);
   }
 
   public deleteHotel(hotelId: string, user: User | null): void {
@@ -21849,40 +19898,8 @@ export class AppDatabase {
   }
 
   public async deleteHotelAsync(hotelId: string, user: User | null): Promise<{ success: boolean; error?: string }> {
-    if (user) {
-      const auth = this.canUserWriteCMS(user, 'OPERATIONS', 'Hotel');
-      if (!auth.allowed) {
-        return { success: false, error: `Unauthorized delete attempt: ${auth.reason}` };
-      }
-    }
-
-    const hotels = this.getHotels();
-    const target = hotels.find(h => h.id === hotelId);
-    if (!target) {
-      return { success: false, error: 'Hotel not found.' };
-    }
-
-    // Check package items referencing this hotel
-    const pkgItems = this.getPackageItems();
-    const referencing = pkgItems.filter(pi => pi.itemId === hotelId && pi.itemType === 'hotel');
-    if (referencing.length > 0) {
-      return {
-        success: false,
-        error: `Cannot delete hotel "${target.name}". It is referenced by ${referencing.length} package day item(s).`
-      };
-    }
-
-    this.setItem('hotels', hotels.filter(h => h.id !== hotelId));
-
-    const deleted = await this.deleteFirestoreDocAsync('hotels', hotelId, {
-      hotelName: target.name,
-      code: target.code,
-      destinationId: target.destinationId
-    });
-
-    this.logAudit(user, 'PRODUCT_ARCHIVED', 'Hotel', hotelId, `Deleted hotel property: ${target.name}`);
-
-    return { success: deleted };
+    const { executeDeleteHotelAsync } = await import('./dbAsyncCrudOps');
+    return executeDeleteHotelAsync(this, hotelId, user);
   }
 
   // ==========================================
@@ -21945,86 +19962,8 @@ export class AppDatabase {
   }
 
   public async saveCityHubAsync(cityHub: CityHub, user: User | null): Promise<CityHub> {
-    const isExplicitAdmin = (user?.role === 'ADMIN' || (user as any)?.role === 'SUPER_ADMIN') ||
-      (user?.email && ['business@theunbound.in', 'admin@theunbound.com', 'marcus@theunbound.in'].includes(user.email.toLowerCase()));
-    if (!isExplicitAdmin && user) {
-      throw new Error('Unauthorized: Administrator privilege required to modify City Hubs.');
-    }
-
-    if (!cityHub.name || !cityHub.name.trim()) {
-      throw new Error('City Hub name is required.');
-    }
-
-    const masterData = MasterDataService.getInstance();
-    const validation = masterData.validateHubRelationship(cityHub.destinationId, cityHub.regionId);
-    if (!validation.valid || !validation.destination || !validation.destinationRegion) {
-      throw new Error(`Data Integrity Error: ${validation.error || 'City Hub must reference a valid Destination and Region.'}`);
-    }
-    const parentDest = validation.destination;
-    const parentRegion = validation.destinationRegion;
-
-    const cleanName = cityHub.name.trim();
-    const cleanSlug = (cityHub.slug || cleanName.toLowerCase().replace(/[^a-z0-9]+/g, '-')).trim();
-
-    const existing = this.getCityHubs();
-    const duplicate = existing.find(h => 
-      h.id !== cityHub.id && 
-      h.destinationId === parentDest.id && (
-        h.name.toLowerCase() === cleanName.toLowerCase() ||
-        (h.slug && h.slug.toLowerCase() === cleanSlug.toLowerCase())
-      )
-    );
-    if (duplicate) {
-      throw new Error(`A City Hub named "${cleanName}" already exists for ${parentDest.name}.`);
-    }
-
-    const hubId = cityHub.id && cityHub.id.trim() ? cityHub.id.trim() : `hub-${cleanSlug}`;
-    const now = new Date().toISOString();
-
-    const recordToSave: CityHub & {
-      updatedByRole: string;
-      updatedByEmail: string;
-      updatedBy: string;
-      createdBy?: string;
-      createdAt?: string;
-      updatedAt?: string;
-    } = {
-      ...cityHub,
-      id: hubId,
-      name: cleanName,
-      slug: cleanSlug,
-      destinationId: parentDest.id,
-      destinationName: parentDest.name,
-      country: parentDest.name,
-      regionId: parentRegion.id,
-      regionName: parentRegion.name,
-      status: cityHub.status || 'ACTIVE',
-      isPublished: cityHub.isPublished ?? true,
-      displayOrder: Number(cityHub.displayOrder) || (existing.length + 1),
-      createdBy: (cityHub as any).createdBy || user?.id || 'usr-admin-business',
-      createdAt: (cityHub as any).createdAt || now,
-      updatedBy: user?.id || 'usr-admin-business',
-      updatedByRole: 'ADMIN',
-      updatedByEmail: user?.email || 'business@theunbound.in',
-      updatedAt: now
-    };
-
-    this.unmarkEntityDeleted('city_hubs', hubId);
-    this.unmarkEntityDeleted('CityHub', hubId);
-
-    const cleanData = cleanForFirestore(recordToSave);
-    await setDoc(doc(firestoreDb, 'city_hubs', hubId), cleanData, { merge: true });
-
-    const index = existing.findIndex(h => h.id === hubId);
-    if (index >= 0) {
-      existing[index] = recordToSave;
-    } else {
-      existing.push(recordToSave);
-    }
-    this.setItem('city_hubs', existing);
-
-    this.logAudit(user, 'DESTINATION_UPDATED', 'CityHub', hubId, `${index >= 0 ? 'Updated' : 'Created'} City Hub: ${cleanName} in ${parentRegion.name}, ${parentDest.name}`);
-    return recordToSave;
+    const { executeSaveCityHubAsync } = await import('./dbAsyncCrudOps');
+    return executeSaveCityHubAsync(this, cityHub, user);
   }
 
   public deleteCityHub(cityHubId: string, user: User | null): void {
@@ -22048,33 +19987,8 @@ export class AppDatabase {
   }
 
   public async deleteCityHubAsync(cityHubId: string, user: User | null): Promise<boolean> {
-    const isExplicitAdmin = (user?.role === 'ADMIN' || (user as any)?.role === 'SUPER_ADMIN') ||
-      (user?.email && ['business@theunbound.in', 'admin@theunbound.com', 'marcus@theunbound.in'].includes(user.email.toLowerCase()));
-    if (!isExplicitAdmin && user) {
-      throw new Error('Unauthorized: Administrator privilege required to delete City Hubs.');
-    }
-
-    const hubs = this.getCityHubs();
-    const target = hubs.find(c => c.id === cityHubId);
-    if (!target) return true;
-
-    // Check if any products reference this hub (including multi-hub products)
-    const linkedProducts = this.getProducts().filter(
-      p => p.hubId === cityHubId || (p as any).cityHubId === cityHubId || (Array.isArray(p.hubIds) && p.hubIds.includes(cityHubId))
-    );
-    if (linkedProducts.length > 0) {
-      throw new Error(`Cannot delete City Hub "${target.name}": It has ${linkedProducts.length} linked Product(s). Reassign or delete linked products first.`);
-    }
-
-    const linkedHotels = this.getHotels().filter(h => h.hubId === cityHubId || h.cityId === cityHubId);
-    if (linkedHotels.length > 0) {
-      throw new Error(`Cannot delete City Hub "${target.name}": It has ${linkedHotels.length} linked Hotel(s). Reassign or delete linked hotels first.`);
-    }
-
-    await this.deleteFirestoreDocAsync('city_hubs', cityHubId);
-    this.setItem('city_hubs', hubs.filter(c => c.id !== cityHubId));
-    this.logAudit(user, 'DESTINATION_UPDATED', 'CityHub', cityHubId, `Deleted city hub: ${target.name}`);
-    return true;
+    const { executeDeleteCityHubAsync } = await import('./dbAsyncCrudOps');
+    return executeDeleteCityHubAsync(this, cityHubId, user);
   }
 
   // ==========================================
@@ -26163,17 +24077,22 @@ export class AppDatabase {
 
     const activeMarginMode: ActiveMarginMode = productLevelMarginEnabled ? 'PRODUCT_LEVEL' : 'AGENT_LEVEL';
 
-    const rawAgentMargin =
-      rawSettings?.agentLevelMarginPercent !== undefined
-        ? Number(rawSettings.agentLevelMarginPercent)
-        : user?.customAgentMarginPercent !== undefined
-          ? Number(user.customAgentMarginPercent)
-          : 10;
+    const hasExplicitAgentMargin = rawSettings?.agentLevelMarginPercent !== undefined;
+    const rawAgentMargin = hasExplicitAgentMargin
+      ? Number(rawSettings.agentLevelMarginPercent)
+      : user?.customAgentMarginPercent !== undefined
+        ? Number(user.customAgentMarginPercent)
+        : 10;
+
+    const isAgentMarginValid = Number.isFinite(rawAgentMargin) && rawAgentMargin >= 0;
+    const isMarginConfigValid = productLevelMarginEnabled ? true : isAgentMarginValid;
 
     return {
       productLevelMarginEnabled,
       activeMarginMode,
-      agentLevelMarginPercent: Number.isFinite(rawAgentMargin) && rawAgentMargin >= 0 ? rawAgentMargin : 10,
+      agentLevelMarginPercent: isAgentMarginValid ? rawAgentMargin : 0,
+      isMarginConfigValid,
+      ...(isMarginConfigValid ? {} : { marginConfigError: 'Invalid agency Agent-Level Margin configuration' }),
       lastUpdatedBy: rawSettings?.lastUpdatedBy || 'usr-admin-business',
       lastUpdatedByName: rawSettings?.lastUpdatedByName || 'System Default',
       lastUpdatedAt: rawSettings?.lastUpdatedAt || company?.updatedAt || user?.updatedAt || new Date().toISOString()
@@ -26291,6 +24210,9 @@ export class AppDatabase {
       this.setItem('system_users', latestUsers);
     }
 
+    masterDataCache.bumpVersion('companies');
+    masterDataCache.bumpVersion('system_users');
+    pricingCache.bumpAgencyPricingVersion();
     this.notify();
     return nextSettings;
   }
@@ -31237,10 +29159,13 @@ export class AppDatabase {
       }
     }
 
-    const selectedItems = b.items.filter(it => uniqueIds.includes(it.id));
+    const selectedItems = sortItemsByQuotationSequence(
+      b.items.filter(it => uniqueIds.includes(it.id))
+    );
     if (selectedItems.length !== uniqueIds.length) {
       return { success: false, error: 'One or more selected Service Items do not exist on this booking.' };
     }
+    const orderedIds = selectedItems.map(i => i.id);
 
     for (const item of selectedItems) {
       const check = isItemEligibleForNewConsolidatedAllocation(item, existingAllocs);
@@ -31273,7 +29198,8 @@ export class AppDatabase {
       allocationMethod: payload.allocationMethod,
       manualAllocations: payload.manualAllocations,
       authorizedCommonCurrency: payload.authorizedCommonCurrency,
-      authorizedFxRates: payload.authorizedFxRates
+      authorizedFxRates: payload.authorizedFxRates,
+      useCentralFxEngine: Boolean(payload.authorizedCommonCurrency)
     });
 
     if (!dist.valid) {
@@ -31314,8 +29240,8 @@ export class AppDatabase {
       supplierNameSnapshot: supplier.name,
       bookingId: b.id,
       bookingReference: b.bookingReference,
-      serviceItemId: uniqueIds[0],
-      serviceItemIds: uniqueIds,
+      serviceItemId: orderedIds[0],
+      serviceItemIds: orderedIds,
       productIds: Array.from(new Set(selectedItems.map(i => i.productId).filter(Boolean))),
       serviceName: `${selectedItems.length} Consolidated Services (${selectedItems.map(i => i.productName).slice(0, 2).join(', ')}${selectedItems.length > 2 ? ` +${selectedItems.length - 2} more` : ''})`,
       customerName: b.customer?.leadTravelerName || b.customer?.name || 'Guest',
@@ -31332,6 +29258,8 @@ export class AppDatabase {
       totalMarginAmount: dist.totalMarginAmount,
       totalMarginPercent: dist.totalMarginPercent,
       currency: dist.currency,
+      sourceCurrencies: dist.sourceCurrencies,
+      ...(dist.fxSnapshot ? { fxSnapshot: dist.fxSnapshot } : {}),
       allocationMethod: dist.allocationMethod,
       itemAllocations: finalItemAllocations,
       internalNotes: payload.internalNotes?.trim() || undefined,
@@ -31343,7 +29271,7 @@ export class AppDatabase {
           status: nextStatus,
           actorId: user.id,
           actorName,
-          note: `Consolidated allocation created for ${uniqueIds.length} Service Items (${dist.allocationMethod}).`
+          note: `Consolidated allocation created for ${orderedIds.length} Service Items (${dist.allocationMethod}).`
         }
       ],
       idempotencyKey: payload.idempotencyKey,
@@ -31360,7 +29288,9 @@ export class AppDatabase {
         consolidatedAllocationId: allocationId,
         allocationMethod: dist.allocationMethod,
         allocatedCommercialPrice: distItem.allocatedCommercialPrice,
-        netPrice: item.netPrice !== undefined ? item.netPrice : distItem.netCost,
+        originalNetPrice: item.originalNetPrice ?? distItem.originalNetCost ?? item.netPrice,
+        originalNetCurrency: item.originalNetCurrency ?? distItem.originalNetCurrency ?? item.supplierCurrency ?? item.currency,
+        netPrice: item.netPrice !== undefined ? item.netPrice : distItem.originalNetCost ?? distItem.netCost,
         supplierId: supplier.id,
         supplierName: supplier.name,
         supplierNameSnapshot: supplier.name,
@@ -32917,6 +30847,174 @@ export class AppDatabase {
       quoteId || override.id,
       historyRecord.changesSummary
     );
+  }
+
+  // =========================================================================
+  // QUOTATION NARRATIVE & SERVICE DETAIL NON-DESTRUCTIVE BACKFILL
+  // =========================================================================
+
+  public backfillBookingFromQuotation(
+    bookingId: string,
+    user?: User | null
+  ): { updated: boolean; backfilledFieldsCount: number; booking: Booking | null } {
+    const allBookings = this.getAllBookingsRaw();
+    const bIdx = allBookings.findIndex(b => b.id === bookingId || b.bookingReference === bookingId);
+    if (bIdx < 0) return { updated: false, backfilledFieldsCount: 0, booking: null };
+
+    const booking = allBookings[bIdx];
+    const linkedQuoteId = booking.sourceQuoteId || booking.quoteId || booking.linkedQuoteId;
+    if (!linkedQuoteId) return { updated: false, backfilledFieldsCount: 0, booking };
+
+    const quotes = this.getAllSavedQuotes();
+    const baseQuote = quotes.find(q => q.id === linkedQuoteId || q.quoteNumber === booking.quoteNumber);
+    if (!baseQuote) return { updated: false, backfilledFieldsCount: 0, booking };
+
+    // Prefer the exact linked confirmed quotation version from versionHistory when available
+    let effectiveQuote: Quotation = baseQuote;
+    if (Array.isArray(baseQuote.versionHistory) && baseQuote.versionHistory.length > 0) {
+      const targetVerNum = booking.sourceSnapshotVersion;
+      const targetVerId = booking.sourceQuoteVersionId;
+      const matchedVer = baseQuote.versionHistory.find(
+        v =>
+          (targetVerId && v.id === targetVerId) ||
+          (targetVerNum !== undefined && Number(v.versionNumber ?? v.version) === Number(targetVerNum))
+      );
+      if (matchedVer) {
+        effectiveQuote = {
+          ...baseQuote,
+          ...(matchedVer.items ? { items: matchedVer.items } : {}),
+          ...(matchedVer.options ? { options: matchedVer.options } : {}),
+          ...((matchedVer as any).itineraryDays ? { itineraryDays: (matchedVer as any).itineraryDays } : {}),
+          ...(matchedVer.dayOverviews ? { dayOverviews: matchedVer.dayOverviews } : {}),
+          ...(matchedVer.dayDescriptions ? { dayDescriptions: matchedVer.dayDescriptions } : {}),
+          ...(matchedVer.dayThemes ? { dayThemes: matchedVer.dayThemes } : {}),
+          ...(matchedVer.dayNotes ? { dayNotes: matchedVer.dayNotes } : {}),
+          ...(matchedVer.itineraryOverview !== undefined ? { itineraryOverview: matchedVer.itineraryOverview } : {}),
+          ...(matchedVer.travelStartDate ? { travelStartDate: matchedVer.travelStartDate } : {}),
+          ...(matchedVer.travelEndDate ? { travelEndDate: matchedVer.travelEndDate } : {}),
+          ...(matchedVer.authoritativeSnapshot ? { authoritativeSnapshot: matchedVer.authoritativeSnapshot } : {})
+        };
+      }
+    }
+
+    const result = syncMissingServiceContentFromQuotation(
+      booking,
+      effectiveQuote,
+      this.getProducts(),
+      this.getHotels()
+    );
+    if (!result.changed) {
+      return { updated: false, backfilledFieldsCount: 0, booking };
+    }
+
+    const updatedBooking = {
+      ...result.updatedBooking,
+      updatedAt: new Date().toISOString()
+    };
+    allBookings[bIdx] = updatedBooking;
+    this.setItem('bookings', allBookings);
+    this.syncFirestoreDoc('bookings', updatedBooking.id, updatedBooking);
+
+    if (user && isInternalStaff(user)) {
+      this.recordBookingActivity(
+        {
+          eventId: `act-backfill-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
+          bookingId: updatedBooking.id,
+          eventType: 'BOOKING_QUOTATION_CONTENT_SYNCED',
+          newValue: `${result.backfilledFieldsCount} field(s) synced from quote ${effectiveQuote.quoteNumber || effectiveQuote.id}`,
+          actorId: user.id,
+          actorRole: user.role,
+          actorName: user.displayName || user.name || 'Operations Staff',
+          timestamp: new Date().toISOString(),
+          description: `Safely backfilled ${result.backfilledFieldsCount} missing Day-wise Narrative & Overview / operational detail field(s) from linked confirmed quotation${result.flaggedForReviewCount > 0 ? ` (${result.flaggedForReviewCount} item(s) flagged for Admin day-mapping review)` : ''}.`
+        },
+        user
+      );
+    }
+
+    return {
+      updated: true,
+      backfilledFieldsCount: result.backfilledFieldsCount,
+      booking: updatedBooking
+    };
+  }
+
+  // =========================================================================
+  // SUPPLIER BOOKING ORDERS (STRICTLY INTERNAL ADMIN & OPERATIONS ONLY)
+  // =========================================================================
+
+  public getBookingOrdersForBooking(bookingId: string, user: User | null): BookingOrder[] {
+    if (!user || isExternalUser(user) || !this.hasBookingOperationPermission(user, 'view_booking_orders')) {
+      return [];
+    }
+    const all = this.getItem<BookingOrder[]>('booking_orders', []);
+    return all
+      .filter(o => o.bookingId === bookingId || o.bookingReference === bookingId)
+      .sort((a, b) => String(b.updatedAt || b.createdAt).localeCompare(String(a.updatedAt || a.createdAt)));
+  }
+
+  public getBookingOrderById(orderId: string, user: User | null): BookingOrder | null {
+    if (!user || isExternalUser(user) || !this.hasBookingOperationPermission(user, 'view_booking_orders')) {
+      return null;
+    }
+    const all = this.getItem<BookingOrder[]>('booking_orders', []);
+    return all.find(o => o.id === orderId || o.orderNumber === orderId) || null;
+  }
+
+  public upsertBookingOrder(order: BookingOrder, user?: User | null): BookingOrder {
+    if (user && isExternalUser(user)) {
+      throw new Error('Unauthorized: B2B Agents and Buyers cannot write Supplier Booking Orders.');
+    }
+    const all = this.getItem<BookingOrder[]>('booking_orders', []);
+    const idx = all.findIndex(o => o.id === order.id);
+    const saved: BookingOrder = { ...order };
+    if (idx >= 0) {
+      all[idx] = saved;
+    } else {
+      all.unshift(saved);
+    }
+    this.setItem('booking_orders', all);
+    this.syncFirestoreDoc('booking_orders', saved.id, saved);
+
+    // Keep back-reference bookingOrderIds updated on Booking and covered Service Items
+    const allBookings = this.getAllBookingsRaw();
+    const bIdx = allBookings.findIndex(b => b.id === saved.bookingId || b.bookingReference === saved.bookingReference);
+    if (bIdx >= 0) {
+      const bk = { ...allBookings[bIdx] };
+      const existingOrderIds = new Set(bk.bookingOrderIds || []);
+      if (saved.status !== 'CANCELLED') {
+        existingOrderIds.add(saved.id);
+      }
+      bk.bookingOrderIds = Array.from(existingOrderIds);
+      const itemIdSet = new Set(saved.serviceItemIds || []);
+      bk.items = (bk.items || []).map(it => {
+        if (!itemIdSet.has(it.id)) return it;
+        const itemOrders = new Set(it.bookingOrderIds || []);
+        itemOrders.add(saved.id);
+        return { ...it, bookingOrderIds: Array.from(itemOrders) };
+      });
+      allBookings[bIdx] = bk;
+      this.setItem('bookings', allBookings);
+      this.syncFirestoreDoc('bookings', bk.id, bk);
+    }
+
+    this.notify();
+    return saved;
+  }
+
+  public syncBookingOrdersFromServer(orders: BookingOrder[], bookingId?: string): void {
+    const all = this.getItem<BookingOrder[]>('booking_orders', []);
+    const byId = new Map<string, BookingOrder>();
+    all.forEach(o => {
+      if (o?.id && (!bookingId || (o.bookingId !== bookingId && o.bookingReference !== bookingId))) {
+        byId.set(o.id, o);
+      }
+    });
+    orders.forEach(o => {
+      if (o?.id) byId.set(o.id, o);
+    });
+    this.setItem('booking_orders', Array.from(byId.values()));
+    this.notify();
   }
 }
 

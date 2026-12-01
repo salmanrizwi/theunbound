@@ -26,8 +26,8 @@ import {
   RefreshCw, 
   AlertOctagon, 
   Sliders, 
-  ShoppingBag, 
-  Building2, 
+  ShoppingCart, 
+  Building2,  
   Layers, 
   FileCheck, 
   CheckCircle2, 
@@ -67,6 +67,7 @@ export const QuoteBuilderDrawer: React.FC<QuoteBuilderDrawerProps> = ({
     clearQuote,
     clearCart,
     isCartMutating,
+    isClearingCart,
     cartError,
     clearCartError,
     retryLastCartAction,
@@ -82,6 +83,7 @@ export const QuoteBuilderDrawer: React.FC<QuoteBuilderDrawerProps> = ({
   const [calendarPickerItemId, setCalendarPickerItemId] = useState<string | null>(null);
   const [categoryFilter, setCategoryFilter] = useState<'ALL' | 'HOTELS' | 'PRODUCTS' | 'VISAS' | 'PACKAGES'>('ALL');
   const [cartFeedback, setCartFeedback] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
+  const [isClearConfirmOpen, setIsClearConfirmOpen] = useState(false);
 
   // Edit item modal state (Central GlobalConfiguratorRouter)
   const [editingItem, setEditingItem] = useState<any | null>(null);
@@ -99,21 +101,35 @@ export const QuoteBuilderDrawer: React.FC<QuoteBuilderDrawerProps> = ({
   // Outside Quote Builder, strictly display ONLY verified UID-owned cartItems (never unverified or cross-user items)
   const items = isInsideQuoteBuilder ? workspaceItems : (isCartVerified ? cartItems : []);
   const totalSellingPrice = isInsideQuoteBuilder ? workspaceTotalSellingPrice : cartTotalSellingPrice;
+  const isClearingActive = !isInsideQuoteBuilder && isClearingCart;
 
-  const handleClearActiveCart = async () => {
+  const handleOpenClearConfirmation = () => {
+    if (isClearingActive || isCartMutating) return;
+    setCartFeedback(null);
+    clearCartError();
+    setIsClearConfirmOpen(true);
+  };
+
+  const handleConfirmClearCart = async () => {
+    if (isClearingActive) return;
     setCartFeedback(null);
     if (isInsideQuoteBuilder) {
       clearQuote();
+      setIsClearConfirmOpen(false);
       setCartFeedback({ type: 'success', message: 'Quote Builder items cleared.' });
       return;
     }
     const ok = await clearCart();
     if (ok) {
-      setCartFeedback({ type: 'success', message: 'Your personal cart has been cleared.' });
+      setIsClearConfirmOpen(false);
+      setCategoryFilter('ALL');
+      setCalendarPickerItemId(null);
+      setCartFeedback({ type: 'success', message: 'Your cart has been cleared successfully.' });
     }
   };
 
   const handleRemoveActiveItem = async (itemId: string) => {
+    if (isClearingActive) return;
     setCartFeedback(null);
     if (isInsideQuoteBuilder) {
       removeProductFromQuote(itemId);
@@ -137,16 +153,22 @@ export const QuoteBuilderDrawer: React.FC<QuoteBuilderDrawerProps> = ({
     }
   }, [isQuoteDrawerOpen]);
 
-  // ESC key listener to close drawer
+  // ESC key listener to close drawer or confirmation modal
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape' && isQuoteDrawerOpen) {
+        if (isClearConfirmOpen) {
+          if (!isClearingActive) {
+            setIsClearConfirmOpen(false);
+          }
+          return;
+        }
         setIsQuoteDrawerOpen(false);
       }
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [isQuoteDrawerOpen, setIsQuoteDrawerOpen]);
+  }, [isQuoteDrawerOpen, isClearConfirmOpen, isClearingActive, setIsQuoteDrawerOpen]);
 
   const handleEditItem = (item: any) => {
     if (isInsideQuoteBuilder) return;
@@ -369,7 +391,7 @@ export const QuoteBuilderDrawer: React.FC<QuoteBuilderDrawerProps> = ({
             <div className="bg-slate-900 text-white p-4 sm:p-5 flex items-center justify-between border-b border-slate-800 shrink-0">
               <div className="flex items-center space-x-3">
                 <div className="w-10 h-10 rounded-xl bg-[#00C6A6]/20 border border-[#00C6A6]/40 flex items-center justify-center text-[#00E5C0] shrink-0">
-                  <ShoppingBag className="w-5 h-5" />
+                  <ShoppingCart className="w-5 h-5" />
                 </div>
                 <div>
                   <div className="flex items-center space-x-2">
@@ -407,14 +429,19 @@ export const QuoteBuilderDrawer: React.FC<QuoteBuilderDrawerProps> = ({
 
                 {items.length > 0 && (
                   <button
+                    id="btn-clear-cart-drawer"
                     type="button"
-                    disabled={!isInsideQuoteBuilder && isCartMutating}
-                    onClick={() => void handleClearActiveCart()}
-                    className="text-xs text-slate-400 hover:text-rose-400 px-2.5 py-1.5 rounded-lg hover:bg-slate-800 transition-colors flex items-center space-x-1 font-bold cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
-                    title="Clear all items in your personal cart"
+                    disabled={!isInsideQuoteBuilder && (isCartMutating || isClearingCart)}
+                    onClick={handleOpenClearConfirmation}
+                    className="text-xs text-slate-300 hover:text-rose-400 px-2.5 py-1.5 rounded-lg hover:bg-slate-800 transition-colors flex items-center space-x-1 font-bold cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+                    title="Clear all items in your cart"
                   >
-                    <Trash2 className="w-3.5 h-3.5" />
-                    <span className="hidden sm:inline">{!isInsideQuoteBuilder && isCartMutating ? 'Clearing...' : 'Clear'}</span>
+                    {isClearingActive ? (
+                      <RefreshCw className="w-3.5 h-3.5 animate-spin text-rose-400" />
+                    ) : (
+                      <Trash2 className="w-3.5 h-3.5" />
+                    )}
+                    <span className="hidden sm:inline">{isClearingActive ? 'Clearing...' : 'Clear Cart'}</span>
                   </button>
                 )}
                 <button
@@ -546,16 +573,28 @@ export const QuoteBuilderDrawer: React.FC<QuoteBuilderDrawerProps> = ({
               )}
 
               {items.length === 0 ? (
-                <div className="text-center py-14 px-4 bg-white rounded-3xl border border-slate-200 shadow-xs my-auto">
+                <div className="text-center py-12 px-4 bg-white rounded-3xl border border-slate-200 shadow-xs my-auto">
                   <div className="w-16 h-16 rounded-2xl bg-[#00C6A6]/10 border border-[#00C6A6]/30 flex items-center justify-center mx-auto mb-4 text-[#00a88c]">
-                    <ShoppingBag className="w-8 h-8 text-[#008972]" />
+                    <ShoppingCart className="w-8 h-8 text-[#008972]" />
                   </div>
-                  <h3 className="text-lg font-black text-slate-900 mb-1 font-sans">
-                    Your Booking Cart is Empty
+                  <h3 className="text-lg font-black text-slate-900 mb-1.5 font-sans">
+                    Your cart is empty.
                   </h3>
-                  <p className="text-xs text-slate-500 max-w-sm mx-auto mb-6">
-                    Collect and configure contracted hotels, day tours, transfers, and visas from the catalog. Submit them directly as a booking request to operations.
+                  <p className="text-xs text-slate-500 max-w-sm mx-auto mb-5 leading-relaxed">
+                    Explore destinations, products and experiences to add items to your cart.
                   </p>
+                  <button
+                    id="btn-explore-products-empty-cart"
+                    type="button"
+                    onClick={() => {
+                      setIsQuoteDrawerOpen(false);
+                      if (onNavigateToCatalog) onNavigateToCatalog('products');
+                    }}
+                    className="inline-flex items-center justify-center space-x-2 px-5 py-2.5 rounded-xl bg-[#00C6A6] hover:bg-[#00b094] text-slate-950 font-black text-xs shadow-sm transition-all cursor-pointer mb-6"
+                  >
+                    <Compass className="w-4 h-4" />
+                    <span>Explore Products</span>
+                  </button>
 
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 max-w-md mx-auto text-left">
                     <button
@@ -686,11 +725,22 @@ export const QuoteBuilderDrawer: React.FC<QuoteBuilderDrawerProps> = ({
                         >
                           <div className="flex items-start justify-between gap-3">
                             <div className="flex items-start space-x-3">
-                              <span className={`w-6 h-6 rounded-full font-mono text-xs flex items-center justify-center shrink-0 ${
-                                availability.isAvailable ? 'bg-slate-900 text-white font-bold' : 'bg-rose-600 text-white font-bold'
-                              }`}>
-                                {idx + 1}
-                              </span>
+                              {item.product?.images?.[0] ? (
+                                <img
+                                  src={item.product.images[0]}
+                                  alt={item.customTitle || item.title || item.product.name}
+                                  className="w-11 h-11 rounded-xl object-cover border border-slate-200 shrink-0 bg-slate-100"
+                                  onError={(e) => {
+                                    (e.currentTarget as HTMLImageElement).style.display = 'none';
+                                  }}
+                                />
+                              ) : (
+                                <span className={`w-6 h-6 rounded-full font-mono text-xs flex items-center justify-center shrink-0 ${
+                                  availability.isAvailable ? 'bg-slate-900 text-white font-bold' : 'bg-rose-600 text-white font-bold'
+                                }`}>
+                                  {idx + 1}
+                                </span>
+                              )}
                               <div>
                                 <div className="flex items-center space-x-2 flex-wrap gap-y-1">
                                   <span className={`text-[10px] font-black px-2 py-0.5 rounded ${
@@ -747,6 +797,26 @@ export const QuoteBuilderDrawer: React.FC<QuoteBuilderDrawerProps> = ({
                                     )}
                                   </div>
                                 )}
+                                {(item.vehicleNameSnapshot || item.nights || item.roomsCount) && (
+                                  <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[10px] font-semibold text-slate-600">
+                                    {item.vehicleNameSnapshot && (
+                                      <span className="inline-flex items-center gap-1 bg-slate-100 border border-slate-200 px-2 py-0.5 rounded-md">
+                                        <Car className="w-3 h-3 text-[#008972]" />
+                                        <span>{item.vehicleNameSnapshot}</span>
+                                      </span>
+                                    )}
+                                    {(item.nights || item.roomsCount) && (
+                                      <span className="inline-flex items-center gap-1 bg-amber-50 border border-amber-200 text-amber-900 px-2 py-0.5 rounded-md">
+                                        <Building2 className="w-3 h-3 text-amber-700" />
+                                        <span>
+                                          {item.nights ? `${item.nights} ${item.nights === 1 ? 'Night' : 'Nights'}` : ''}
+                                          {item.nights && item.roomsCount ? ' • ' : ''}
+                                          {item.roomsCount ? `${item.roomsCount} ${item.roomsCount === 1 ? 'Room' : 'Rooms'}` : ''}
+                                        </span>
+                                      </span>
+                                    )}
+                                  </div>
+                                )}
                                 {item.railJourneyDetails && (
                                   <div className="mt-1.5 p-2 rounded-lg bg-teal-50 border border-teal-200 text-[11px] text-teal-950 flex flex-wrap items-center gap-1.5 font-medium">
                                     <span className="font-bold text-[#008972] flex items-center gap-1">
@@ -772,8 +842,9 @@ export const QuoteBuilderDrawer: React.FC<QuoteBuilderDrawerProps> = ({
                               {!isInsideQuoteBuilder && !isRail && (
                                 <button
                                   type="button"
+                                  disabled={isClearingActive}
                                   onClick={() => handleEditItem(item)}
-                                  className="text-slate-700 hover:text-slate-950 bg-slate-100 hover:bg-slate-200 p-1.5 rounded-lg transition-colors cursor-pointer flex items-center space-x-1 text-[11px] font-bold"
+                                  className="text-slate-700 hover:text-slate-950 bg-slate-100 hover:bg-slate-200 p-1.5 rounded-lg transition-colors cursor-pointer flex items-center space-x-1 text-[11px] font-bold disabled:opacity-50 disabled:cursor-not-allowed"
                                   title="Configure parameters and options"
                                 >
                                   <Sliders className="w-3.5 h-3.5 text-[#008972]" />
@@ -782,7 +853,7 @@ export const QuoteBuilderDrawer: React.FC<QuoteBuilderDrawerProps> = ({
                               )}
                               <button
                                 type="button"
-                                disabled={!isInsideQuoteBuilder && isCartMutating}
+                                disabled={!isInsideQuoteBuilder && (isCartMutating || isClearingCart)}
                                 onClick={() => void handleRemoveActiveItem(item.id)}
                                 className="text-slate-400 hover:text-rose-600 p-1.5 rounded-lg hover:bg-rose-50 transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
                                 title="Remove from your cart"
@@ -803,6 +874,7 @@ export const QuoteBuilderDrawer: React.FC<QuoteBuilderDrawerProps> = ({
                                   type="number"
                                   min={1}
                                   max={30}
+                                  disabled={isClearingActive}
                                   value={item.pax?.adults ?? 1}
                                   onChange={(e) =>
                                     updateItemPax(item.id, {
@@ -810,13 +882,14 @@ export const QuoteBuilderDrawer: React.FC<QuoteBuilderDrawerProps> = ({
                                       adults: Math.max(1, parseInt(e.target.value) || 1)
                                     })
                                   }
-                                  className="w-12 bg-slate-50 border border-slate-200 rounded text-center font-bold text-xs py-0.5"
+                                  className="w-12 bg-slate-50 border border-slate-200 rounded text-center font-bold text-xs py-0.5 disabled:opacity-50"
                                 />
                                 <span className="text-slate-500 font-medium ml-1">Child:</span>
                                 <input
                                   type="number"
                                   min={0}
                                   max={15}
+                                  disabled={isClearingActive}
                                   value={item.pax?.children ?? 0}
                                   onChange={(e) =>
                                     updateItemPax(item.id, {
@@ -824,7 +897,7 @@ export const QuoteBuilderDrawer: React.FC<QuoteBuilderDrawerProps> = ({
                                       children: Math.max(0, parseInt(e.target.value) || 0)
                                     })
                                   }
-                                  className="w-12 bg-slate-50 border border-slate-200 rounded text-center font-bold text-xs py-0.5"
+                                  className="w-12 bg-slate-50 border border-slate-200 rounded text-center font-bold text-xs py-0.5 disabled:opacity-50"
                                 />
                               </div>
                             </div>
@@ -832,8 +905,9 @@ export const QuoteBuilderDrawer: React.FC<QuoteBuilderDrawerProps> = ({
                             <div className="flex items-center space-x-2 justify-end">
                               <button
                                 type="button"
+                                disabled={isClearingActive}
                                 onClick={() => setCalendarPickerItemId(isCalendarOpen ? null : item.id)}
-                                className="text-[11px] text-[#008972] hover:underline font-bold flex items-center space-x-1 cursor-pointer"
+                                className="text-[11px] text-[#008972] hover:underline font-bold flex items-center space-x-1 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
                                 title="Open Roster Calendar"
                               >
                                 <Calendar className="w-3.5 h-3.5" />
@@ -841,11 +915,12 @@ export const QuoteBuilderDrawer: React.FC<QuoteBuilderDrawerProps> = ({
                               </button>
                               <input
                                 type="date"
+                                disabled={isClearingActive}
                                 value={item.travelDate || ''}
                                 min={item.product.validityFrom}
                                 max={item.product.validityTo}
                                 onChange={(e) => updateItemTravelDate(item.id, e.target.value)}
-                                className={`border rounded-lg text-xs px-2.5 py-1 font-mono font-medium ${
+                                className={`border rounded-lg text-xs px-2.5 py-1 font-mono font-medium disabled:opacity-50 ${
                                   availability.isAvailable
                                     ? 'bg-slate-50 border-slate-200 text-slate-700'
                                     : 'bg-rose-50 border-rose-400 text-rose-900 font-bold'
@@ -972,21 +1047,107 @@ export const QuoteBuilderDrawer: React.FC<QuoteBuilderDrawerProps> = ({
                     <span>DONE • RETURN TO QUOTE BUILDER ({items.length} {items.length === 1 ? 'Item' : 'Items'})</span>
                   </button>
                 ) : (
-                  <button
-                    id="btn-submit-cart-booking"
-                    disabled={hasRosterConflict || items.length === 0 || Boolean(draftDestinationReview?.requiresReview) || isCartMutating}
-                    onClick={handleOpenBookingSubmission}
-                    className={`w-full py-3.5 px-4 rounded-xl text-sm font-black transition-all flex items-center justify-center space-x-2 shadow-lg ${
-                      hasRosterConflict || items.length === 0 || Boolean(draftDestinationReview?.requiresReview) || isCartMutating
-                        ? 'bg-slate-800 text-slate-500 cursor-not-allowed border border-slate-700'
-                        : 'bg-[#00C6A6] hover:bg-[#00E5C0] text-slate-950 shadow-[#00C6A6]/20 cursor-pointer hover:scale-[1.01]'
-                    }`}
-                  >
-                    <CheckCircle2 className="w-4.5 h-4.5" />
-                    <span>SUBMIT BOOKING ({items.length} {items.length === 1 ? 'Item' : 'Items'})</span>
-                    <ArrowRight className="w-4 h-4" />
-                  </button>
+                  <div className="space-y-2">
+                    <button
+                      id="btn-submit-cart-booking"
+                      disabled={hasRosterConflict || items.length === 0 || Boolean(draftDestinationReview?.requiresReview) || isCartMutating}
+                      onClick={handleOpenBookingSubmission}
+                      className={`w-full py-3.5 px-4 rounded-xl text-sm font-black transition-all flex items-center justify-center space-x-2 shadow-lg ${
+                        hasRosterConflict || items.length === 0 || Boolean(draftDestinationReview?.requiresReview) || isCartMutating
+                          ? 'bg-slate-800 text-slate-500 cursor-not-allowed border border-slate-700'
+                          : 'bg-[#00C6A6] hover:bg-[#00E5C0] text-slate-950 shadow-[#00C6A6]/20 cursor-pointer hover:scale-[1.01]'
+                      }`}
+                    >
+                      <CheckCircle2 className="w-4.5 h-4.5" />
+                      <span>SUBMIT BOOKING ({items.length} {items.length === 1 ? 'Item' : 'Items'})</span>
+                      <ArrowRight className="w-4 h-4" />
+                    </button>
+                    {onNavigateToQuoteBuilder && (
+                      <button
+                        id="btn-cart-open-quote-builder"
+                        type="button"
+                        onClick={() => {
+                          setIsQuoteDrawerOpen(false);
+                          onNavigateToQuoteBuilder();
+                        }}
+                        className="w-full py-2.5 px-4 rounded-xl text-xs font-bold text-slate-300 hover:text-white bg-slate-800/80 hover:bg-slate-800 border border-slate-700 transition-colors flex items-center justify-center space-x-1.5 cursor-pointer"
+                      >
+                        <FileText className="w-3.5 h-3.5 text-[#00C6A6]" />
+                        <span>Open Quote Builder</span>
+                      </button>
+                    )}
+                  </div>
                 )}
+              </div>
+            )}
+
+            {/* Clear Cart Confirmation Dialog */}
+            {isClearConfirmOpen && (
+              <div
+                id="clear-cart-confirmation-modal"
+                role="dialog"
+                aria-modal="true"
+                aria-labelledby="clear-cart-dialog-title"
+                className="fixed inset-0 z-60 bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-4 animate-in fade-in duration-150"
+                onClick={(e) => {
+                  if (e.target === e.currentTarget && !isClearingActive) {
+                    setIsClearConfirmOpen(false);
+                  }
+                }}
+              >
+                <div className="w-full max-w-md bg-white rounded-2xl border border-slate-200 shadow-2xl p-6 space-y-4">
+                  <div className="flex items-start space-x-3">
+                    <div className="w-10 h-10 rounded-xl bg-rose-50 border border-rose-200 flex items-center justify-center text-rose-600 shrink-0">
+                      <Trash2 className="w-5 h-5" />
+                    </div>
+                    <div className="space-y-1">
+                      <h3 id="clear-cart-dialog-title" className="text-base font-black text-slate-900">
+                        Clear your cart?
+                      </h3>
+                      <p className="text-xs text-slate-600 leading-relaxed">
+                        Are you sure you want to remove all items from your cart? This action cannot be undone.
+                      </p>
+                    </div>
+                  </div>
+
+                  {!isInsideQuoteBuilder && cartError && (
+                    <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-rose-800 text-xs flex items-start space-x-2">
+                      <AlertOctagon className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+                      <span>{cartError}</span>
+                    </div>
+                  )}
+
+                  <div className="flex items-center justify-end space-x-2.5 pt-2">
+                    <button
+                      id="btn-cancel-clear-cart"
+                      type="button"
+                      disabled={isClearingActive}
+                      onClick={() => setIsClearConfirmOpen(false)}
+                      className="px-4 py-2 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs font-bold transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      id="btn-confirm-clear-cart"
+                      type="button"
+                      disabled={isClearingActive}
+                      onClick={() => void handleConfirmClearCart()}
+                      className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-black shadow-sm transition-colors flex items-center space-x-1.5 cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed"
+                    >
+                      {isClearingActive ? (
+                        <>
+                          <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                          <span>Clearing...</span>
+                        </>
+                      ) : (
+                        <>
+                          <Trash2 className="w-3.5 h-3.5" />
+                          <span>Clear Cart</span>
+                        </>
+                      )}
+                    </button>
+                  </div>
+                </div>
               </div>
             )}
           </div>

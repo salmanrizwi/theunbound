@@ -1,7 +1,11 @@
 import React, { useState, useEffect, useMemo, useCallback, useRef, Suspense } from 'react';
 import { B2BPortalSidebar, B2BPortalHeader, B2BTabType } from './B2BPortalNavbar';
 import { lazyWithRetry } from '../../utils/lazyWithRetry';
-import { isRailProduct } from '../../services/rail/JapanRailJourneyDataService';
+import { GlobalErrorBoundary } from '../common/GlobalErrorBoundary';
+import { InlineBrandedModuleLoader } from '../common/BrandedLoader';
+
+const isRailProduct = (p?: { category?: string; isJapanRail?: boolean; railRouteId?: string } | null): boolean =>
+  Boolean(p && (p.category === 'JAPAN_RAIL' || p.isJapanRail === true || p.railRouteId));
 
 const B2BHomeDiscoveryView = lazyWithRetry(() => import('./B2BHomeDiscoveryView').then(m => ({ default: m.B2BHomeDiscoveryView })));
 const B2BDashboardView = lazyWithRetry(() => import('./B2BDashboardView').then(m => ({ default: m.B2BDashboardView })));
@@ -110,12 +114,18 @@ export const B2BAgentPortal: React.FC<B2BAgentPortalProps> = ({
       'city_hubs',
       'products',
       'hotels',
+      'hotel_rates',
       'visas',
       'b2b_packages',
       'transfer_routes',
       'travel_protection_plans',
       'vip_ground_services',
       'connectivity_plans',
+      'product_margin_configs',
+      'companies',
+      'system_users',
+      'currency_pairs',
+      'surcharge_masters',
       'inventory_tombstones'
     ], () => setHubsTick(t => t + 1));
     const unsubImg = canonicalImageService.subscribe(() => {
@@ -159,6 +169,7 @@ export const B2BAgentPortal: React.FC<B2BAgentPortalProps> = ({
     loadPackageIntoQuote,
     quoteSource,
     sourcePackageId,
+    isQuoteDrawerOpen,
     setIsQuoteDrawerOpen,
     loadAiPlannerPayload,
     setLeadId,
@@ -449,13 +460,9 @@ export const B2BAgentPortal: React.FC<B2BAgentPortalProps> = ({
 
         {/* Main Content Area */}
         <main className="flex-1 w-full min-w-0 max-w-full pb-16">
+        <GlobalErrorBoundary scoped fallbackTitle="Workspace Module Error">
         <Suspense
-          fallback={
-            <div className="w-full min-h-[360px] flex flex-col items-center justify-center p-10 text-slate-400 gap-3">
-              <div className="w-8 h-8 rounded-full border-2 border-[#00C6A6] border-t-transparent animate-spin" />
-              <span className="text-xs font-bold uppercase tracking-wider text-slate-500">Loading workspace module...</span>
-            </div>
-          }
+          fallback={<InlineBrandedModuleLoader label="Loading workspace module..." />}
         >
         {activeTab === 'home' && (
           <B2BHomeDiscoveryView
@@ -627,8 +634,10 @@ export const B2BAgentPortal: React.FC<B2BAgentPortalProps> = ({
           <MyCashbackWalletView />
         )}
         </Suspense>
+        </GlobalErrorBoundary>
       </main>
 
+      <GlobalErrorBoundary scoped fallbackTitle="Modal Dialog Error">
       <Suspense fallback={null}>
       {/* Global Hotel Details & Stay Modal */}
       {inspectingHotel && (
@@ -760,13 +769,16 @@ export const B2BAgentPortal: React.FC<B2BAgentPortalProps> = ({
         />
       )}
 
-      {/* Global Left-Side B2B Cart Drawer */}
-      <QuoteBuilderDrawer
-        onBookQuote={(booking: Booking) => setConfirmedBooking(booking)}
-        onNavigateToQuoteBuilder={() => setActiveTab('create-quote')}
-        onNavigateToCatalog={(tab) => setActiveTab(tab as B2BTabType)}
-      />
+      {/* Global Left-Side B2B Cart Drawer - Strictly lazy loaded when opened */}
+      {isQuoteDrawerOpen && (
+        <QuoteBuilderDrawer
+          onBookQuote={(booking: Booking) => setConfirmedBooking(booking)}
+          onNavigateToQuoteBuilder={() => setActiveTab('create-quote')}
+          onNavigateToCatalog={(tab) => setActiveTab(tab as B2BTabType)}
+        />
+      )}
       </Suspense>
+      </GlobalErrorBoundary>
       </div>
     </div>
   );

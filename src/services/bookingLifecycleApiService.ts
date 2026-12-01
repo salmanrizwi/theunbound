@@ -11,6 +11,7 @@ import {
   BookingDeletionDependencyReport,
   resolveBookingLifecyclePermissions
 } from './bookingStatusEngine';
+import { fetchWithTimeout } from '../utils/networkTimeout';
 
 async function getBearerToken(): Promise<string | null> {
   try {
@@ -82,7 +83,7 @@ export async function updateBookingStatusViaApiAsync(params: {
     const token = await getBearerToken();
     if (token) {
       try {
-        const res = await fetch(
+        const res = await fetchWithTimeout(
           `/api/admin/bookings/${encodeURIComponent(bookingId)}/status`,
           {
             method: 'POST',
@@ -98,7 +99,8 @@ export async function updateBookingStatusViaApiAsync(params: {
               relatedReference: params.relatedReference,
               idempotencyKey,
               expectedStatusVersion: params.expectedStatusVersion
-            })
+            }),
+            timeoutMs: 10000
           }
         );
         const json = await res.json().catch(() => ({}));
@@ -175,7 +177,7 @@ export async function releaseBookingStatusOverrideViaApiAsync(params: {
     const token = await getBearerToken();
     if (token) {
       try {
-        const res = await fetch(
+        const res = await fetchWithTimeout(
           `/api/admin/bookings/${encodeURIComponent(bookingId)}/release-override`,
           {
             method: 'POST',
@@ -187,7 +189,8 @@ export async function releaseBookingStatusOverrideViaApiAsync(params: {
               reason: params.reason,
               idempotencyKey,
               expectedStatusVersion: params.expectedStatusVersion
-            })
+            }),
+            timeoutMs: 10000
           }
         );
         const json = await res.json().catch(() => ({}));
@@ -240,7 +243,7 @@ export async function archiveBookingViaApiAsync(params: {
     const token = await getBearerToken();
     if (token) {
       try {
-        const res = await fetch(
+        const res = await fetchWithTimeout(
           `/api/admin/bookings/${encodeURIComponent(bookingId)}/archive`,
           {
             method: 'POST',
@@ -248,7 +251,8 @@ export async function archiveBookingViaApiAsync(params: {
               'Content-Type': 'application/json',
               Authorization: `Bearer ${token}`
             },
-            body: JSON.stringify({ reason })
+            body: JSON.stringify({ reason }),
+            timeoutMs: 10000
           }
         );
         const json = await res.json().catch(() => ({}));
@@ -284,7 +288,7 @@ export async function restoreArchivedBookingViaApiAsync(params: {
     const token = await getBearerToken();
     if (token) {
       try {
-        const res = await fetch(
+        const res = await fetchWithTimeout(
           `/api/admin/bookings/${encodeURIComponent(bookingId)}/restore`,
           {
             method: 'POST',
@@ -292,7 +296,8 @@ export async function restoreArchivedBookingViaApiAsync(params: {
               'Content-Type': 'application/json',
               Authorization: `Bearer ${token}`
             },
-            body: JSON.stringify({ reason })
+            body: JSON.stringify({ reason }),
+            timeoutMs: 10000
           }
         );
         const json = await res.json().catch(() => ({}));
@@ -326,10 +331,11 @@ export async function checkBookingDeletionDependenciesViaApiAsync(params: {
   const token = await getBearerToken();
   if (token) {
     try {
-      const res = await fetch(
+      const res = await fetchWithTimeout(
         `/api/admin/bookings/${encodeURIComponent(bookingId)}/dependencies`,
         {
-          headers: { Authorization: `Bearer ${token}` }
+          headers: { Authorization: `Bearer ${token}` },
+          timeoutMs: 8000
         }
       );
       const json = await res.json().catch(() => ({}));
@@ -379,7 +385,7 @@ export async function deleteBookingViaApiAsync(params: {
     const token = await getBearerToken();
     if (token) {
       try {
-        const res = await fetch(
+        const res = await fetchWithTimeout(
           `/api/admin/bookings/${encodeURIComponent(bookingId)}/delete`,
           {
             method: 'POST',
@@ -391,7 +397,8 @@ export async function deleteBookingViaApiAsync(params: {
               reason,
               deletionType,
               confirmPermanentDelete: Boolean(params.confirmPermanentDelete)
-            })
+            }),
+            timeoutMs: 12000
           }
         );
         const json = await res.json().catch(() => ({}));
@@ -444,7 +451,7 @@ export async function restoreDeletedBookingViaApiAsync(params: {
     const token = await getBearerToken();
     if (token) {
       try {
-        const res = await fetch(
+        const res = await fetchWithTimeout(
           `/api/admin/bookings/${encodeURIComponent(bookingId)}/restore-deleted`,
           {
             method: 'POST',
@@ -452,7 +459,8 @@ export async function restoreDeletedBookingViaApiAsync(params: {
               'Content-Type': 'application/json',
               Authorization: `Bearer ${token}`
             },
-            body: JSON.stringify({ reason })
+            body: JSON.stringify({ reason }),
+            timeoutMs: 10000
           }
         );
         const json = await res.json().catch(() => ({}));
@@ -486,10 +494,11 @@ export async function fetchBookingStatusHistoryViaApiAsync(params: {
   const token = await getBearerToken();
   if (token) {
     try {
-      const res = await fetch(
+      const res = await fetchWithTimeout(
         `/api/admin/bookings/${encodeURIComponent(bookingId)}/status-history`,
         {
-          headers: { Authorization: `Bearer ${token}` }
+          headers: { Authorization: `Bearer ${token}` },
+          timeoutMs: 8000
         }
       );
       const json = await res.json().catch(() => ({}));

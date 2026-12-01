@@ -4,6 +4,7 @@ import {
   BookingItem,
   ConsolidatedAllocationDocument,
   ConsolidatedPriceAllocationMethod,
+  CurrencyCode,
   Hotel,
   Product,
   Supplier,
@@ -21,9 +22,12 @@ import {
 } from '../../services/bookingOperationsSyncService';
 import {
   distributeConsolidatedCommercialPrice,
+  groupItemsByItineraryDay,
   validateConsolidatedCurrency,
   validateSupplierEligibilityForItems,
-  roundCurrency
+  roundCurrency,
+  roundCurrencyForCode,
+  sortItemsByQuotationSequence
 } from '../../services/supplierAllocationEngine';
 import {
   X,
@@ -45,8 +49,13 @@ import {
   Plus,
   ExternalLink,
   Car,
-  Info
+  Info,
+  RefreshCw
 } from 'lucide-react';
+
+const ALLOCATION_CURRENCY_OPTIONS: CurrencyCode[] = [
+  'USD', 'INR', 'JPY', 'EUR', 'GBP', 'THB', 'SGD', 'AED', 'AUD'
+];
 
 async function getFirebaseBearerToken(): Promise<string | null> {
   try {
@@ -63,11 +72,13 @@ interface ConsolidatedSupplierAllocationModalProps {
   mode: 'CREATE' | 'DETAIL';
   booking: Booking;
   selectedItemIds?: string[];
+  initialCurrency?: CurrencyCode;
   existingAllocation?: SupplierAllocationRecord | null;
   currentUser: User | null;
   onClose: () => void;
   onSuccess: () => void;
   onRemoveSelectedItem?: (itemId: string) => void;
+  onGenerateBookingOrder?: (allocation: SupplierAllocationRecord) => void;
 }
 
 const PARENT_STATUS_OPTIONS: Array<{ value: SupplierAllocationRecord['status']; label: string }> = [
@@ -83,11 +94,13 @@ export const ConsolidatedSupplierAllocationModal: React.FC<ConsolidatedSupplierA
   mode,
   booking,
   selectedItemIds = [],
+  initialCurrency,
   existingAllocation = null,
   currentUser,
   onClose,
   onSuccess,
-  onRemoveSelectedItem
+  onRemoveSelectedItem,
+  onGenerateBookingOrder
 }) => {
   const db = AppDatabase.getInstance();
 
@@ -114,9 +127,11 @@ export const ConsolidatedSupplierAllocationModal: React.FC<ConsolidatedSupplierA
     return selectedItemIds;
   }, [mode, existingAllocation, selectedItemIds]);
 
+  // Strictly enforce exact original quotation sequence regardless of checkbox click order
   const targetRawItems: BookingItem[] = useMemo(() => {
     const idSet = new Set(targetItemIds);
-    return (booking.items || []).filter(it => idSet.has(it.id));
+    const matched = (booking.items || []).filter(it => idSet.has(it.id));
+    return sortItemsByQuotationSequence(matched);
   }, [booking.items, targetItemIds]);
 
   const hydratedItems: HydratedBookingServiceItem[] = useMemo(() => {
@@ -131,6 +146,20 @@ export const ConsolidatedSupplierAllocationModal: React.FC<ConsolidatedSupplierA
   }, [targetRawItems, booking, productMap, hotelMap]);
 
   // CREATE MODE STATE
+  const defaultCreateCurrency = useMemo<CurrencyCode>(() => {
+    if (initialCurrency) return initialCurrency;
+    const detected = Array.from(
+      new Set(
+        targetRawItems.map(
+          it => (it.originalNetCurrency || it.supplierCurrency || it.currency || booking.currency || 'USD') as CurrencyCode
+        )
+      )
+    );
+    return detected[0] || ((booking.currency || 'USD') as CurrencyCode);
+  }, [initialCurrency, targetRawItems, booking.currency]);
+
+  const [selectedCurrency, setSelectedCurrency] = useState<CurrencyCode>(defaultCreateCurrency);
+  const [fxRetryTick, setFxRetryTick] = useState(0);
   const [supplierId, setSupplierId] = useState('');
   const [commercialPriceInput, setCommercialPriceInput] = useState('');
   const [allocationMethod, setAllocationMethod] = useState<ConsolidatedPriceAllocationMethod>('PROPORTIONAL_NET_COST');
@@ -157,7 +186,7 @@ export const ConsolidatedSupplierAllocationModal: React.FC<ConsolidatedSupplierA
   const [submitting, setSubmitting] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
-  // Sync Detail mode initial values
+  // Sync Detail / Create mode initial values
   useEffect(() => {
     if (!isOpen) return;
     setErrorMessage(null);
@@ -183,22 +212,22 @@ export const ConsolidatedSupplierAllocationModal: React.FC<ConsolidatedSupplierA
       setItemStatusDrafts(stDraft);
       setItemRefDrafts(refDraft);
     } else if (mode === 'CREATE') {
-      const initialTotalNet = hydratedItems.reduce((sum, it) => sum + (it.resolvedNetPrice || 0), 0);
-      if (!commercialPriceInput && initialTotalNet > 0) {
-        setCommercialPriceInput(String(roundCurrency(initialTotalNet)));
-      }
+      setSelectedCurrency(defaultCreateCurrency);
     }
-  }, [isOpen, mode, existingAllocation]);
+  }, [isOpen, mode, existingAllocation, defaultCreateCurrency]);
 
   const selectedSupplier = useMemo(
     () => activeSuppliers.find(s => s.id === supplierId) || null,
     [activeSuppliers, supplierId]
   );
 
-  // Currency mismatch validation
+  // Central FX currency validation (converts all selected items from immutable original currency -> selectedCurrency)
   const currencyValidation = useMemo(() => {
-    return validateConsolidatedCurrency(targetRawItems, booking, productMap, hotelMap);
-  }, [targetRawItems, booking, productMap, hotelMap]);
+    return validateConsolidatedCurrency(targetRawItems, booking, productMap, hotelMap, {
+      authorizedCommonCurrency: selectedCurrency,
+      useCentralFxEngine: true
+    });
+  }, [targetRawItems, booking, productMap, hotelMap, selectedCurrency, fxRetryTick]);
 
   // Supplier-Category eligibility validation
   const supplierEligibility = useMemo(() => {
@@ -216,7 +245,7 @@ export const ConsolidatedSupplierAllocationModal: React.FC<ConsolidatedSupplierA
     return out;
   }, [targetRawItems, manualAmounts]);
 
-  // Live distribution & margin preview (CREATE mode)
+  // Live distribution & margin preview (CREATE mode — strictly via Central FX Engine)
   const liveDistribution = useMemo(() => {
     const priceNum = Number(commercialPriceInput);
     return distributeConsolidatedCommercialPrice({
@@ -226,9 +255,29 @@ export const ConsolidatedSupplierAllocationModal: React.FC<ConsolidatedSupplierA
       hotelMap,
       consolidatedCommercialPrice: Number.isFinite(priceNum) ? priceNum : 0,
       allocationMethod,
-      manualAllocations: allocationMethod === 'MANUAL' ? parsedManualAllocations : undefined
+      manualAllocations: allocationMethod === 'MANUAL' ? parsedManualAllocations : undefined,
+      authorizedCommonCurrency: selectedCurrency,
+      useCentralFxEngine: true
     });
-  }, [targetRawItems, booking, productMap, hotelMap, commercialPriceInput, allocationMethod, parsedManualAllocations]);
+  }, [
+    targetRawItems,
+    booking,
+    productMap,
+    hotelMap,
+    commercialPriceInput,
+    allocationMethod,
+    parsedManualAllocations,
+    selectedCurrency,
+    fxRetryTick
+  ]);
+
+  // Automatically sync commercial price baseline when currency switches or modal opens in CREATE mode
+  useEffect(() => {
+    if (!isOpen || mode !== 'CREATE') return;
+    if (currencyValidation.valid && liveDistribution.totalNetCost > 0) {
+      setCommercialPriceInput(String(roundCurrencyForCode(liveDistribution.totalNetCost, selectedCurrency)));
+    }
+  }, [isOpen, mode, selectedCurrency, currencyValidation.valid, liveDistribution.totalNetCost]);
 
   const toggleExpandItem = (id: string) => {
     setExpandedItemIds(prev => ({ ...prev, [id]: !prev[id] }));
@@ -241,11 +290,13 @@ export const ConsolidatedSupplierAllocationModal: React.FC<ConsolidatedSupplierA
       productMap,
       hotelMap,
       consolidatedCommercialPrice: Number(commercialPriceInput) || 0,
-      allocationMethod: 'PROPORTIONAL_NET_COST'
+      allocationMethod: 'PROPORTIONAL_NET_COST',
+      authorizedCommonCurrency: selectedCurrency,
+      useCentralFxEngine: true
     });
     const next: Record<string, string> = {};
     prop.itemAllocations.forEach(a => {
-      next[a.serviceItemId] = a.allocatedCommercialPrice.toFixed(2);
+      next[a.serviceItemId] = String(roundCurrencyForCode(a.allocatedCommercialPrice, selectedCurrency));
     });
     setManualAmounts(next);
   };
@@ -300,6 +351,7 @@ export const ConsolidatedSupplierAllocationModal: React.FC<ConsolidatedSupplierA
         consolidatedCommercialPrice: liveDistribution.consolidatedCommercialPrice,
         allocationMethod,
         manualAllocations: allocationMethod === 'MANUAL' ? parsedManualAllocations : undefined,
+        authorizedCommonCurrency: selectedCurrency,
         status: parentStatus,
         confirmationRef: confirmationRef.trim() || undefined,
         internalNotes: internalNotes.trim() || undefined,
@@ -310,13 +362,15 @@ export const ConsolidatedSupplierAllocationModal: React.FC<ConsolidatedSupplierA
 
       const token = await getFirebaseBearerToken();
       if (token) {
-        const res = await fetch('/api/admin/supplier-allocations/consolidated', {
+        const { fetchWithTimeout } = await import('../../utils/networkTimeout');
+        const res = await fetchWithTimeout('/api/admin/supplier-allocations/consolidated', {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
             Authorization: `Bearer ${token}`
           },
-          body: JSON.stringify(payload)
+          body: JSON.stringify(payload),
+          timeoutMs: 12000
         });
         const data = await res.json().catch(() => ({}));
         if (res.ok && data.success && data.allocation) {
@@ -349,6 +403,7 @@ export const ConsolidatedSupplierAllocationModal: React.FC<ConsolidatedSupplierA
           consolidatedCommercialPrice: liveDistribution.consolidatedCommercialPrice,
           allocationMethod,
           manualAllocations: allocationMethod === 'MANUAL' ? parsedManualAllocations : undefined,
+          authorizedCommonCurrency: selectedCurrency,
           status: parentStatus,
           confirmationRef: confirmationRef.trim() || undefined,
           internalNotes: internalNotes.trim() || undefined,
@@ -396,13 +451,15 @@ export const ConsolidatedSupplierAllocationModal: React.FC<ConsolidatedSupplierA
     try {
       const token = await getFirebaseBearerToken();
       if (token) {
-        const res = await fetch(`/api/admin/supplier-allocations/${encodeURIComponent(existingAllocation.id)}`, {
+        const { fetchWithTimeout } = await import('../../utils/networkTimeout');
+        const res = await fetchWithTimeout(`/api/admin/supplier-allocations/${encodeURIComponent(existingAllocation.id)}`, {
           method: 'PATCH',
           headers: {
             'Content-Type': 'application/json',
             Authorization: `Bearer ${token}`
           },
-          body: JSON.stringify(payload)
+          body: JSON.stringify(payload),
+          timeoutMs: 10000
         });
         const data = await res.json().catch(() => ({}));
         if (res.ok && data.success && data.allocation) {
@@ -444,7 +501,8 @@ export const ConsolidatedSupplierAllocationModal: React.FC<ConsolidatedSupplierA
     try {
       const token = await getFirebaseBearerToken();
       if (token) {
-        const res = await fetch(`/api/admin/supplier-allocations/${encodeURIComponent(existingAllocation.id)}`, {
+        const { fetchWithTimeout } = await import('../../utils/networkTimeout');
+        const res = await fetchWithTimeout(`/api/admin/supplier-allocations/${encodeURIComponent(existingAllocation.id)}`, {
           method: 'PATCH',
           headers: {
             'Content-Type': 'application/json',
@@ -454,7 +512,8 @@ export const ConsolidatedSupplierAllocationModal: React.FC<ConsolidatedSupplierA
             expectedVersion: existingAllocation.version || 1,
             status: 'CANCELLED',
             note: cancelReason.trim() || 'Consolidated supplier allocation cancelled by Admin.'
-          })
+          }),
+          timeoutMs: 10000
         });
         const data = await res.json().catch(() => ({}));
         if (res.ok && data.success && data.allocation) {
@@ -585,6 +644,40 @@ export const ConsolidatedSupplierAllocationModal: React.FC<ConsolidatedSupplierA
                 </strong>
               </div>
             </div>
+            {(() => {
+              // Strictly individual Day-wise Narratives from included service items — NEVER Journey-level fallback
+              const dayEntries: Array<{ key: string; label: string; text: string }> = [];
+              const seen = new Set<string>();
+              hydratedItems.forEach(it => {
+                const text = (it.resolvedDayNarrativeOverview || '').trim();
+                if (!text) return;
+                const key = it.resolvedDayId || (it.resolvedDayNumber ? `day-${it.resolvedDayNumber}` : it.id);
+                if (seen.has(key)) return;
+                seen.add(key);
+                dayEntries.push({
+                  key,
+                  label: it.resolvedDayNumber
+                    ? `Day ${it.resolvedDayNumber}${it.resolvedDayTheme ? ` — ${it.resolvedDayTheme}` : ''} Narrative & Overview`
+                    : `${it.productName} — Narrative & Overview`,
+                  text
+                });
+              });
+              if (dayEntries.length === 0) return null;
+              return (
+                <div className="space-y-2">
+                  {dayEntries.map(entry => (
+                    <div key={entry.key} className="p-3 rounded-xl bg-white border border-teal-200/80 space-y-1">
+                      <span className="text-[9px] font-black uppercase tracking-wider text-[#008f77] block">
+                        {entry.label}
+                      </span>
+                      <div className="text-[11px] text-slate-700 leading-relaxed whitespace-pre-line">
+                        {entry.text}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              );
+            })()}
           </div>
 
           {/* 2. SUPPLIER SELECTION & ELIGIBILITY VALIDATION */}
@@ -708,14 +801,24 @@ export const ConsolidatedSupplierAllocationModal: React.FC<ConsolidatedSupplierA
               </div>
             )}
 
-            {/* Currency Mismatch Blocker */}
+            {/* Currency / FX Blocker with Retry */}
             {mode === 'CREATE' && !currencyValidation.valid && (
-              <div className="p-3.5 rounded-2xl bg-amber-50 border border-amber-300 space-y-1">
-                <div className="text-[11px] font-black text-amber-900 flex items-center gap-1.5">
-                  <AlertTriangle className="w-4 h-4 text-amber-600" />
-                  Currency Mismatch Detected ({currencyValidation.detectedCurrencies.join(', ')})
+              <div className="p-3.5 rounded-2xl bg-amber-50 border border-amber-300 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                <div className="space-y-1">
+                  <div className="text-[11px] font-black text-amber-900 flex items-center gap-1.5">
+                    <AlertTriangle className="w-4 h-4 text-amber-600" />
+                    FX Conversion / Currency Validation Blocked ({currencyValidation.detectedCurrencies.join(', ')} → {selectedCurrency})
+                  </div>
+                  <p className="text-[11px] text-amber-800">{currencyValidation.error}</p>
                 </div>
-                <p className="text-[11px] text-amber-800">{currencyValidation.error}</p>
+                <button
+                  type="button"
+                  onClick={() => setFxRetryTick(t => t + 1)}
+                  className="px-3 py-1.5 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-[11px] font-bold flex items-center gap-1 shrink-0 cursor-pointer"
+                >
+                  <RefreshCw className="w-3 h-3" />
+                  <span>Retry FX</span>
+                </button>
               </div>
             )}
           </div>
@@ -727,9 +830,26 @@ export const ConsolidatedSupplierAllocationModal: React.FC<ConsolidatedSupplierA
                 <DollarSign className="w-4 h-4 text-[#008f77]" />
                 Consolidated Commercial Pricing &amp; Internal Margin Breakdown
               </h4>
-              <span className="text-[10px] font-bold px-2.5 py-0.5 rounded-full bg-slate-100 text-slate-600 border border-slate-200">
-                Internal Admin / Finance View Only • Never Shown to Agents or Customers
-              </span>
+              <div className="flex items-center gap-2 flex-wrap">
+                {mode === 'CREATE' && (
+                  <label className="flex items-center gap-1.5 text-[10px] font-black uppercase text-slate-600">
+                    <span>Allocation Currency:</span>
+                    <select
+                      aria-label="Consolidated Allocation Currency"
+                      value={selectedCurrency}
+                      onChange={e => setSelectedCurrency(e.target.value as CurrencyCode)}
+                      className="px-2.5 py-1 rounded-lg bg-teal-50 border border-teal-200 text-xs font-mono font-black text-teal-900 cursor-pointer"
+                    >
+                      {ALLOCATION_CURRENCY_OPTIONS.map(c => (
+                        <option key={c} value={c}>{c}</option>
+                      ))}
+                    </select>
+                  </label>
+                )}
+                <span className="text-[10px] font-bold px-2.5 py-0.5 rounded-full bg-slate-100 text-slate-600 border border-slate-200">
+                  Internal Admin / Finance View Only • Central FX Engine
+                </span>
+              </div>
             </div>
 
             {/* KPI Summary Strip */}
@@ -862,25 +982,56 @@ export const ConsolidatedSupplierAllocationModal: React.FC<ConsolidatedSupplierA
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
-                  {hydratedItems.map(hItem => {
-                    const distRow =
-                      mode === 'DETAIL' && existingAllocation
-                        ? existingAllocation.itemAllocations?.find(a => a.serviceItemId === hItem.id)
-                        : liveDistribution.itemAllocations.find(a => a.serviceItemId === hItem.id);
-                    const isExpanded = Boolean(expandedItemIds[hItem.id]);
+                  {groupItemsByItineraryDay(hydratedItems, booking.itineraryDays).map(group => (
+                    <React.Fragment key={group.groupKey}>
+                      <tr className={group.isUnassigned ? 'bg-amber-50/90 border-y border-amber-200' : 'bg-teal-50/60 border-y border-teal-200/80'}>
+                        <td colSpan={mode === 'DETAIL' || (mode === 'CREATE' && onRemoveSelectedItem) ? 7 : 6} className="py-2 px-3">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="flex items-center gap-2 flex-wrap">
+                              <span
+                                className={`px-2 py-0.5 rounded font-black text-[10px] uppercase tracking-wider ${
+                                  group.isUnassigned ? 'bg-amber-700 text-white' : 'bg-slate-900 text-white'
+                                }`}
+                              >
+                                {group.label}
+                              </span>
+                              {group.date && <span className="text-[11px] font-bold text-slate-700">{group.date}</span>}
+                              {group.hubName && <span className="text-[11px] text-slate-600">• {group.hubName}</span>}
+                              {group.theme && <span className="text-[10px] font-bold text-teal-800">{group.theme}</span>}
+                            </div>
+                            <span className="text-[10px] font-bold text-slate-500">
+                              {group.items.length} Service{group.items.length === 1 ? '' : 's'}
+                            </span>
+                          </div>
+                        </td>
+                      </tr>
+                      {group.items.map((hItem, withinIdx) => {
+                        const distRow =
+                          mode === 'DETAIL' && existingAllocation
+                            ? existingAllocation.itemAllocations?.find(a => a.serviceItemId === hItem.id)
+                            : liveDistribution.itemAllocations.find(a => a.serviceItemId === hItem.id);
+                        const isExpanded = Boolean(expandedItemIds[hItem.id]);
 
-                    return (
-                      <React.Fragment key={hItem.id}>
-                        <tr className="hover:bg-slate-50/70">
-                          <td className="py-3 px-3 align-top">
-                            <div className="space-y-1">
-                              <div className="flex items-center gap-1.5 flex-wrap">
-                                <span className="px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 text-[9px] font-bold uppercase border border-slate-200">
-                                  {hItem.resolvedCategoryLabel}
-                                </span>
-                                <span className="text-[10px] font-mono text-slate-400">{hItem.id}</span>
-                              </div>
-                              <div className="font-bold text-slate-900">{hItem.productName}</div>
+                        return (
+                          <React.Fragment key={hItem.id}>
+                            <tr className="hover:bg-slate-50/70">
+                              <td className="py-3 px-3 align-top">
+                                <div className="space-y-1">
+                                  <div className="flex items-center gap-1.5 flex-wrap">
+                                    <span className="px-1.5 py-0.5 rounded bg-slate-900 text-white font-mono text-[9px] font-bold">
+                                      {hItem.resolvedDayItemSequence ?? withinIdx + 1}.
+                                    </span>
+                                    {hItem.resolvedDayNumber !== undefined && (
+                                      <span className="px-1.5 py-0.5 rounded bg-teal-50 text-teal-800 text-[9px] font-black uppercase border border-teal-200">
+                                        Day {hItem.resolvedDayNumber}
+                                      </span>
+                                    )}
+                                    <span className="px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 text-[9px] font-bold uppercase border border-slate-200">
+                                      {hItem.resolvedCategoryLabel}
+                                    </span>
+                                    <span className="text-[10px] font-mono text-slate-400">{hItem.id}</span>
+                                  </div>
+                                  <div className="font-bold text-slate-900">{hItem.productName}</div>
                               <button
                                 type="button"
                                 onClick={() => toggleExpandItem(hItem.id)}
@@ -901,7 +1052,19 @@ export const ConsolidatedSupplierAllocationModal: React.FC<ConsolidatedSupplierA
                           </td>
 
                           <td className="py-3 px-3 align-top text-right font-mono font-bold text-slate-800 whitespace-nowrap">
-                            {formatCurrency(distRow?.netCost ?? hItem.resolvedNetPrice, displayCurrency)}
+                            {!currencyValidation.valid && mode === 'CREATE' ? (
+                              <span className="text-[10px] font-sans text-amber-700">FX Unavailable</span>
+                            ) : (
+                              <>
+                                <div>{formatCurrency(distRow?.netCost ?? hItem.resolvedNetPrice, displayCurrency)}</div>
+                                {distRow?.originalNetCurrency && distRow.originalNetCurrency !== displayCurrency && (
+                                  <div className="text-[9px] font-normal text-slate-400">
+                                    Orig: {formatCurrency(distRow.originalNetCost ?? hItem.resolvedNetPrice, distRow.originalNetCurrency)}
+                                    {distRow.appliedFxRate ? ` @ ${distRow.appliedFxRate}` : ''}
+                                  </div>
+                                )}
+                              </>
+                            )}
                           </td>
 
                           <td className="py-3 px-3 align-top text-right font-mono whitespace-nowrap">
@@ -1022,24 +1185,40 @@ export const ConsolidatedSupplierAllocationModal: React.FC<ConsolidatedSupplierA
                                 </div>
                               </div>
 
-                              {(hItem.resolvedDescription || hItem.resolvedNarrative || hItem.resolvedOverview) && (
-                                <div className="mt-3 grid grid-cols-1 md:grid-cols-3 gap-3 text-[11px]">
-                                  {hItem.resolvedDescription && (
-                                    <div className="p-2.5 rounded-xl bg-white border border-slate-200">
-                                      <div className="text-[9px] font-black uppercase text-[#008f77] mb-1">Description</div>
-                                      <div className="text-slate-700 whitespace-pre-line">{hItem.resolvedDescription}</div>
+                              {(hItem.resolvedDayNarrativeOverview || hItem.resolvedDescription || hItem.resolvedNarrative || hItem.resolvedOverview) && (
+                                <div className="mt-3 space-y-2 text-[11px]">
+                                  {hItem.resolvedDayNarrativeOverview && (
+                                    <div className="p-2.5 rounded-xl bg-teal-50/50 border border-teal-200">
+                                      <div className="text-[9px] font-black uppercase text-[#008f77] mb-1">
+                                        {hItem.resolvedDayNumber
+                                          ? `Day ${hItem.resolvedDayNumber}${hItem.resolvedDayTheme ? ` — ${hItem.resolvedDayTheme}` : ''} Narrative & Overview`
+                                          : 'Day-wise Narrative & Overview'}
+                                      </div>
+                                      <div className="text-slate-700 whitespace-pre-line">
+                                        {hItem.resolvedDayNarrativeOverview}
+                                      </div>
                                     </div>
                                   )}
-                                  {hItem.resolvedNarrative && (
-                                    <div className="p-2.5 rounded-xl bg-white border border-slate-200">
-                                      <div className="text-[9px] font-black uppercase text-[#008f77] mb-1">Narrative</div>
-                                      <div className="text-slate-700 whitespace-pre-line">{hItem.resolvedNarrative}</div>
-                                    </div>
-                                  )}
-                                  {hItem.resolvedOverview && (
-                                    <div className="p-2.5 rounded-xl bg-white border border-slate-200">
-                                      <div className="text-[9px] font-black uppercase text-[#008f77] mb-1">Overview</div>
-                                      <div className="text-slate-700 whitespace-pre-line">{hItem.resolvedOverview}</div>
+                                  {(hItem.resolvedDescription || hItem.resolvedNarrative || hItem.resolvedOverview) && (
+                                    <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                                      {hItem.resolvedDescription && (
+                                        <div className="p-2.5 rounded-xl bg-white border border-slate-200">
+                                          <div className="text-[9px] font-black uppercase text-[#008f77] mb-1">Description</div>
+                                          <div className="text-slate-700 whitespace-pre-line">{hItem.resolvedDescription}</div>
+                                        </div>
+                                      )}
+                                      {hItem.resolvedNarrative && (
+                                        <div className="p-2.5 rounded-xl bg-white border border-slate-200">
+                                          <div className="text-[9px] font-black uppercase text-[#008f77] mb-1">Narrative</div>
+                                          <div className="text-slate-700 whitespace-pre-line">{hItem.resolvedNarrative}</div>
+                                        </div>
+                                      )}
+                                      {hItem.resolvedOverview && (
+                                        <div className="p-2.5 rounded-xl bg-white border border-slate-200">
+                                          <div className="text-[9px] font-black uppercase text-[#008f77] mb-1">Overview</div>
+                                          <div className="text-slate-700 whitespace-pre-line">{hItem.resolvedOverview}</div>
+                                        </div>
+                                      )}
                                     </div>
                                   )}
                                 </div>
@@ -1047,9 +1226,11 @@ export const ConsolidatedSupplierAllocationModal: React.FC<ConsolidatedSupplierA
                             </td>
                           </tr>
                         )}
-                      </React.Fragment>
-                    );
-                  })}
+                          </React.Fragment>
+                        );
+                      })}
+                    </React.Fragment>
+                  ))}
                 </tbody>
               </table>
             </div>
@@ -1239,32 +1420,49 @@ export const ConsolidatedSupplierAllocationModal: React.FC<ConsolidatedSupplierA
           )}
 
           {/* Footer Buttons */}
-          <div className="flex items-center justify-end gap-2.5 pt-4 border-t border-slate-200">
-            <button
-              type="button"
-              onClick={onClose}
-              className="px-4 py-2.5 rounded-xl text-xs font-bold text-slate-600 hover:bg-slate-100 cursor-pointer"
-            >
-              Close
-            </button>
-            <button
-              type="submit"
-              disabled={
-                submitting ||
-                (mode === 'CREATE' &&
-                  (!selectedSupplier ||
-                    !currencyValidation.valid ||
-                    !liveDistribution.valid ||
-                    Boolean(supplierEligibility && !supplierEligibility.eligible)))
-              }
-              className="px-5 py-2.5 rounded-xl bg-[#008f77] hover:bg-[#00705d] disabled:opacity-50 text-white text-xs font-black shadow-xs cursor-pointer"
-            >
-              {submitting
-                ? 'Saving...'
-                : mode === 'CREATE'
-                ? `Create Consolidated Allocation (${hydratedItems.length} Items)`
-                : 'Save Allocation Updates'}
-            </button>
+          <div className="flex flex-wrap items-center justify-between gap-2.5 pt-4 border-t border-slate-200">
+            <div>
+              {mode === 'DETAIL' && existingAllocation && onGenerateBookingOrder && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    onClose();
+                    onGenerateBookingOrder(existingAllocation);
+                  }}
+                  className="px-4 py-2.5 rounded-xl border border-teal-300 bg-teal-50 hover:bg-teal-100 text-teal-900 text-xs font-black flex items-center gap-1.5 cursor-pointer"
+                >
+                  <FileText className="w-3.5 h-3.5" />
+                  <span>Generate Supplier Booking Order</span>
+                </button>
+              )}
+            </div>
+            <div className="flex items-center gap-2.5">
+              <button
+                type="button"
+                onClick={onClose}
+                className="px-4 py-2.5 rounded-xl text-xs font-bold text-slate-600 hover:bg-slate-100 cursor-pointer"
+              >
+                Close
+              </button>
+              <button
+                type="submit"
+                disabled={
+                  submitting ||
+                  (mode === 'CREATE' &&
+                    (!selectedSupplier ||
+                      !currencyValidation.valid ||
+                      !liveDistribution.valid ||
+                      Boolean(supplierEligibility && !supplierEligibility.eligible)))
+                }
+                className="px-5 py-2.5 rounded-xl bg-[#008f77] hover:bg-[#00705d] disabled:opacity-50 text-white text-xs font-black shadow-xs cursor-pointer"
+              >
+                {submitting
+                  ? 'Saving...'
+                  : mode === 'CREATE'
+                  ? `Create Consolidated Allocation (${hydratedItems.length} Items)`
+                  : 'Save Allocation Updates'}
+              </button>
+            </div>
           </div>
         </form>
       </div>

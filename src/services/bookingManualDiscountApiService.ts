@@ -21,6 +21,7 @@ import {
   roundMoney
 } from './bookingManualDiscountEngine';
 import { findPromotionByCode } from './promotionEngine';
+import { fetchWithTimeout } from '../utils/networkTimeout';
 
 async function getBearerToken(): Promise<string | null> {
   try {
@@ -46,7 +47,7 @@ export async function previewBookingManualDiscountAsync(params: {
   const token = await getBearerToken();
   if (token) {
     try {
-      const res = await fetch(
+      const res = await fetchWithTimeout(
         `/api/admin/bookings/${encodeURIComponent(booking.id)}/manual-discounts/preview`,
         {
           method: 'POST',
@@ -54,7 +55,8 @@ export async function previewBookingManualDiscountAsync(params: {
             'Content-Type': 'application/json',
             Authorization: `Bearer ${token}`
           },
-          body: JSON.stringify(payload)
+          body: JSON.stringify(payload),
+          timeoutMs: 8000
         }
       );
       const json = await res.json().catch(() => ({}));
@@ -158,7 +160,7 @@ export async function applyBookingManualDiscountAsync(params: {
   const token = await getBearerToken();
   if (token) {
     try {
-      const res = await fetch(
+      const res = await fetchWithTimeout(
         `/api/admin/bookings/${encodeURIComponent(booking.id)}/manual-discounts/apply`,
         {
           method: 'POST',
@@ -166,7 +168,8 @@ export async function applyBookingManualDiscountAsync(params: {
             'Content-Type': 'application/json',
             Authorization: `Bearer ${token}`
           },
-          body: JSON.stringify(enrichedPayload)
+          body: JSON.stringify(enrichedPayload),
+          timeoutMs: 12000
         }
       );
       const json = await res.json().catch(() => ({}));
@@ -344,7 +347,7 @@ export async function reverseBookingManualDiscountAsync(params: {
   const token = await getBearerToken();
   if (token) {
     try {
-      const res = await fetch(
+      const res = await fetchWithTimeout(
         `/api/admin/bookings/${encodeURIComponent(booking.id)}/manual-discounts/${encodeURIComponent(payload.adjustmentId)}/reverse`,
         {
           method: 'POST',
@@ -356,7 +359,8 @@ export async function reverseBookingManualDiscountAsync(params: {
             reason: payload.reason,
             idempotencyKey,
             expectedSnapshotVersion: payload.expectedSnapshotVersion
-          })
+          }),
+          timeoutMs: 12000
         }
       );
       const json = await res.json().catch(() => ({}));
@@ -495,8 +499,9 @@ export async function fetchAdminManualDiscountReportAsync(params: {
       if (fromDate) qs.set('fromDate', fromDate);
       if (toDate) qs.set('toDate', toDate);
       const url = `/api/admin/manual-discounts/report${qs.toString() ? `?${qs.toString()}` : ''}`;
-      const res = await fetch(url, {
-        headers: { Authorization: `Bearer ${token}` }
+      const res = await fetchWithTimeout(url, {
+        headers: { Authorization: `Bearer ${token}` },
+        timeoutMs: 10000
       });
       const json = await res.json().catch(() => ({}));
       if (res.ok && json.report) {

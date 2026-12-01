@@ -20,7 +20,6 @@ import {
   browserPopupRedirectResolver,
   GoogleAuthProvider 
 } from 'firebase/auth';
-import { getStorage } from 'firebase/storage';
 import firebaseConfigJson from '../../firebase-applet-config.json';
 
 const metaEnv = (import.meta as unknown as { env?: Record<string, string> }).env || {};
@@ -48,22 +47,28 @@ export const FIRESTORE_DATABASE_ID = (firebaseConfigJson as any).firestoreDataba
 // Initialize Firebase App singleton
 export const app = getApps().length > 0 ? getApp() : initializeApp(firebaseConfig);
 
-// Safely initialize Firebase Storage instance if the storage service is available
+// Lazy-loaded Firebase Storage instance so @firebase/storage stays off the initial critical path
 let storageInstance: any = null;
-try {
-  storageInstance = getStorage(app);
-} catch (storageErr) {
-  console.info('[FIREBASE] Storage service initialization notice: Firebase Storage not provisioned or running in Firestore/Auth mode.');
+let storageInitPromise: Promise<any> | null = null;
+
+export async function getFirebaseStorageAsync(): Promise<any> {
+  if (storageInstance) return storageInstance;
+  if (!storageInitPromise) {
+    storageInitPromise = import('firebase/storage')
+      .then(({ getStorage }) => {
+        try {
+          storageInstance = getStorage(app);
+          return storageInstance;
+        } catch {
+          return null;
+        }
+      })
+      .catch(() => null);
+  }
+  return storageInitPromise;
 }
 
 export function getFirebaseStorage() {
-  if (!storageInstance) {
-    try {
-      storageInstance = getStorage(app);
-    } catch {
-      return null;
-    }
-  }
   return storageInstance;
 }
 
