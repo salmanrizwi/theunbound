@@ -1,4 +1,4 @@
-import React, { useState, useMemo, useEffect } from 'react';
+import React, { useState, useMemo, useEffect, useDeferredValue } from 'react';
 import { B2BPackage, CurrencyCode } from '../../types';
 import { db } from '../../services/db';
 import { useAuth } from '../../context/AuthContext';
@@ -47,6 +47,7 @@ export const B2BPackagesView: React.FC<B2BPackagesViewProps> = ({
   const canViewInternalPricing = canUserViewInternalCostBreakdown(user);
 
   const [searchQuery, setSearchQuery] = useState('');
+  const deferredSearchQuery = useDeferredValue(searchQuery);
   const [selectedDestination, setSelectedDestination] = useState<string>('ALL');
   const [selectedTripType, setSelectedTripType] = useState<string>('ALL');
   const [selectedDuration, setSelectedDuration] = useState<string>('ALL');
@@ -139,7 +140,7 @@ export const B2BPackagesView: React.FC<B2BPackagesViewProps> = ({
 
   // Filter packages safely
   const filteredPackages = useMemo(() => {
-    const q = searchQuery.trim().toLowerCase();
+    const q = deferredSearchQuery.trim().toLowerCase();
     return packages.filter(pkg => {
       const orderedHubs = resolvePackageOrderedHubs(pkg);
       const hubText = orderedHubs.map(h => h.hubName.toLowerCase()).join(' ');
@@ -174,7 +175,7 @@ export const B2BPackagesView: React.FC<B2BPackagesViewProps> = ({
 
       return matchesSearch && matchesDest && matchesType && matchesDuration;
     });
-  }, [packages, searchQuery, selectedDestination, selectedTripType, selectedDuration]);
+  }, [packages, deferredSearchQuery, selectedDestination, selectedTripType, selectedDuration]);
 
   return (
     <div className="space-y-6 px-4 sm:px-6 lg:px-8 py-6">

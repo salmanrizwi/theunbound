@@ -57,14 +57,18 @@ export const RosterProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     return {};
   });
 
+  const hasRulesMutatedRef = React.useRef(false);
+
   useEffect(() => {
     if (!allowDemo || Object.keys(rosterRules).length > 0) return;
     void import('../data/initialRoster').then(m => {
+      hasRulesMutatedRef.current = true;
       setRosterRules(prev => (Object.keys(prev).length === 0 ? m.INITIAL_PRODUCT_ROSTER_RULES : prev));
     });
   }, [allowDemo]);
 
   useEffect(() => {
+    if (!hasRulesMutatedRef.current && Object.keys(rosterRules).length === 0) return;
     try {
       if (typeof window !== 'undefined') {
         localStorage.setItem('unbound_roster_rules', JSON.stringify(rosterRules));
@@ -86,7 +90,7 @@ export const RosterProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     return DAY_NAMES[d.getDay()];
   };
 
-  const getRuleForProduct = (productId: string): ProductRosterRule => {
+  const getRuleForProduct = React.useCallback((productId: string): ProductRosterRule => {
     const existing = rosterRules[productId];
     if (existing) {
       return {
@@ -104,7 +108,7 @@ export const RosterProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       blackoutDates: [],
       dateOverrides: {}
     };
-  };
+  }, [rosterRules]);
 
   const checkDateAvailability = (
     productId: string, 
@@ -280,7 +284,8 @@ export const RosterProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     return map;
   };
 
-  const toggleBlackoutDate = (productId: string, dateStr: string, reason?: string) => {
+  const toggleBlackoutDate = React.useCallback((productId: string, dateStr: string, reason?: string) => {
+    hasRulesMutatedRef.current = true;
     setRosterRules(prev => {
       const rule = prev[productId] || {
         productId,
@@ -315,9 +320,10 @@ export const RosterProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         }
       };
     });
-  };
+  }, []);
 
-  const setDateOverride = (productId: string, override: ProductRosterDateOverride) => {
+  const setDateOverride = React.useCallback((productId: string, override: ProductRosterDateOverride) => {
+    hasRulesMutatedRef.current = true;
     setRosterRules(prev => {
       const rule = prev[productId] || {
         productId,
@@ -348,9 +354,10 @@ export const RosterProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         }
       };
     });
-  };
+  }, []);
 
-  const removeDateOverride = (productId: string, dateStr: string) => {
+  const removeDateOverride = React.useCallback((productId: string, dateStr: string) => {
+    hasRulesMutatedRef.current = true;
     setRosterRules(prev => {
       const rule = prev[productId];
       if (!rule) return prev;
@@ -367,9 +374,9 @@ export const RosterProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         }
       };
     });
-  };
+  }, []);
 
-  const assignResource = (productId: string, dateStr: string, resourceId: string) => {
+  const assignResource = React.useCallback((productId: string, dateStr: string, resourceId: string) => {
     const resource = resources.find(r => r.id === resourceId);
     if (!resource) return;
 
@@ -380,9 +387,10 @@ export const RosterProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       assignedResourceName: `${resource.name} (${resource.role})`,
       notes: `Assigned DMC ${(resource.role || '').toLowerCase()}`
     });
-  };
+  }, [resources, setDateOverride]);
 
-  const setOperatingDays = (productId: string, days: string[]) => {
+  const setOperatingDays = React.useCallback((productId: string, days: string[]) => {
+    hasRulesMutatedRef.current = true;
     setRosterRules(prev => {
       const rule = prev[productId] || {
         productId,
@@ -400,30 +408,30 @@ export const RosterProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         }
       };
     });
-  };
+  }, []);
 
-  const addResource = (resourceData: Omit<RosterResource, 'id'>) => {
+  const addResource = React.useCallback((resourceData: Omit<RosterResource, 'id'>) => {
     const newRes: RosterResource = {
       ...resourceData,
       id: `res-${Date.now()}`
     };
     db.saveResource(newRes, null);
     setResources(db.getResources());
-  };
+  }, [db]);
 
-  const updateResource = (id: string, resourceData: Partial<RosterResource>) => {
+  const updateResource = React.useCallback((id: string, resourceData: Partial<RosterResource>) => {
     const current = db.getResourceById(id);
     if (current) {
       const updated: RosterResource = { ...current, ...resourceData };
       db.saveResource(updated, null);
       setResources(db.getResources());
     }
-  };
+  }, [db]);
 
-  const deleteResource = (id: string) => {
+  const deleteResource = React.useCallback((id: string) => {
     db.deleteResource(id, null);
     setResources(db.getResources());
-  };
+  }, [db]);
 
   const resetRosterToDefaults = React.useCallback(() => {
     if (allowDemo) {
@@ -458,7 +466,19 @@ export const RosterProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     getNextAvailableDate,
     getMonthlyAvailabilityMap,
     resetRosterToDefaults
-  }), [resources, rosterRules, resetRosterToDefaults]);
+  }), [
+    resources,
+    rosterRules,
+    toggleBlackoutDate,
+    setDateOverride,
+    removeDateOverride,
+    assignResource,
+    setOperatingDays,
+    addResource,
+    updateResource,
+    deleteResource,
+    resetRosterToDefaults
+  ]);
 
   return (
     <RosterContext.Provider value={contextValue}>

@@ -10,7 +10,7 @@ import {
 } from '../types';
 import { AppDatabase } from './db';
 import { matchesDestination, matchesHub } from './destinationRelevanceService';
-import { evaluateInventoryValidity } from './pricingEngine';
+import { evaluateInventoryValidity } from './inventoryValidityCore';
 import {
   InventoryValidityEvaluation,
   DestinationRegionItem,

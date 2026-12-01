@@ -1,5 +1,5 @@
 import { Product, Hotel, Destination, CityHub } from '../types';
-import { evaluateInventoryValidity } from './pricingEngine';
+import { evaluateInventoryValidity } from './inventoryValidityCore';
 import { AppDatabase } from './db';
 import {
   buildDestinationVisibilityIndex,

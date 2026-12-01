@@ -9,7 +9,7 @@ import {
 } from '../services/authService';
 import { resolvePostLoginDestination, navigateTo, clearIntendedPath } from '../services/portalRouter';
 import { clearAllUidCartCachesFromDevice } from '../services/userCartCore';
-import { clearPricingEngineCache } from '../services/pricingEngine';
+import { clearPricingEngineCache } from '../services/pricingCacheInvalidator';
 import { clearHotelStayPriceCache } from '../utils/hotelHelpers';
 import { pricingCache } from '../services/pricingCache';
 

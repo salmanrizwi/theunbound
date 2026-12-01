@@ -205,8 +205,8 @@ export function createCompressionMiddleware() {
     }
 
     const acceptEncoding = String(req.headers['accept-encoding'] || '').toLowerCase();
-    const useBrotli = acceptEncoding.includes('br') && typeof zlib.brotliCompressSync === 'function';
-    const useGzip = !useBrotli && acceptEncoding.includes('gzip');
+    const useBrotli = acceptEncoding.includes('br') && typeof zlib.brotliCompress === 'function';
+    const useGzip = !useBrotli && acceptEncoding.includes('gzip') && typeof zlib.gzip === 'function';
 
     if (!useBrotli && !useGzip) {
       next();
@@ -218,6 +218,7 @@ export function createCompressionMiddleware() {
     const origEnd = res.end.bind(res);
     const chunks: Buffer[] = [];
     let bypassed = false;
+    let compressing = false;
 
     const shouldCompress = (): boolean => {
       if (res.getHeader('Content-Encoding')) return false;
@@ -229,11 +230,15 @@ export function createCompressionMiddleware() {
     };
 
     (res as any).write = (chunk: any, enc?: any, cb?: any): boolean => {
-      if (bypassed) {
+      if (bypassed || compressing) {
         return origWrite(chunk, enc, cb);
       }
       if (chunk !== undefined && chunk !== null) {
-        chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), typeof enc === 'string' ? (enc as BufferEncoding) : 'utf8'));
+        chunks.push(
+          Buffer.isBuffer(chunk)
+            ? chunk
+            : Buffer.from(String(chunk), typeof enc === 'string' ? (enc as BufferEncoding) : 'utf8')
+        );
       }
       if (typeof enc === 'function') enc();
       else if (typeof cb === 'function') cb();
@@ -241,7 +246,7 @@ export function createCompressionMiddleware() {
     };
 
     (res as any).end = (chunk?: any, enc?: any, cb?: any): Response => {
-      if (bypassed) {
+      if (bypassed || compressing) {
         return origEnd(chunk, enc, cb);
       }
       if (typeof chunk === 'function') {
@@ -253,7 +258,11 @@ export function createCompressionMiddleware() {
       }
 
       if (chunk !== undefined && chunk !== null) {
-        chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), typeof enc === 'string' ? (enc as BufferEncoding) : 'utf8'));
+        chunks.push(
+          Buffer.isBuffer(chunk)
+            ? chunk
+            : Buffer.from(String(chunk), typeof enc === 'string' ? (enc as BufferEncoding) : 'utf8')
+        );
       }
 
       const body = chunks.length === 1 ? chunks[0] : Buffer.concat(chunks);
@@ -263,16 +272,11 @@ export function createCompressionMiddleware() {
         return origEnd(body, cb);
       }
 
-      try {
-        const compressed = useBrotli
-          ? zlib.brotliCompressSync(body, {
-              params: {
-                [zlib.constants.BROTLI_PARAM_QUALITY]: 4
-              }
-            })
-          : zlib.gzipSync(body, { level: 6 });
-
-        if (compressed.length < body.length) {
+      compressing = true;
+      const onCompressed = (err: Error | null, compressed?: Buffer) => {
+        if (res.writableEnded || res.destroyed) return;
+        bypassed = true;
+        if (!err && compressed && compressed.length < body.length && !res.headersSent) {
           res.removeHeader('Content-Length');
           res.setHeader('Content-Encoding', encoding);
           const existingVary = String(res.getHeader('Vary') || '');
@@ -281,15 +285,32 @@ export function createCompressionMiddleware() {
           }
           res.setHeader('Content-Length', String(compressed.length));
           serverPerformanceTelemetry.recordCompression(body.length, compressed.length);
-          bypassed = true;
-          return origEnd(compressed, cb);
+          origEnd(compressed, cb);
+          return;
+        }
+        origEnd(body, cb);
+      };
+
+      try {
+        if (useBrotli) {
+          zlib.brotliCompress(
+            body,
+            {
+              params: {
+                [zlib.constants.BROTLI_PARAM_QUALITY]: 4
+              }
+            },
+            onCompressed
+          );
+        } else {
+          zlib.gzip(body, { level: 6 }, onCompressed);
         }
       } catch {
-        // Fall back safely to uncompressed response
+        bypassed = true;
+        return origEnd(body, cb);
       }
 
-      bypassed = true;
-      return origEnd(body, cb);
+      return res;
     };
 
     next();
@@ -387,6 +408,18 @@ const AUTHORIZED_ADMIN_EMAILS = new Set([
   'marcus@theunbound.in'
 ]);
 
+const ADMIN_ROLE_CACHE_TTL_MS = 30_000;
+const MAX_ADMIN_ROLE_CACHE_ENTRIES = 500;
+const verifiedAdminRoleCache = new Map<string, { allowed: boolean; expiresAt: number }>();
+
+export function invalidateAdminRoleCache(uid?: string): void {
+  if (uid) {
+    verifiedAdminRoleCache.delete(uid);
+  } else {
+    verifiedAdminRoleCache.clear();
+  }
+}
+
 export async function verifyAdminBearerToken(req: Request): Promise<{ ok: true } | { ok: false; status: number; error: string }> {
   const bearer = extractBearerToken(req);
   if (!bearer.ok) {
@@ -405,6 +438,17 @@ export async function verifyAdminBearerToken(req: Request): Promise<{ ok: true }
       return { ok: true };
     }
 
+    const now = Date.now();
+    const cached = verifiedAdminRoleCache.get(uid);
+    if (cached && cached.expiresAt > now) {
+      serverPerformanceTelemetry.recordCacheHit('adminRoleLookup');
+      if (cached.allowed) {
+        return { ok: true };
+      }
+      return { ok: false, status: 403, error: 'Administrator access required.' };
+    }
+    serverPerformanceTelemetry.recordCacheMiss('adminRoleLookup');
+
     // Verify internal staff/admin role from Firestore user record
     const userDocUrl = `${getServerFirestoreBaseUrl()}/users/${encodeURIComponent(uid)}`;
     const userRes = await fetch(userDocUrl, {
@@ -414,7 +458,13 @@ export async function verifyAdminBearerToken(req: Request): Promise<{ ok: true }
     if (userRes.ok) {
       const userJson: any = await userRes.json();
       const roleVal = String(userJson?.fields?.role?.stringValue || '').toUpperCase();
-      if (roleVal === 'ADMIN' || roleVal === 'SUPER_ADMIN' || roleVal === 'TEAM_MEMBER' || roleVal === 'DMC_STAFF') {
+      const allowed = roleVal === 'ADMIN' || roleVal === 'SUPER_ADMIN' || roleVal === 'TEAM_MEMBER' || roleVal === 'DMC_STAFF';
+      if (verifiedAdminRoleCache.size >= MAX_ADMIN_ROLE_CACHE_ENTRIES) {
+        const oldest = verifiedAdminRoleCache.keys().next().value;
+        if (oldest) verifiedAdminRoleCache.delete(oldest);
+      }
+      if (allowed) {
+        verifiedAdminRoleCache.set(uid, { allowed: true, expiresAt: now + ADMIN_ROLE_CACHE_TTL_MS });
         return { ok: true };
       }
     }

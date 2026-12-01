@@ -15,6 +15,7 @@ export default defineConfig({
   resolve: {
     alias: {
       '@': path.resolve(__dirname, '.'),
+      'html2canvas': 'html2canvas-pro',
     },
     dedupe: [
       'react',
@@ -93,11 +94,23 @@ export default defineConfig({
             return undefined;
           }
           if (
-            /[/\\]src[/\\]services[/\\](pricingEngine|surchargeEngine|bookingManualDiscountEngine|bookingOperationsSyncService|bookingStatusEngine|bookingOrderEngine|supplierAllocationEngine|configuratorRegistry|crmOperationsEngine|seoEngine|cashbackEngine|promotionEngine)\.ts$/.test(
+            /[/\\]src[/\\]services[/\\](pricingEngine|surchargeEngine|promotionEngine)\.ts$/.test(id)
+          ) {
+            return 'pricing-engines';
+          }
+          if (
+            /[/\\]src[/\\]services[/\\](bookingManualDiscountEngine|bookingOperationsSyncService|bookingStatusEngine|supplierAllocationEngine)\.ts$/.test(
               id
             )
           ) {
-            return 'domain-engines';
+            return 'booking-ops-engines';
+          }
+          if (
+            /[/\\]src[/\\]services[/\\](crmOperationsEngine|seoEngine|cashbackEngine)\.ts$/.test(
+              id
+            )
+          ) {
+            return 'crm-seo-engines';
           }
           return undefined;
         }

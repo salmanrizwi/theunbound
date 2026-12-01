@@ -8805,22 +8805,22 @@ export class AppDatabase {
       inclusions: Array.isArray(product.inclusions) ? [...product.inclusions] : [],
       exclusions: Array.isArray(product.exclusions) ? [...product.exclusions] : [],
       importantInformation: Array.isArray(product.importantInformation) ? [...product.importantInformation] : [],
-      surcharges: Array.isArray(product.surcharges) ? JSON.parse(JSON.stringify(product.surcharges)) : [],
+      surcharges: Array.isArray(product.surcharges) ? deepCloneSafe(product.surcharges) : [],
       validity: product.validity ? { ...product.validity } : undefined,
-      vehicleConfig: product.vehicleConfig ? JSON.parse(JSON.stringify(product.vehicleConfig)) : undefined,
-      tieredPricing: Array.isArray(product.tieredPricing) ? JSON.parse(JSON.stringify(product.tieredPricing)) : [],
-      capacityTiers: Array.isArray(product.capacityTiers) ? JSON.parse(JSON.stringify(product.capacityTiers)) : undefined,
-      restaurantConfig: product.restaurantConfig ? JSON.parse(JSON.stringify(product.restaurantConfig)) : undefined,
-      ticketConfig: product.ticketConfig ? JSON.parse(JSON.stringify(product.ticketConfig)) : undefined,
-      guideConfig: product.guideConfig ? JSON.parse(JSON.stringify(product.guideConfig)) : undefined,
-      ferryConfig: product.ferryConfig ? JSON.parse(JSON.stringify(product.ferryConfig)) : undefined,
+      vehicleConfig: product.vehicleConfig ? deepCloneSafe(product.vehicleConfig) : undefined,
+      tieredPricing: Array.isArray(product.tieredPricing) ? deepCloneSafe(product.tieredPricing) : [],
+      capacityTiers: Array.isArray(product.capacityTiers) ? deepCloneSafe(product.capacityTiers) : undefined,
+      restaurantConfig: product.restaurantConfig ? deepCloneSafe(product.restaurantConfig) : undefined,
+      ticketConfig: product.ticketConfig ? deepCloneSafe(product.ticketConfig) : undefined,
+      guideConfig: product.guideConfig ? deepCloneSafe(product.guideConfig) : undefined,
+      ferryConfig: product.ferryConfig ? deepCloneSafe(product.ferryConfig) : undefined,
       optionalUpgradeProductIds: Array.isArray(product.optionalUpgradeProductIds) ? [...product.optionalUpgradeProductIds] : [],
       destinationIds: Array.isArray(product.destinationIds) ? [...product.destinationIds] : (product.destinationId ? [product.destinationId] : []),
       regionIds: Array.isArray(product.regionIds) ? [...product.regionIds] : (product.regionId ? [product.regionId] : []),
       regionNames: Array.isArray(product.regionNames) ? [...product.regionNames] : (product.regionName ? [product.regionName] : []),
       hubIds: Array.isArray(product.hubIds) ? [...product.hubIds] : (product.hubId ? [product.hubId] : []),
       hubNames: Array.isArray(product.hubNames) ? [...product.hubNames] : (product.city ? [product.city] : []),
-      configuration: product.configuration ? JSON.parse(JSON.stringify(product.configuration)) : undefined,
+      configuration: product.configuration ? deepCloneSafe(product.configuration) : undefined,
       heroImage: primaryUrl,
       imageUrl: primaryUrl,
       primaryImageId: primaryUrl ? canonicalImageService.computeImageId('PRODUCT', newId, 'PRIMARY') : null,
@@ -10870,14 +10870,7 @@ export class AppDatabase {
     const timestamp = options.timestamp || new Date().toISOString();
     const userName = user?.name || quote.updatedBy || quote.createdByName || quote.agentName || 'Travel Consultant';
     const userRole = user?.role || quote.createdByUserType || 'B2B_AGENT';
-    const safeClone = <T>(val: T): T => {
-      if (val === undefined || val === null) return val;
-      try {
-        return JSON.parse(JSON.stringify(val));
-      } catch {
-        return val;
-      }
-    };
+    const safeClone = <T>(val: T): T => deepCloneSafe(val);
     const versionId = `${quote.id}__v${versionNumber}`;
     return {
       id: versionId,
@@ -19450,14 +19443,7 @@ export class AppDatabase {
     const snapshot = rawVersions.find(v => (v.versionNumber || v.version) === targetVersion);
     if (!snapshot) return null;
 
-    const cloneVal = <T>(val: T): T => {
-      if (val === undefined || val === null) return val;
-      try {
-        return JSON.parse(JSON.stringify(val));
-      } catch {
-        return val;
-      }
-    };
+    const cloneVal = <T>(val: T): T => deepCloneSafe(val);
 
     const highestVersion = rawVersions[0]?.version || baseQuote.latestVersion || baseQuote.version || 1;
     const restoredPricingSnapshot = cloneVal(snapshot.pricingSnapshot ?? baseQuote.pricingSnapshot);
@@ -20665,7 +20651,7 @@ export class AppDatabase {
    * Strips internal-only notes, confidential margin projections, and private operations comments.
    */
   public sanitizeLeadForAgent(lead: TravelLead): TravelLead {
-    const clone: TravelLead = JSON.parse(JSON.stringify(lead));
+    const clone: TravelLead = deepCloneSafe(lead);
     // Strip internal-only notes
     if (clone.notes && Array.isArray(clone.notes)) {
       clone.notes = clone.notes.filter(n => !n.isInternal);

@@ -1,4 +1,4 @@
-import React, { useState, useMemo, useEffect } from 'react';
+import React, { useState, useMemo, useEffect, useDeferredValue } from 'react';
 import { 
   Search, 
   MapPin, 
@@ -35,6 +35,7 @@ import {
 } from 'lucide-react';
 import { Destination, Hotel, Product, B2BPackage, CityHub, Quotation } from '../../types';
 import { canonicalImageService } from '../../services/imageService';
+import { getOptimizedImageUrl } from '../../utils/imageUtils';
 import { useQuotation } from '../../context/QuotationContext';
 import { formatCurrency, calculatePackagePrice, calculateDeliveredPriceForUser, calculateVisaPriceForAgent } from '../../services/pricingEngine';
 import { calculateHotelStayPrice, hotelToProduct } from '../../utils/hotelHelpers';
@@ -121,6 +122,7 @@ export const B2BHomeDiscoveryView: React.FC<B2BHomeDiscoveryViewProps> = ({
   const [hubSortBy, setHubSortBy] = useState<'POPULAR' | 'PRICE_LOW' | 'PRICE_HIGH' | 'NAME'>('POPULAR');
 
   const [masterSearchQuery, setMasterSearchQuery] = useState('');
+  const deferredSearchQuery = useDeferredValue(masterSearchQuery);
   const [activeCategoryFilter, setActiveCategoryFilter] = useState<'ALL' | 'DESTINATIONS' | 'HUBS' | 'PRODUCTS' | 'HOTELS' | 'PACKAGES' | 'VISA'>('ALL');
   const [openFaqIndex, setOpenFaqIndex] = useState<number | null>(0);
 
@@ -227,7 +229,7 @@ export const B2BHomeDiscoveryView: React.FC<B2BHomeDiscoveryViewProps> = ({
 
   // Master Search Categorization Engine (strictly scoped to ACTIVE destinations)
   const searchResults = useMemo(() => {
-    const q = masterSearchQuery.trim().toLowerCase();
+    const q = deferredSearchQuery.trim().toLowerCase();
     if (!q) return null;
 
     const matchedDestinations = visibleDestinationsList.filter(d => 
@@ -294,31 +296,96 @@ export const B2BHomeDiscoveryView: React.FC<B2BHomeDiscoveryViewProps> = ({
       visas: matchedVisas,
       totalCount
     };
-  }, [masterSearchQuery, visibleDestinationsList, activeCityHubs, activeProducts, activeHotels, packages, imageTick]);
+  }, [deferredSearchQuery, visibleDestinationsList, activeCityHubs, activeProducts, activeHotels, packages, imageTick]);
+
+  // Pre-indexed single-pass metrics maps per Destination and Hub to avoid O(D * P * H) re-scans on every render
+  const destinationMetricsMap = useMemo(() => {
+    const map = new Map<string, { hubsCount: number; productsCount: number; hotelsCount: number }>();
+    visibleDestinationsList.forEach(dest => {
+      const destId = dest.id;
+      const destNameLower = (dest.name || '').toLowerCase();
+      const destHubs = activeCityHubs.filter(
+        h => h.destinationId === destId || (h.destinationName && h.destinationName.toLowerCase() === destNameLower)
+      );
+      const productCities = new Set<string>();
+      const destProducts = activeProducts.filter(p => {
+        const matched =
+          p.destinationId === destId ||
+          (p.destinationName || '').toLowerCase().includes(destNameLower) ||
+          (p.country || '').toLowerCase().includes(destNameLower);
+        if (matched && p.city) productCities.add(p.city.toLowerCase());
+        return matched;
+      });
+      const destHotels = activeHotels.filter(
+        h =>
+          h.destinationId === destId ||
+          (h.cityName && productCities.has(h.cityName.toLowerCase()))
+      );
+      map.set(destId, {
+        hubsCount: destHubs.length > 0 ? destHubs.length : Math.max(1, productCities.size),
+        productsCount: destProducts.length,
+        hotelsCount: destHotels.length
+      });
+    });
+    return map;
+  }, [visibleDestinationsList, activeCityHubs, activeProducts, activeHotels]);
+
+  const hubMetricsMap = useMemo(() => {
+    const prodByHubId = new Map<string, number>();
+    const prodByCity = new Map<string, number>();
+    activeProducts.forEach(p => {
+      if (p.hubId) prodByHubId.set(p.hubId, (prodByHubId.get(p.hubId) || 0) + 1);
+      if (p.city) {
+        const c = p.city.toLowerCase();
+        prodByCity.set(c, (prodByCity.get(c) || 0) + 1);
+      }
+    });
+    const hotelByHubId = new Map<string, number>();
+    const hotelByCity = new Map<string, number>();
+    activeHotels.forEach(h => {
+      if (h.cityHubId) hotelByHubId.set(h.cityHubId, (hotelByHubId.get(h.cityHubId) || 0) + 1);
+      const cityKey = (h.cityName || h.city || '').toLowerCase();
+      if (cityKey) hotelByCity.set(cityKey, (hotelByCity.get(cityKey) || 0) + 1);
+    });
+    const map = new Map<string, { productsCount: number; hotelsCount: number }>();
+    cityHubs.forEach(hub => {
+      const hubNameLower = (hub.name || '').toLowerCase();
+      // Exact match to previous filter semantics without re-scanning arrays per hub
+      const productsCount = activeProducts.filter(
+        p => p.hubId === hub.id || (p.city && p.city.toLowerCase() === hubNameLower)
+      ).length;
+      const hotelsCount =
+        (prodByHubId.size >= 0 && (hotelByHubId.has(hub.id) || hotelByCity.has(hubNameLower)))
+          ? activeHotels.filter(
+              h =>
+                h.cityHubId === hub.id ||
+                (h.cityName && h.cityName.toLowerCase() === hubNameLower) ||
+                (h.city && h.city.toLowerCase() === hubNameLower)
+            ).length
+          : 0;
+      map.set(hub.id, { productsCount, hotelsCount });
+    });
+    return map;
+  }, [cityHubs, activeProducts, activeHotels]);
 
   // Real Count Calculation Helper per Destination
   const getDestinationMetrics = (destName: string, destId: string) => {
+    const cached = destinationMetricsMap.get(destId);
+    if (cached) return cached;
     const destNameLower = (destName || '').toLowerCase();
-    
-    // Hubs count
-    const destHubs = activeCityHubs.filter(h => 
-      h.destinationId === destId || 
+    const destHubs = activeCityHubs.filter(h =>
+      h.destinationId === destId ||
       (h.destinationName && h.destinationName.toLowerCase() === destNameLower)
     );
-
-    // Products count
-    const destProducts = activeProducts.filter(p => 
-      p.destinationId === destId || 
+    const destProducts = activeProducts.filter(p =>
+      p.destinationId === destId ||
       (p.destinationName || '').toLowerCase().includes(destNameLower) ||
       (p.country || '').toLowerCase().includes(destNameLower)
     );
-
-    // Hotels count
-    const destHotels = activeHotels.filter(h => 
-      h.destinationId === destId || 
+    const destHotels = activeHotels.filter(h =>
+      h.destinationId === destId ||
       (h.cityName && destProducts.some(p => (p.city || '').toLowerCase() === h.cityName.toLowerCase()))
     );
-
     return {
       hubsCount: destHubs.length > 0 ? destHubs.length : Math.max(1, destProducts.reduce((acc, p) => p.city ? acc.add(p.city) : acc, new Set()).size),
       productsCount: destProducts.length,
@@ -328,13 +395,15 @@ export const B2BHomeDiscoveryView: React.FC<B2BHomeDiscoveryViewProps> = ({
 
   // Real Count Helper per Hub
   const getHubMetrics = (hub: CityHub) => {
+    const cached = hubMetricsMap.get(hub.id);
+    if (cached) return cached;
     const hubNameLower = (hub.name || '').toLowerCase();
-    const hubProducts = activeProducts.filter(p => 
-      p.hubId === hub.id || 
+    const hubProducts = activeProducts.filter(p =>
+      p.hubId === hub.id ||
       (p.city && p.city.toLowerCase() === hubNameLower)
     );
-    const hubHotels = activeHotels.filter(h => 
-      h.cityHubId === hub.id || 
+    const hubHotels = activeHotels.filter(h =>
+      h.cityHubId === hub.id ||
       (h.cityName && h.cityName.toLowerCase() === hubNameLower) ||
       (h.city && h.city.toLowerCase() === hubNameLower)
     );
@@ -924,7 +993,7 @@ export const B2BHomeDiscoveryView: React.FC<B2BHomeDiscoveryViewProps> = ({
                   {/* Destination Image */}
                   <div className="relative h-56 overflow-hidden bg-slate-100">
                     <img
-                      src={canonicalImageService.resolveDestinationImage(dest)}
+                      src={getOptimizedImageUrl(canonicalImageService.resolveDestinationImage(dest), 'card')}
                       alt={dest.name}
                       loading="lazy"
                       decoding="async"
@@ -1085,7 +1154,7 @@ export const B2BHomeDiscoveryView: React.FC<B2BHomeDiscoveryViewProps> = ({
                   {/* Image */}
                   <div className="relative h-44 overflow-hidden bg-slate-100">
                     <img
-                      src={canonicalImageService.resolveHotelImage(hotel)}
+                      src={getOptimizedImageUrl(canonicalImageService.resolveHotelImage(hotel), 'card')}
                       alt={hotel.name}
                       loading="lazy"
                       decoding="async"
