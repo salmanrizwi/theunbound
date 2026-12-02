@@ -2,7 +2,8 @@ import React, { useState, useMemo } from 'react';
 import { Product, QuoteItem, CurrencyCode } from '../../types';
 import { useQuotation } from '../../context/QuotationContext';
 import { useAuth } from '../../context/AuthContext';
-import { formatCurrency, convertCurrency, calculateProductPrice } from '../../services/pricingEngine';
+import { formatCurrency, calculateProductPrice, calculateProductPriceForAgent } from '../../services/pricingEngine';
+import { currencyEngine } from '../../services/currencyEngine';
 import { generateConfigurationIdentity, getActiveUpsellsForProduct, createUpsellSnapshot } from '../../services/configuratorRegistry';
 import { 
   X, 
@@ -17,7 +18,8 @@ import {
   Check, 
   Plus, 
   Minus, 
-  Info
+  Info,
+  AlertTriangle
 } from 'lucide-react';
 
 export interface GuideConfiguratorProps {
@@ -62,7 +64,7 @@ export const GuideConfigurator: React.FC<GuideConfiguratorProps> = ({
   onClose,
   onSuccess
 }) => {
-  const { currency, addProductToQuote, updateQuoteItem } = useQuotation();
+  const { currency, addProductToQuote, updateQuoteItem, agencyPricingOverride } = useQuotation();
   const { user } = useAuth();
 
   const product: Product = itemOrProduct?.product || itemOrProduct;
@@ -127,37 +129,83 @@ export const GuideConfigurator: React.FC<GuideConfiguratorProps> = ({
     );
   };
 
+  const effectiveDurationHours = Math.max(minHours, durationHours);
+  const pricingFn = user?.role === 'B2B_AGENT' ? calculateProductPriceForAgent : calculateProductPrice;
+
   // Centralized Authoritative Hourly Pricing Calculation
   const pricing = useMemo(() => {
-    if (!product) return { grossSellingPrice: 0, finalPrice: 0, baseSelling: 0, addonsCost: 0, currency };
-    const effectiveQuantity = Math.max(minHours, durationHours);
-    const calc = calculateProductPrice(product, {
-      productId: product.id,
-      adults: 1,
-      children: 0,
-      infants: 0,
-      quantity: effectiveQuantity,
-      travelDate: serviceDate,
-      targetCurrency: currency,
-      user,
-      selectedAddonIds: selectedAddons,
-      selectedUpsellIds: selectedAddons
-    });
+    if (!product) {
+      return {
+        grossSellingPrice: 0,
+        finalPrice: 0,
+        baseSelling: 0,
+        addonsCost: 0,
+        currency,
+        pricingError: 'Product record unavailable.' as string | null
+      };
+    }
 
-    return {
-      grossSellingPrice: calc.finalTotalSellingPrice,
-      finalPrice: calc.finalTotalSellingPrice,
-      hourlySellingRate: calc.adultPricePerPax,
-      baseGuideTotal: calc.adultsSubtotalSelling,
-      addonsCost: calc.addonsSubtotalSelling || 0,
-      currency: calc.currency,
-      calcResult: calc
-    };
-  }, [product, durationHours, minHours, serviceDate, selectedAddons, currency, user]);
+    try {
+      const agencyOverrideParams = {
+        ...(agencyPricingOverride?.companyId ? { companyId: agencyPricingOverride.companyId } : {}),
+        ...(agencyPricingOverride?.agencyName ? { agencyName: agencyPricingOverride.agencyName } : {}),
+        ...(agencyPricingOverride?.productLevelMarginEnabled !== undefined ? { productLevelMarginEnabled: agencyPricingOverride.productLevelMarginEnabled } : {}),
+        ...(agencyPricingOverride?.agentLevelMarginPercent !== undefined ? { customAgentMarginPercent: agencyPricingOverride.agentLevelMarginPercent } : {})
+      };
+
+      const calc = pricingFn(product, {
+        productId: product.id,
+        pricingTier: user && user.role !== 'PUBLIC' ? 'B2B' : 'B2C',
+        adults,
+        children,
+        infants,
+        quantity: 1,
+        serviceDurationHours: effectiveDurationHours,
+        travelDate: serviceDate,
+        targetCurrency: currency,
+        user,
+        selectedAddonIds: selectedAddons,
+        selectedUpsellIds: selectedAddons,
+        ...agencyOverrideParams
+      } as any);
+
+      if ((calc as any)?.fxDetails?.isValid === false) {
+        return {
+          grossSellingPrice: 0,
+          finalPrice: 0,
+          baseSelling: 0,
+          addonsCost: 0,
+          currency,
+          pricingError: (calc as any).fxDetails.validationError || `FX conversion rate unavailable for ${product.currency || 'USD'} → ${currency}.`
+        };
+      }
+
+      return {
+        grossSellingPrice: calc.finalTotalSellingPrice,
+        finalPrice: calc.finalTotalSellingPrice,
+        hourlySellingRate: effectiveDurationHours > 0 ? (calc.adultsSubtotalSelling || 0) / effectiveDurationHours : calc.adultPricePerPax,
+        baseGuideTotal: calc.adultsSubtotalSelling,
+        addonsCost: calc.addonsSubtotalSelling || 0,
+        currency: calc.currency,
+        calcResult: calc,
+        pricingError: null as string | null
+      };
+    } catch (err: any) {
+      return {
+        grossSellingPrice: 0,
+        finalPrice: 0,
+        baseSelling: 0,
+        addonsCost: 0,
+        currency,
+        pricingError: err?.message || 'Unable to calculate guide price.'
+      };
+    }
+  }, [product, pricingFn, adults, children, infants, effectiveDurationHours, serviceDate, selectedAddons, currency, user, agencyPricingOverride]);
 
   if (!isOpen || !product) return null;
 
   const handleSave = () => {
+    if (pricing.pricingError) return;
     const configIdentity = generateConfigurationIdentity(
       'Guides',
       product.id,
@@ -193,10 +241,22 @@ export const GuideConfigurator: React.FC<GuideConfiguratorProps> = ({
         infants,
         travelDate: serviceDate,
         serviceTime: startTime,
-        notes: `Licensed Guide (${selectedLanguage}, ${durationHours}h) ${meetingLocation ? `| Meeting: ${meetingLocation}` : ''}. ${focusAreasNotes}`,
+        serviceDurationHours: effectiveDurationHours,
+        quantity: 1,
+        notes: `Licensed Guide (${selectedLanguage}, ${effectiveDurationHours}h) ${meetingLocation ? `| Meeting: ${meetingLocation}` : ''}. ${focusAreasNotes}`,
         selectedAddonIds: selectedAddons,
         selectedUpsellIds: selectedAddons,
-        selectedUpsellSnapshots: selectedUpsellSnapshots as any
+        selectedUpsellSnapshots: selectedUpsellSnapshots as any,
+        configuration_id: configIdentity.configuration_id,
+        configuration_snapshot: configurationPayload,
+        pricing_snapshot: pricing,
+        currency_snapshot: pricing.currency,
+        category: 'Guides',
+        service_type: 'GUIDE_CONFIGURATOR',
+        metadata: {
+          configuration_payload: configurationPayload,
+          configurator_type: 'GUIDE_CONFIGURATOR'
+        }
       });
     } else {
       addProductToQuote(product, {
@@ -205,7 +265,9 @@ export const GuideConfigurator: React.FC<GuideConfiguratorProps> = ({
         infants,
         travelDate: serviceDate,
         serviceTime: startTime,
-        notes: `Licensed Guide (${selectedLanguage}, ${durationHours}h) ${meetingLocation ? `| Meeting: ${meetingLocation}` : ''}. ${focusAreasNotes}`,
+        serviceDurationHours: effectiveDurationHours,
+        quantity: 1,
+        notes: `Licensed Guide (${selectedLanguage}, ${effectiveDurationHours}h) ${meetingLocation ? `| Meeting: ${meetingLocation}` : ''}. ${focusAreasNotes}`,
         selectedAddonIds: selectedAddons,
         selectedUpsellIds: selectedAddons,
         selectedUpsellSnapshots: selectedUpsellSnapshots as any,
@@ -213,6 +275,7 @@ export const GuideConfigurator: React.FC<GuideConfiguratorProps> = ({
         configuration_id: configIdentity.configuration_id,
         configuration_snapshot: configurationPayload,
         pricing_snapshot: pricing,
+        currency_snapshot: pricing.currency,
         category: 'Guides',
         service_type: 'GUIDE_CONFIGURATOR',
         metadata: {
@@ -504,7 +567,17 @@ export const GuideConfigurator: React.FC<GuideConfiguratorProps> = ({
                       <div className="flex-1 min-w-0">
                         <div className="font-bold text-xs leading-snug">{upsell.name}</div>
                         <div className="text-[10px] text-slate-500 mt-0.5">
-                          +{formatCurrency(convertCurrency(upsell.price, ((upsell as any).currency || product.currency || 'USD') as CurrencyCode, currency), currency)} {upsell.priceType === 'PER_BOOKING' ? '(Total)' : '/ person'}
+                          {(() => {
+                            const upMeta = currencyEngine.convertWithMetadata(
+                              upsell.price,
+                              ((upsell as any).currency || product.currency || 'USD') as CurrencyCode,
+                              currency
+                            );
+                            if (!upMeta.isValid) {
+                              return <span className="text-rose-600 font-semibold">FX Unavailable</span>;
+                            }
+                            return `+${formatCurrency(upMeta.convertedAmount, currency)} ${upsell.priceType === 'PER_BOOKING' ? '(Total)' : '/ person'}`;
+                          })()}
                         </div>
                       </div>
                     </button>
@@ -527,6 +600,13 @@ export const GuideConfigurator: React.FC<GuideConfiguratorProps> = ({
               className="w-full p-2.5 bg-slate-50 border border-slate-200 rounded-xl text-xs text-slate-800"
             />
           </div>
+
+          {pricing.pricingError && (
+            <div className="p-3 rounded-xl bg-rose-50 border border-rose-300 text-rose-900 text-xs flex items-start space-x-2">
+              <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+              <span>{pricing.pricingError}</span>
+            </div>
+          )}
         </div>
 
         {/* MODAL FOOTER */}
@@ -556,7 +636,8 @@ export const GuideConfigurator: React.FC<GuideConfiguratorProps> = ({
             <button
               type="button"
               onClick={handleSave}
-              className="px-6 py-2.5 rounded-xl text-xs font-black shadow-lg transition-all cursor-pointer flex items-center space-x-1.5 bg-amber-400 text-slate-950 hover:bg-amber-300"
+              disabled={Boolean(pricing.pricingError)}
+              className="px-6 py-2.5 rounded-xl text-xs font-black shadow-lg transition-all cursor-pointer flex items-center space-x-1.5 bg-amber-400 text-slate-950 hover:bg-amber-300 disabled:opacity-50 disabled:cursor-not-allowed"
             >
               <Check className="w-4 h-4" />
               <span>{isEditing ? 'Update Configuration' : 'Add to Quote'}</span>

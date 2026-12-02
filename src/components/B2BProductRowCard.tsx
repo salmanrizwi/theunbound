@@ -2,7 +2,13 @@ import React, { useState, useMemo } from 'react';
 import { Product, CurrencyCode } from '../types';
 import { useRoster } from '../context/RosterContext';
 import { useAuth } from '../context/AuthContext';
-import { formatCurrency, convertCurrency, calculateProductPrice } from '../services/pricingEngine';
+import {
+  formatCurrency,
+  calculateProductPrice,
+  isTicketCategoryProduct,
+  resolveAuthoritativeTicketSourceCurrency
+} from '../services/pricingEngine';
+import { currencyEngine } from '../services/currencyEngine';
 import { canonicalImageService } from '../services/imageService';
 import { RosterCalendarPicker } from './RosterCalendarPicker';
 import { 
@@ -97,12 +103,19 @@ export const B2BProductRowCard: React.FC<B2BProductRowCardProps> = ({
     () => activeTicketTiers.find(t => t.id === selectedTicketTierId) || null,
     [activeTicketTiers, selectedTicketTierId]
   );
-  const ticketTierError = useMemo(() => {
-    if (!hasConfiguredTicketTiers) return null;
-    if (activeTicketTiers.length === 0) return 'All ticket tiers for this product are currently inactive.';
-    if (!selectedTicketTier) return 'Selected ticket tier is unavailable.';
+  const baseTicketValidationError = useMemo(() => {
+    if (hasConfiguredTicketTiers) {
+      if (activeTicketTiers.length === 0) return 'All ticket tiers for this product are currently inactive.';
+      if (!selectedTicketTier) return 'Selected ticket tier is unavailable.';
+    }
+    if (isTicketCategoryProduct(product)) {
+      const currCheck = resolveAuthoritativeTicketSourceCurrency(product, selectedTicketTier);
+      if (!currCheck.isValid || !currCheck.currency) {
+        return currCheck.error || 'Ticket native currency is missing or invalid.';
+      }
+    }
     return null;
-  }, [hasConfiguredTicketTiers, activeTicketTiers.length, selectedTicketTier]);
+  }, [hasConfiguredTicketTiers, activeTicketTiers.length, selectedTicketTier, product]);
 
   // Real-time Roster Availability for the selected date & pax
   const rosterStatus = useMemo(() => {
@@ -118,18 +131,22 @@ export const B2BProductRowCard: React.FC<B2BProductRowCardProps> = ({
   }, [product.optionalUpgradeProductIds, allProducts]);
 
   // Real-time calculated price for the current dropdown form values
-  const liveCalculation = useMemo(() => {
-    if (ticketTierError) {
+  const { liveCalculation, pricingError } = useMemo(() => {
+    if (baseTicketValidationError) {
       return {
-        finalTotalSellingPrice: 0,
-        currency
-      } as any;
+        liveCalculation: {
+          finalTotalSellingPrice: 0,
+          currency
+        } as any,
+        pricingError: baseTicketValidationError
+      };
     }
     try {
-      return calculateProductPrice(product, {
+      const res = calculateProductPrice(product, {
         productId: product.id,
         pricingTier: 'B2B',
         userRole: user?.role || 'B2B_AGENT',
+        user,
         adults,
         children,
         infants,
@@ -141,13 +158,30 @@ export const B2BProductRowCard: React.FC<B2BProductRowCardProps> = ({
           ? { ticketTierId: selectedTicketTier.id, ticketTierName: selectedTicketTier.name }
           : {})
       });
-    } catch {
+      if ((res as any)?.fxDetails?.isValid === false) {
+        return {
+          liveCalculation: {
+            finalTotalSellingPrice: 0,
+            currency
+          } as any,
+          pricingError:
+            (res as any).fxDetails.validationError ||
+            `FX conversion unavailable for ${(res as any).nativeCurrency || product.nativeCurrency || product.currency} → ${currency}.`
+        };
+      }
+      return { liveCalculation: res, pricingError: null as string | null };
+    } catch (err: any) {
       return {
-        finalTotalSellingPrice: 0,
-        currency
-      } as any;
+        liveCalculation: {
+          finalTotalSellingPrice: 0,
+          currency
+        } as any,
+        pricingError: err?.message || 'Unable to calculate product price.'
+      };
     }
-  }, [product, user, adults, children, infants, travelDate, currency, selectedAddonIds, agentClientMarkupPercent, hasConfiguredTicketTiers, selectedTicketTier, ticketTierError]);
+  }, [product, user, adults, children, infants, travelDate, currency, selectedAddonIds, agentClientMarkupPercent, hasConfiguredTicketTiers, selectedTicketTier, baseTicketValidationError]);
+
+  const ticketTierError = baseTicketValidationError || pricingError;
 
   // Handle toggle add-on checkbox
   const handleToggleAddon = (addonId: string) => {
@@ -580,7 +614,8 @@ export const B2BProductRowCard: React.FC<B2BProductRowCardProps> = ({
                 {/* Standard Addons */}
                 {product.addons?.map(addon => {
                   const isChecked = selectedAddonIds.includes(addon.id);
-                  const convertedPrice = convertCurrency(addon.price, product.currency, currency);
+                  const addonSourceCurrency = (addon as any).currency || product.nativeCurrency || product.currency || '';
+                  const addonFx = currencyEngine.convertWithMetadata(addon.price, addonSourceCurrency, currency);
                   return (
                     <label
                       key={addon.id}
@@ -598,7 +633,9 @@ export const B2BProductRowCard: React.FC<B2BProductRowCardProps> = ({
                         <div className="font-bold text-slate-800 truncate">{addon.name}</div>
                         <div className="text-[10px] text-slate-500 flex items-center justify-between mt-0.5">
                           <span>{addon.description || 'Optional service'}</span>
-                          <span className="font-mono font-bold text-slate-700">+{formatCurrency(convertedPrice, currency)}</span>
+                          <span className="font-mono font-bold text-slate-700">
+                            {addonFx.isValid ? `+${formatCurrency(addonFx.convertedAmount, currency)}` : 'FX Unavailable'}
+                          </span>
                         </div>
                       </div>
                     </label>
@@ -609,7 +646,8 @@ export const B2BProductRowCard: React.FC<B2BProductRowCardProps> = ({
                 {taggedUpgrades.map(upg => {
                   const isChecked = selectedAddonIds.includes(upg.id);
                   const upgMarkup = 1 + ((upg.defaultMarkupPercent || 15) / 100);
-                  const convertedPrice = convertCurrency(upg.adultNetPrice * upgMarkup, upg.currency, currency);
+                  const upgSourceCurrency = upg.nativeCurrency || upg.currency || '';
+                  const upgFx = currencyEngine.convertWithMetadata(upg.adultNetPrice * upgMarkup, upgSourceCurrency, currency);
                   return (
                     <label
                       key={upg.id}
@@ -627,7 +665,9 @@ export const B2BProductRowCard: React.FC<B2BProductRowCardProps> = ({
                         <div className="font-bold text-slate-800 truncate">{upg.name}</div>
                         <div className="text-[10px] text-slate-500 flex items-center justify-between mt-0.5">
                           <span>VIP Upgrade</span>
-                          <span className="font-mono font-bold text-[#008972]">+{formatCurrency(convertedPrice, currency)}</span>
+                          <span className="font-mono font-bold text-[#008972]">
+                            {upgFx.isValid ? `+${formatCurrency(upgFx.convertedAmount, currency)}` : 'FX Unavailable'}
+                          </span>
                         </div>
                       </div>
                     </label>
@@ -647,9 +687,16 @@ export const B2BProductRowCard: React.FC<B2BProductRowCardProps> = ({
                 <span className="text-[10px] text-slate-400 uppercase font-bold block">
                   Final Selling Price:
                 </span>
-                <span className="text-sm font-extrabold font-mono text-[#008972]">
-                  {formatCurrency(liveCalculation.finalTotalSellingPrice, currency)}
-                </span>
+                {ticketTierError ? (
+                  <span className="text-xs font-bold text-rose-600 flex items-center space-x-1 mt-0.5">
+                    <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                    <span>{ticketTierError}</span>
+                  </span>
+                ) : (
+                  <span className="text-sm font-extrabold font-mono text-[#008972]">
+                    {formatCurrency(liveCalculation.finalTotalSellingPrice, currency)}
+                  </span>
+                )}
               </div>
             </div>
 

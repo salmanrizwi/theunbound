@@ -258,6 +258,7 @@ import { withBoundedTimeout } from './quotationOperationsService';
 import { fetchWithTimeout, withBoundedTimeout as withNetworkTimeout } from '../utils/networkTimeout';
 import { isConstrainedNetwork, isLowSpecDevice } from '../utils/deviceCapabilities';
 import { displayCurrencyService } from './displayCurrencyService';
+import { currencyEngine } from './currencyEngine';
 import {
   CanonicalAllocationStatus,
   buildBookingItemFromQuoteItem,
@@ -8079,10 +8080,22 @@ export class AppDatabase {
     const prev = existingIndex >= 0 ? products[existingIndex] : null;
     const effectiveId = product.id || prev?.id || `prod-${Date.now()}-${Math.floor(1000 + Math.random() * 9000)}`;
 
-    const chosenCurrency = (product.nativeCurrency || product.currency || prev?.nativeCurrency || prev?.currency) as CurrencyCode;
-    if (!chosenCurrency) {
+    const rawChosenCurrency = (product.nativeCurrency || product.currency || prev?.nativeCurrency || prev?.currency) as CurrencyCode;
+    if (!rawChosenCurrency) {
       throw new Error('Product Currency (Native Currency) is required.');
     }
+    const isTicketCategory =
+      String(product.category || prev?.category || '').trim().toLowerCase() === 'tickets' ||
+      String(product.category || prev?.category || '').trim().toLowerCase() === 'ticket' ||
+      String(product.productType || prev?.productType || '').trim().toLowerCase() === 'ticket' ||
+      String(product.productType || prev?.productType || '').trim().toLowerCase() === 'tickets';
+    const resolvedChosenCurrency = currencyEngine.resolveIsoCurrencyCode(rawChosenCurrency);
+    if (isTicketCategory && (!resolvedChosenCurrency.isSupported || !resolvedChosenCurrency.code)) {
+      throw new Error(`Invalid or unsupported Ticket Native Currency "${String(rawChosenCurrency)}".`);
+    }
+    const chosenCurrency = (resolvedChosenCurrency.isSupported && resolvedChosenCurrency.code
+      ? resolvedChosenCurrency.code
+      : rawChosenCurrency) as CurrencyCode;
 
     // Validate any explicitly supplied primary image URL before normalizing
     const rawPrimaryInput = Array.isArray(product.images) && product.images.length > 0
@@ -8348,6 +8361,38 @@ export class AppDatabase {
       city: hierarchy.hub ? hierarchy.hub.name : (product.city || hierarchy.destination!.name),
       currency: chosenCurrency,
       nativeCurrency: chosenCurrency,
+      ...(isTicketCategory && productWithMasterConfig.ticketConfig?.ticketTiers
+        ? (() => {
+            const rawTiers = productWithMasterConfig.ticketConfig.ticketTiers;
+            const distinctTierCurrencies = new Set(
+              rawTiers
+                .map(t => (t?.currency ? currencyEngine.resolveIsoCurrencyCode(t.currency).code : null))
+                .filter((c): c is CurrencyCode => Boolean(c))
+            );
+            // Unless genuine multi-currency tiers exist (2+ distinct currencies), align all tiers to chosenCurrency
+            const shouldAlignAllTiers = distinctTierCurrencies.size <= 1;
+            return {
+              ticketConfig: {
+                ...productWithMasterConfig.ticketConfig,
+                ticketTiers: rawTiers.map(t => ({
+                  ...t,
+                  currency: shouldAlignAllTiers ? chosenCurrency : (t.currency || chosenCurrency)
+                }))
+              }
+            };
+          })()
+        : {}),
+      ...(productWithMasterConfig.configuration?.configuration_data
+        ? {
+            configuration: {
+              ...productWithMasterConfig.configuration,
+              configuration_data: {
+                ...productWithMasterConfig.configuration.configuration_data,
+                currency: chosenCurrency
+              }
+            }
+          }
+        : {}),
       ...(canonicalMarginPct !== undefined && Number.isFinite(canonicalMarginPct) ? {
         defaultMarkupPercent: canonicalMarginPct,
         b2bAgentMarkupPercent: canonicalMarginPct

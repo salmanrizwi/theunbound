@@ -2641,6 +2641,10 @@ export interface QuoteItem {
   };
   travelDate: string;
   serviceTime?: string;
+  serviceDurationHours?: number;
+  meal?: string;
+  tripType?: 'ONE_WAY' | 'ROUND_TRIP';
+  quantity?: number;
   dayNumber?: number;
   dayId?: string;
   itineraryDayId?: string;

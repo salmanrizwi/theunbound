@@ -2,7 +2,8 @@ import React, { useState, useMemo } from 'react';
 import { Product, QuoteItem, CurrencyCode, VehicleMaster } from '../../types';
 import { useQuotation } from '../../context/QuotationContext';
 import { useAuth } from '../../context/AuthContext';
-import { formatCurrency, calculateProductPrice, calculateB2BAgentPrice, convertCurrency } from '../../services/pricingEngine';
+import { formatCurrency, calculateProductPrice, calculateProductPriceForAgent } from '../../services/pricingEngine';
+import { currencyEngine } from '../../services/currencyEngine';
 import { generateConfigurationIdentity, getActiveUpsellsForProduct, createUpsellSnapshot } from '../../services/configuratorRegistry';
 import { getInventoryDisplayName } from '../../utils/inventoryDisplayHelpers';
 import { operationalMasterInventory } from '../../services/operationalMasterInventoryService';
@@ -67,7 +68,7 @@ export const TransferConfigurator: React.FC<TransferConfiguratorProps> = ({
   onClose,
   onSuccess
 }) => {
-  const { currency, addProductToQuote, updateQuoteItem } = useQuotation();
+  const { currency, addProductToQuote, updateQuoteItem, agencyPricingOverride } = useQuotation();
   const { user } = useAuth();
 
   const product: Product = itemOrProduct?.product || itemOrProduct;
@@ -232,36 +233,45 @@ export const TransferConfigurator: React.FC<TransferConfiguratorProps> = ({
     );
   };
 
-  // Centralized Authoritative Pricing Calculation exclusively from Step 3 Matched Row
+  // Centralized Authoritative Pricing Calculation via Central Pricing Engine
+  const pricingFn = user?.role === 'B2B_AGENT' ? calculateProductPriceForAgent : calculateProductPrice;
+
   const pricing = useMemo(() => {
-    if (!product) return { grossSellingPrice: 0, finalPrice: 0, baseSelling: 0, addonsCost: 0, currency };
+    if (!product) {
+      return {
+        grossSellingPrice: 0,
+        finalPrice: 0,
+        baseSelling: 0,
+        addonsCost: 0,
+        currency,
+        matchedTier: undefined,
+        pricingError: 'Product record unavailable.' as string | null
+      };
+    }
 
-    let baseSelling = 0;
-    let currencyToUse = product.currency || 'USD';
-    let matchedTierSnapshot = matchedTier;
+    if (step3Tiers.length > 0 && !matchedTier) {
+      return {
+        grossSellingPrice: 0,
+        finalPrice: 0,
+        baseSelling: 0,
+        addonsCost: 0,
+        currency,
+        matchedTier: undefined,
+        pricingError: `No pricing configured for ${vehicleName} for ${totalPax} passengers.`
+      };
+    }
 
-    if (step3Tiers.length > 0) {
-      if (!matchedTier) {
-        return { grossSellingPrice: 0, finalPrice: 0, baseSelling: 0, addonsCost: 0, currency };
-      }
-      const tierNett = matchedTier.supplierNett !== undefined ? matchedTier.supplierNett : (matchedTier.nettPrice !== undefined ? matchedTier.nettPrice : matchedTier.netCostPerPax || 0);
-      const marginPct = matchedTier.marginValue !== undefined ? matchedTier.marginValue : (product.b2bAgentMarkupPercent ?? product.defaultMarkupPercent ?? 20);
-      const taxPct = matchedTier.taxValue !== undefined ? matchedTier.taxValue : (product.taxPercent ?? 10);
-      const feePct = matchedTier.serviceChargeValue !== undefined ? matchedTier.serviceChargeValue : (product.serviceFeeFixed ?? 0);
-      currencyToUse = matchedTier.currency || product.currency || 'USD';
+    try {
+      const agencyOverrideParams = {
+        ...(agencyPricingOverride?.companyId ? { companyId: agencyPricingOverride.companyId } : {}),
+        ...(agencyPricingOverride?.agencyName ? { agencyName: agencyPricingOverride.agencyName } : {}),
+        ...(agencyPricingOverride?.productLevelMarginEnabled !== undefined ? { productLevelMarginEnabled: agencyPricingOverride.productLevelMarginEnabled } : {}),
+        ...(agencyPricingOverride?.agentLevelMarginPercent !== undefined ? { customAgentMarginPercent: agencyPricingOverride.agentLevelMarginPercent } : {})
+      };
 
-      const b2bCalc = calculateB2BAgentPrice({
-        nettCost: tierNett,
-        marginPercent: marginPct,
-        taxPercent: taxPct,
-        serviceFeePercent: feePct,
-        currency: currencyToUse as CurrencyCode
-      });
-      baseSelling = convertCurrency(b2bCalc.price, currencyToUse as CurrencyCode, currency);
-    } else {
-      // Fallback if no Step 3 tiers are defined
-      const calc = calculateProductPrice(product, {
+      const calc = pricingFn(product, {
         productId: product.id,
+        pricingTier: user && user.role !== 'PUBLIC' ? 'B2B' : 'B2C',
         adults,
         children,
         infants,
@@ -269,54 +279,54 @@ export const TransferConfigurator: React.FC<TransferConfiguratorProps> = ({
         targetCurrency: currency,
         user,
         selectedAddonIds: selectedAddons,
-        selectedUpsellIds: selectedAddons
-      });
+        selectedUpsellIds: selectedAddons,
+        vehicleId: selectedVehicle?.id || selectedVehicleId,
+        ...agencyOverrideParams
+      } as any);
+
+      if ((calc as any)?.fxDetails?.isValid === false) {
+        return {
+          grossSellingPrice: 0,
+          finalPrice: 0,
+          baseSelling: 0,
+          addonsCost: 0,
+          currency,
+          matchedTier,
+          pricingError: (calc as any).fxDetails.validationError || `FX conversion rate unavailable for ${product.currency || 'USD'} → ${currency}.`
+        };
+      }
+
+      const addonsCost = calc.addonsSubtotalSelling || 0;
+      const finalPrice = calc.finalTotalSellingPrice || 0;
+      const baseSelling = Math.max(0, finalPrice - addonsCost);
+
       return {
-        grossSellingPrice: calc.finalTotalSellingPrice,
-        finalPrice: calc.finalTotalSellingPrice,
-        baseSelling: calc.adultsSubtotalSelling,
-        addonsCost: calc.addonsSubtotalSelling || 0,
+        grossSellingPrice: finalPrice,
+        finalPrice,
+        baseSelling,
+        addonsCost,
         currency: calc.currency,
-        calcResult: calc
+        matchedTier,
+        calcResult: calc,
+        pricingError: null as string | null
+      };
+    } catch (err: any) {
+      return {
+        grossSellingPrice: 0,
+        finalPrice: 0,
+        baseSelling: 0,
+        addonsCost: 0,
+        currency,
+        matchedTier,
+        pricingError: err?.message || 'Unable to calculate transfer price.'
       };
     }
-
-    // Addons calculation
-    let addonsCost = 0;
-    if (selectedAddons.length > 0) {
-      const upsells = availableUpsells.filter(u => selectedAddons.includes(u.id));
-      for (const u of upsells) {
-        const isPerBooking = u.priceType === 'PER_BOOKING' || u.priceType === 'PER_VEHICLE';
-        const quantity = isPerBooking ? 1 : (adults + children);
-        const unitCost = u.netCost !== undefined ? u.netCost : u.price;
-        // Calculate B2B price for addon
-        const addonPrice = calculateB2BAgentPrice({
-          nettCost: unitCost * quantity,
-          marginPercent: product.b2bAgentMarkupPercent ?? product.defaultMarkupPercent ?? 20,
-          taxPercent: product.taxPercent ?? 10,
-          serviceFeePercent: product.serviceFeeFixed ?? 0,
-          currency: u.currency || product.currency || 'USD'
-        }).price;
-        addonsCost += convertCurrency(addonPrice, u.currency || product.currency || 'USD', currency);
-      }
-    }
-
-    const finalPrice = baseSelling + addonsCost;
-
-    return {
-      grossSellingPrice: finalPrice,
-      finalPrice: finalPrice,
-      baseSelling,
-      addonsCost,
-      currency,
-      matchedTier: matchedTierSnapshot
-    };
-  }, [product, step3Tiers, matchedTier, adults, children, infants, travelDate, selectedAddons, currency, user, availableUpsells]);
+  }, [product, pricingFn, step3Tiers.length, matchedTier, vehicleName, totalPax, adults, children, infants, travelDate, selectedAddons, selectedVehicle?.id, selectedVehicleId, currency, user, agencyPricingOverride]);
 
   if (!isOpen || !product) return null;
 
   const handleSave = () => {
-    if (isCapacityExceeded) return;
+    if (isCapacityExceeded || pricing.pricingError) return;
 
     const configIdentity = generateConfigurationIdentity(
       'Transfers',
@@ -363,6 +373,9 @@ export const TransferConfigurator: React.FC<TransferConfiguratorProps> = ({
       matchedTierId: matchedTier?.id || null
     };
 
+    const activeVehicleId = selectedVehicle?.id || selectedVehicleId;
+    const activeVehicleName = selectedVehicle?.name || vehicleName;
+
     if (isEditing && existingQuoteItemId) {
       updateQuoteItem(existingQuoteItemId, product, {
         adults,
@@ -370,10 +383,26 @@ export const TransferConfigurator: React.FC<TransferConfiguratorProps> = ({
         infants,
         travelDate,
         serviceTime: pickupTime,
-        notes: `${originHubName} ➔ ${destinationHubName} (${vehicleName}) ${flightNumber ? `| Flight: ${flightNumber}` : ''}. ${specialInstructions}`,
+        notes: `${originHubName} ➔ ${destinationHubName} (${activeVehicleName}) ${flightNumber ? `| Flight: ${flightNumber}` : ''}. ${specialInstructions}`,
         selectedAddonIds: selectedAddons,
         selectedUpsellIds: selectedAddons,
-        selectedUpsellSnapshots: selectedUpsellSnapshots as any
+        selectedUpsellSnapshots: selectedUpsellSnapshots as any,
+        configuration_id: configIdentity.configuration_id,
+        configuration_snapshot: configurationPayload,
+        pricing_snapshot: pricing,
+        currency_snapshot: pricing.currency,
+        category: 'Transfers',
+        service_type: 'TRANSFER_CONFIGURATOR',
+        vehicleId: activeVehicleId,
+        vehicleNameSnapshot: activeVehicleName,
+        vehicleTypeSnapshot: vehicleType,
+        vehicleCapacitySnapshot: masterCapacity,
+        metadata: {
+          configuration_payload: configurationPayload,
+          configurator_type: 'TRANSFER_CONFIGURATOR',
+          vehicleId: activeVehicleId,
+          vehicleName: activeVehicleName
+        }
       });
     } else {
       addProductToQuote(product, {
@@ -382,7 +411,7 @@ export const TransferConfigurator: React.FC<TransferConfiguratorProps> = ({
         infants,
         travelDate,
         serviceTime: pickupTime,
-        notes: `${originHubName} ➔ ${destinationHubName} (${vehicleName}) ${flightNumber ? `| Flight: ${flightNumber}` : ''}. ${specialInstructions}`,
+        notes: `${originHubName} ➔ ${destinationHubName} (${activeVehicleName}) ${flightNumber ? `| Flight: ${flightNumber}` : ''}. ${specialInstructions}`,
         selectedAddonIds: selectedAddons,
         selectedUpsellIds: selectedAddons,
         selectedUpsellSnapshots: selectedUpsellSnapshots as any,
@@ -390,11 +419,18 @@ export const TransferConfigurator: React.FC<TransferConfiguratorProps> = ({
         configuration_id: configIdentity.configuration_id,
         configuration_snapshot: configurationPayload,
         pricing_snapshot: pricing,
+        currency_snapshot: pricing.currency,
         category: 'Transfers',
         service_type: 'TRANSFER_CONFIGURATOR',
+        vehicleId: activeVehicleId,
+        vehicleNameSnapshot: activeVehicleName,
+        vehicleTypeSnapshot: vehicleType,
+        vehicleCapacitySnapshot: masterCapacity,
         metadata: {
           configuration_payload: configurationPayload,
-          configurator_type: 'TRANSFER_CONFIGURATOR'
+          configurator_type: 'TRANSFER_CONFIGURATOR',
+          vehicleId: activeVehicleId,
+          vehicleName: activeVehicleName
         }
       });
     }
@@ -717,7 +753,17 @@ export const TransferConfigurator: React.FC<TransferConfiguratorProps> = ({
                       <div className="flex-1 min-w-0">
                         <div className="font-bold text-xs leading-snug">{upsell.name}</div>
                         <div className="text-[10px] text-slate-500 mt-0.5">
-                          +{formatCurrency(convertCurrency(upsell.price, ((upsell as any).currency || product.currency || 'USD') as CurrencyCode, currency), currency)} {upsell.priceType === 'PER_BOOKING' ? '(Total)' : '/ person'}
+                          {(() => {
+                            const upMeta = currencyEngine.convertWithMetadata(
+                              upsell.price,
+                              ((upsell as any).currency || product.currency || 'USD') as CurrencyCode,
+                              currency
+                            );
+                            if (!upMeta.isValid) {
+                              return <span className="text-rose-600 font-semibold">FX Unavailable</span>;
+                            }
+                            return `+${formatCurrency(upMeta.convertedAmount, currency)} ${upsell.priceType === 'PER_BOOKING' ? '(Total)' : '/ person'}`;
+                          })()}
                         </div>
                       </div>
                     </button>
@@ -740,6 +786,13 @@ export const TransferConfigurator: React.FC<TransferConfiguratorProps> = ({
               className="w-full p-2.5 bg-slate-50 border border-slate-200 rounded-xl text-xs text-slate-800"
             />
           </div>
+
+          {pricing.pricingError && !isCapacityExceeded && (
+            <div className="p-3 rounded-xl bg-rose-50 border border-rose-300 text-rose-900 text-xs flex items-start space-x-2">
+              <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+              <span>{pricing.pricingError}</span>
+            </div>
+          )}
         </div>
 
         {/* MODAL FOOTER (STICKY PRICE SUMMARY & ACTIONS) */}
@@ -769,9 +822,9 @@ export const TransferConfigurator: React.FC<TransferConfiguratorProps> = ({
             <button
               type="button"
               onClick={handleSave}
-              disabled={isCapacityExceeded}
+              disabled={isCapacityExceeded || Boolean(pricing.pricingError)}
               className={`px-6 py-2.5 rounded-xl text-xs font-black shadow-lg transition-all cursor-pointer flex items-center space-x-1.5 ${
-                isCapacityExceeded
+                isCapacityExceeded || Boolean(pricing.pricingError)
                   ? 'bg-slate-800 text-slate-500 cursor-not-allowed border border-slate-700'
                   : 'bg-[#00C6A6] text-slate-950 hover:bg-[#008972]'
               }`}

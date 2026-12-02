@@ -35,6 +35,7 @@ export const TicketTypePricingModule: React.FC<TicketTypePricingModuleProps> = (
         adultNetPrice: 45,
         childNetPrice: 25,
         infantNetPrice: 0,
+        currency,
         buyerMarkupPercent: buyerMarkupPercent || 30,
         b2bAgentMarkupPercent: b2bAgentMarkupPercent || 20,
         redemptionMethod: 'INSTANT_QR_VOUCHER',
@@ -48,6 +49,7 @@ export const TicketTypePricingModule: React.FC<TicketTypePricingModuleProps> = (
         adultNetPrice: 85,
         childNetPrice: 50,
         infantNetPrice: 0,
+        currency,
         buyerMarkupPercent: buyerMarkupPercent || 30,
         b2bAgentMarkupPercent: b2bAgentMarkupPercent || 20,
         redemptionMethod: 'INSTANT_QR_VOUCHER',
@@ -71,6 +73,7 @@ export const TicketTypePricingModule: React.FC<TicketTypePricingModuleProps> = (
       adultNetPrice: 50,
       childNetPrice: 30,
       infantNetPrice: 0,
+      currency,
       buyerMarkupPercent: buyerMarkupPercent || 30,
       b2bAgentMarkupPercent: b2bAgentMarkupPercent || 20,
       redemptionMethod: 'INSTANT_QR_VOUCHER',
@@ -85,7 +88,7 @@ export const TicketTypePricingModule: React.FC<TicketTypePricingModuleProps> = (
 
   const updateTicketTier = (index: number, patch: Partial<TicketTierPrice>) => {
     const updated = [...(currentConfig.ticketTiers || [])];
-    updated[index] = { ...updated[index], ...patch };
+    updated[index] = { ...updated[index], ...patch, currency };
     onChange({
       ...currentConfig,
       ticketTiers: updated

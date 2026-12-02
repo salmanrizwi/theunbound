@@ -2,7 +2,8 @@ import React, { useState, useMemo } from 'react';
 import { Product, QuoteItem, CurrencyCode, VehicleMaster } from '../../types';
 import { useQuotation } from '../../context/QuotationContext';
 import { useAuth } from '../../context/AuthContext';
-import { formatCurrency, convertCurrency, calculateProductPrice, calculateB2BAgentPrice } from '../../services/pricingEngine';
+import { formatCurrency, calculateProductPrice, calculateProductPriceForAgent } from '../../services/pricingEngine';
+import { currencyEngine } from '../../services/currencyEngine';
 import { generateConfigurationIdentity, getActiveUpsellsForProduct, createUpsellSnapshot } from '../../services/configuratorRegistry';
 import { operationalMasterInventory } from '../../services/operationalMasterInventoryService';
 import { operationalAssetEligibility } from '../../services/operationalAssetEligibilityService';
@@ -74,7 +75,7 @@ export const PrivateTourConfigurator: React.FC<PrivateTourConfiguratorProps> = (
   onClose,
   onSuccess
 }) => {
-  const { currency, addProductToQuote, updateQuoteItem } = useQuotation();
+  const { currency, addProductToQuote, updateQuoteItem, agencyPricingOverride } = useQuotation();
   const { user } = useAuth();
 
   const product: Product = itemOrProduct?.product || itemOrProduct;
@@ -252,41 +253,33 @@ export const PrivateTourConfigurator: React.FC<PrivateTourConfiguratorProps> = (
   };
 
   // Centralized Authoritative Pricing Calculation
+  const pricingFn = user?.role === 'B2B_AGENT' ? calculateProductPriceForAgent : calculateProductPrice;
+
   const pricing = useMemo(() => {
-    if (!product) return { grossSellingPrice: 0, finalPrice: 0, baseSelling: 0, addonsCost: 0, currency, netCost: 0 };
+    if (!product) {
+      return {
+        grossSellingPrice: 0,
+        finalPrice: 0,
+        baseSelling: 0,
+        addonsCost: 0,
+        currency,
+        netCost: 0,
+        matchedTier,
+        pricingError: 'Product record unavailable.' as string | null
+      };
+    }
 
-    let baseSelling = 0;
-    let netCost = 0;
-    const currencyToUse = product.currency || currency || 'USD';
+    try {
+      const agencyOverrideParams = {
+        ...(agencyPricingOverride?.companyId ? { companyId: agencyPricingOverride.companyId } : {}),
+        ...(agencyPricingOverride?.agencyName ? { agencyName: agencyPricingOverride.agencyName } : {}),
+        ...(agencyPricingOverride?.productLevelMarginEnabled !== undefined ? { productLevelMarginEnabled: agencyPricingOverride.productLevelMarginEnabled } : {}),
+        ...(agencyPricingOverride?.agentLevelMarginPercent !== undefined ? { customAgentMarginPercent: agencyPricingOverride.agentLevelMarginPercent } : {})
+      };
 
-    if (step3Tiers.length > 0 && matchedTier) {
-      const tierNett = matchedTier.supplierNett !== undefined 
-        ? matchedTier.supplierNett 
-        : (matchedTier.nettPrice !== undefined 
-          ? matchedTier.nettPrice 
-          : (matchedTier.netCostPerPax || 0));
-      const marginPct = matchedTier.marginValue !== undefined 
-        ? matchedTier.marginValue 
-        : (product.b2bAgentMarkupPercent ?? product.defaultMarkupPercent ?? 20);
-      const taxPct = matchedTier.taxValue !== undefined 
-        ? matchedTier.taxValue 
-        : (product.taxPercent ?? 10);
-      const feePct = matchedTier.serviceChargeValue !== undefined 
-        ? matchedTier.serviceChargeValue 
-        : (product.serviceFeeFixed ?? 0);
-
-      const b2bCalc = calculateB2BAgentPrice({
-        nettCost: tierNett,
-        marginPercent: marginPct,
-        taxPercent: taxPct,
-        serviceFeePercent: feePct,
-        currency: currencyToUse
-      });
-      baseSelling = convertCurrency(b2bCalc.price, currencyToUse as CurrencyCode, currency);
-      netCost = convertCurrency(tierNett, currencyToUse as CurrencyCode, currency);
-    } else {
-      const calc = calculateProductPrice(product, {
+      const calc = pricingFn(product, {
         productId: product.id,
+        pricingTier: user && user.role !== 'PUBLIC' ? 'B2B' : 'B2C',
         adults,
         children,
         infants,
@@ -295,39 +288,58 @@ export const PrivateTourConfigurator: React.FC<PrivateTourConfiguratorProps> = (
         user,
         selectedAddonIds: selectedAddons,
         selectedUpsellIds: selectedAddons,
-        vehicleId: selectedVehicleId
+        vehicleId: selectedVehicle?.id || selectedVehicleId,
+        ...agencyOverrideParams
       } as any);
 
-      baseSelling = calc.finalTotalSellingPrice;
-      netCost = calc.totalNetCost || 0;
+      if ((calc as any)?.fxDetails?.isValid === false) {
+        return {
+          grossSellingPrice: 0,
+          finalPrice: 0,
+          baseSelling: 0,
+          addonsCost: 0,
+          currency,
+          netCost: 0,
+          matchedTier,
+          pricingError: (calc as any).fxDetails.validationError || `FX conversion rate unavailable for ${product.currency || 'USD'} → ${currency}.`
+        };
+      }
+
+      const addonsCost = calc.addonsSubtotalSelling || 0;
+      const grossSellingPrice = calc.finalTotalSellingPrice || 0;
+      const baseSelling = Math.max(0, grossSellingPrice - addonsCost);
+
+      return {
+        grossSellingPrice,
+        finalPrice: grossSellingPrice,
+        baseSelling,
+        addonsCost,
+        netCost: (calc as any).totalNetCost || 0,
+        currency: calc.currency,
+        matchedTier,
+        calcResult: calc,
+        pricingError: null as string | null
+      };
+    } catch (err: any) {
+      return {
+        grossSellingPrice: 0,
+        finalPrice: 0,
+        baseSelling: 0,
+        addonsCost: 0,
+        currency,
+        netCost: 0,
+        matchedTier,
+        pricingError: err?.message || 'Unable to calculate price via central pricing engine.'
+      };
     }
-
-    const addonsCost = selectedAddons.reduce((sum, id) => {
-      const u = availableUpsells.find(x => x.id === id);
-      if (!u) return sum;
-      const rawAddonAmount = u.priceType === 'PER_BOOKING' ? u.price : u.price * totalPax;
-      return sum + convertCurrency(rawAddonAmount, ((u as any).currency || product.currency || 'USD') as CurrencyCode, currency);
-    }, 0);
-
-    const grossSellingPrice = baseSelling + (matchedTier ? addonsCost : 0);
-
-    return {
-      grossSellingPrice,
-      finalPrice: grossSellingPrice,
-      baseSelling,
-      addonsCost,
-      netCost,
-      currency,
-      matchedTier
-    };
-  }, [product, adults, children, infants, travelDate, selectedAddons, selectedVehicleId, step3Tiers, matchedTier, currency, user, totalPax, availableUpsells]);
+  }, [product, pricingFn, adults, children, infants, travelDate, selectedAddons, selectedVehicle?.id, selectedVehicleId, matchedTier, currency, user, agencyPricingOverride]);
 
   const canViewInternalCosts = canUserViewInternalCostBreakdown(user);
 
   if (!isOpen || !product) return null;
 
   const handleSave = () => {
-    if (isCapacityExceeded || isSelectedVehicleInactive) return;
+    if (isCapacityExceeded || isSelectedVehicleInactive || pricing.pricingError) return;
 
     const configIdentity = generateConfigurationIdentity(
       'Private Tours',
@@ -381,15 +393,20 @@ export const PrivateTourConfigurator: React.FC<PrivateTourConfiguratorProps> = (
         selectedAddonIds: selectedAddons,
         selectedUpsellIds: selectedAddons,
         selectedUpsellSnapshots: selectedUpsellSnapshots as any,
+        configuration_id: configIdentity.configuration_id,
         configuration_snapshot: configurationPayload,
-        vehicleId: selectedVehicle?.id,
+        pricing_snapshot: pricing,
+        currency_snapshot: pricing.currency,
+        category: 'Private Tours',
+        service_type: 'PRIVATE_TOUR_CONFIGURATOR',
+        vehicleId: selectedVehicle?.id || selectedVehicleId,
         vehicleNameSnapshot: vehicleName,
         vehicleTypeSnapshot: vehicleType,
         vehicleCapacitySnapshot: masterCapacity,
         metadata: {
           configuration_payload: configurationPayload,
           configurator_type: 'PRIVATE_TOUR_CONFIGURATOR',
-          vehicleId: selectedVehicle?.id,
+          vehicleId: selectedVehicle?.id || selectedVehicleId,
           vehicleName
         }
       });
@@ -408,16 +425,17 @@ export const PrivateTourConfigurator: React.FC<PrivateTourConfiguratorProps> = (
         configuration_id: configIdentity.configuration_id,
         configuration_snapshot: configurationPayload,
         pricing_snapshot: pricing,
+        currency_snapshot: pricing.currency,
         category: 'Private Tours',
         service_type: 'PRIVATE_TOUR_CONFIGURATOR',
-        vehicleId: selectedVehicle?.id,
+        vehicleId: selectedVehicle?.id || selectedVehicleId,
         vehicleNameSnapshot: vehicleName,
         vehicleTypeSnapshot: vehicleType,
         vehicleCapacitySnapshot: masterCapacity,
         metadata: {
           configuration_payload: configurationPayload,
           configurator_type: 'PRIVATE_TOUR_CONFIGURATOR',
-          vehicleId: selectedVehicle?.id,
+          vehicleId: selectedVehicle?.id || selectedVehicleId,
           vehicleName
         }
       });
@@ -856,7 +874,17 @@ export const PrivateTourConfigurator: React.FC<PrivateTourConfiguratorProps> = (
                       <div className="flex-1 min-w-0">
                         <div className="font-bold text-xs leading-snug">{upsell.name}</div>
                         <div className="text-[10px] text-slate-500 mt-0.5">
-                          +{formatCurrency(convertCurrency(upsell.price, ((upsell as any).currency || product.currency || 'USD') as CurrencyCode, currency), currency)} {upsell.priceType === 'PER_BOOKING' ? '(Total)' : '/ person'}
+                          {(() => {
+                            const upMeta = currencyEngine.convertWithMetadata(
+                              upsell.price,
+                              ((upsell as any).currency || product.currency || 'USD') as CurrencyCode,
+                              currency
+                            );
+                            if (!upMeta.isValid) {
+                              return <span className="text-rose-600 font-semibold">FX Unavailable</span>;
+                            }
+                            return `+${formatCurrency(upMeta.convertedAmount, currency)} ${upsell.priceType === 'PER_BOOKING' ? '(Total)' : '/ person'}`;
+                          })()}
                         </div>
                       </div>
                     </button>
@@ -879,6 +907,13 @@ export const PrivateTourConfigurator: React.FC<PrivateTourConfiguratorProps> = (
               className="w-full p-2.5 bg-slate-50 border border-slate-200 rounded-xl text-xs text-slate-800"
             />
           </div>
+
+          {pricing.pricingError && (
+            <div className="p-3 rounded-xl bg-rose-50 border border-rose-300 text-rose-900 text-xs flex items-start space-x-2">
+              <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+              <span>{pricing.pricingError}</span>
+            </div>
+          )}
         </div>
 
         {/* MODAL FOOTER */}
@@ -910,12 +945,12 @@ export const PrivateTourConfigurator: React.FC<PrivateTourConfiguratorProps> = (
             >
               Cancel
             </button>
-            <button
+              <button
               type="button"
               onClick={handleSave}
-              disabled={isCapacityExceeded || isSelectedVehicleInactive}
+              disabled={isCapacityExceeded || isSelectedVehicleInactive || Boolean(pricing.pricingError)}
               className={`px-6 py-2.5 rounded-xl text-xs font-black shadow-lg transition-all flex items-center space-x-1.5 ${
-                isCapacityExceeded || isSelectedVehicleInactive
+                isCapacityExceeded || isSelectedVehicleInactive || Boolean(pricing.pricingError)
                   ? 'bg-slate-800 text-slate-500 cursor-not-allowed border border-slate-700'
                   : 'bg-amber-400 text-slate-950 hover:bg-amber-300 cursor-pointer'
               }`}

@@ -921,6 +921,25 @@ export const ProductUpdateWorkspace: React.FC<ProductUpdateWorkspaceProps> = ({
       pricingMethod: isCap ? 'capacity_based' : (activeCategory === 'Guides' ? 'hourly_based' : 'per_person'),
       currency: chosenCurrency,
       nativeCurrency: chosenCurrency,
+      ticketConfig: activeCategory === 'Tickets' && formData.ticketConfig?.ticketTiers
+        ? {
+            ...formData.ticketConfig,
+            ticketTiers: formData.ticketConfig.ticketTiers.map(t => ({
+              ...t,
+              currency: chosenCurrency,
+              sellingPriceStartingFrom: calculateSellingPrice(t.adultNetPrice, effectiveMargin)
+            }))
+          }
+        : formData.ticketConfig,
+      configuration: formData.configuration?.configuration_data
+        ? {
+            ...formData.configuration,
+            configuration_data: {
+              ...formData.configuration.configuration_data,
+              currency: chosenCurrency
+            }
+          }
+        : formData.configuration,
       adultNetPrice: syncedNet,
       adultNettCost: syncedNet,
       tieredPricing: isCap ? syncedTiers : (formData.tieredPricing || []),
@@ -1141,6 +1160,25 @@ export const ProductUpdateWorkspace: React.FC<ProductUpdateWorkspaceProps> = ({
       }),
       currency: chosenCurrency,
       nativeCurrency: chosenCurrency,
+      ticketConfig: activeCategory === 'Tickets' && formData.ticketConfig?.ticketTiers
+        ? {
+            ...formData.ticketConfig,
+            ticketTiers: formData.ticketConfig.ticketTiers.map(t => ({
+              ...t,
+              currency: chosenCurrency,
+              sellingPriceStartingFrom: calculateSellingPrice(t.adultNetPrice, effectiveMargin)
+            }))
+          }
+        : formData.ticketConfig,
+      configuration: formData.configuration?.configuration_data
+        ? {
+            ...formData.configuration,
+            configuration_data: {
+              ...formData.configuration.configuration_data,
+              currency: chosenCurrency
+            }
+          }
+        : formData.configuration,
       images: cleanedImages,
       heroImage: canonicalPrimaryUrl,
       imageUrl: canonicalPrimaryUrl,
@@ -1881,7 +1919,33 @@ export const ProductUpdateWorkspace: React.FC<ProductUpdateWorkspaceProps> = ({
           <PricingConfigurationComponent
             category={activeCategory}
             currency={formData.currency || formData.nativeCurrency || 'USD'}
-            onCurrencyChange={(curr) => setFormData(prev => ({ ...prev, currency: curr, nativeCurrency: curr }))}
+            onCurrencyChange={(curr) => setFormData(prev => ({
+              ...prev,
+              currency: curr,
+              nativeCurrency: curr,
+              ...(prev.ticketConfig?.ticketTiers
+                ? {
+                    ticketConfig: {
+                      ...prev.ticketConfig,
+                      ticketTiers: prev.ticketConfig.ticketTiers.map(t => ({
+                        ...t,
+                        currency: curr
+                      }))
+                    }
+                  }
+                : {}),
+              ...(prev.configuration?.configuration_data
+                ? {
+                    configuration: {
+                      ...prev.configuration,
+                      configuration_data: {
+                        ...prev.configuration.configuration_data,
+                        currency: curr
+                      }
+                    }
+                  }
+                : {})
+            }))}
             status={formData.status}
             b2bAgentMarginPercent={formData.b2bAgentMarkupPercent ?? formData.defaultMarkupPercent ?? 0}
             onB2bAgentMarginChange={(margin) => setFormData(prev => ({ ...prev, b2bAgentMarkupPercent: margin, defaultMarkupPercent: margin }))}

@@ -871,6 +871,117 @@ export function calculateB2BAgentPrice(input: B2BPriceInput): B2BPriceResult {
 const deliveredPriceCache = sharedDeliveredPriceCache as Map<string, { result: DeliveredPriceInfo; timestamp: number }>;
 const MAX_DELIVERED_CACHE_SIZE = 1500;
 
+export function isTicketCategoryProduct(product: Partial<Product> | any): boolean {
+  if (!product) return false;
+  const cat = String(product.category || '').trim().toLowerCase();
+  const pt = String(product.productType || '').trim().toLowerCase();
+  return cat === 'tickets' || cat === 'ticket' || pt === 'tickets' || pt === 'ticket';
+}
+
+/**
+ * Authoritative Source Currency Resolution for Tickets Category Products.
+ * Rules:
+ *  1. Product native currency (`product.nativeCurrency` || `product.currency`) is authoritative.
+ *  2. Never assume `'USD'` or `'JPY'` when both `nativeCurrency` and `currency` are missing or invalid (fail closed).
+ *  3. Guard against stale/corrupted single-currency tier metadata (e.g. legacy `'USD'` stamped on a `'JPY'` ticket):
+ *     only allow `matchedTier.currency` to override `productBaseCode` if the product defines genuine
+ *     multi-currency tiers (2+ distinct supported currencies across `ticketConfig.ticketTiers`).
+ */
+export function resolveAuthoritativeTicketSourceCurrency(
+  product: Partial<Product> | any,
+  matchedTier?: { id?: string; name?: string; currency?: any; adultNetPrice?: number } | null
+): {
+  isValid: boolean;
+  currency?: CurrencyCode;
+  usedTierOverride?: boolean;
+  error?: string;
+} {
+  if (!product) {
+    return { isValid: false, error: 'Ticket product record is missing.' };
+  }
+
+  const productLabel = product.name || product.sku || product.id || 'Ticket Product';
+  const rawNative = product.nativeCurrency;
+  const rawCurrency = product.currency;
+
+  const hasRawNative = rawNative !== undefined && rawNative !== null && String(rawNative).trim() !== '';
+  const hasRawCurrency = rawCurrency !== undefined && rawCurrency !== null && String(rawCurrency).trim() !== '';
+
+  let prodNativeCode: CurrencyCode | undefined;
+  if (hasRawNative) {
+    const res = currencyEngine.resolveIsoCurrencyCode(rawNative);
+    if (!res.isSupported || !res.code) {
+      return {
+        isValid: false,
+        error: `Unsupported or invalid native currency "${String(rawNative)}" on ticket "${productLabel}".`
+      };
+    }
+    prodNativeCode = res.code;
+  }
+
+  let prodCurrencyCode: CurrencyCode | undefined;
+  if (hasRawCurrency) {
+    const res = currencyEngine.resolveIsoCurrencyCode(rawCurrency);
+    if (!res.isSupported || !res.code) {
+      return {
+        isValid: false,
+        error: `Unsupported or invalid currency "${String(rawCurrency)}" on ticket "${productLabel}".`
+      };
+    }
+    prodCurrencyCode = res.code;
+  }
+
+  const productBaseCode = prodNativeCode || prodCurrencyCode;
+  if (!productBaseCode) {
+    return {
+      isValid: false,
+      error: `Native currency is missing for ticket "${productLabel}". Admin Product Management configuration is required.`
+    };
+  }
+
+  if (matchedTier?.currency !== undefined && matchedTier.currency !== null && String(matchedTier.currency).trim() !== '') {
+    const tierRes = currencyEngine.resolveIsoCurrencyCode(matchedTier.currency);
+    if (!tierRes.isSupported || !tierRes.code) {
+      return {
+        isValid: false,
+        error: `Unsupported or invalid currency "${String(matchedTier.currency)}" on ticket tier "${matchedTier.name || matchedTier.id || 'selected tier'}" of "${productLabel}".`
+      };
+    }
+
+    if (tierRes.code !== productBaseCode) {
+      const allTiers: any[] = Array.isArray(product.ticketConfig?.ticketTiers)
+        ? product.ticketConfig.ticketTiers
+        : [];
+      const distinctTierCurrencies = new Set<CurrencyCode>();
+      for (const t of allTiers) {
+        if (!t || t.currency === undefined || t.currency === null || String(t.currency).trim() === '') continue;
+        const r = currencyEngine.resolveIsoCurrencyCode(t.currency);
+        if (r.isSupported && r.code) {
+          distinctTierCurrencies.add(r.code);
+        }
+      }
+
+      if (distinctTierCurrencies.size > 1) {
+        return {
+          isValid: true,
+          currency: tierRes.code,
+          usedTierOverride: true
+        };
+      }
+
+      console.warn(
+        `[PricingEngine] Ignoring mismatched single-currency ticket tier currency "${tierRes.code}" for "${productLabel}" (${product.id || ''}); retaining authoritative product native currency "${productBaseCode}".`
+      );
+    }
+  }
+
+  return {
+    isValid: true,
+    currency: productBaseCode,
+    usedTierOverride: false
+  };
+}
+
 /**
  * Calculates the exact Delivered Selling Price for a product based on:
  * Single commercial customer price: B2B Agent Price
@@ -924,7 +1035,7 @@ export function calculateDeliveredPriceForUser(
   });
 
   // Fast cache lookup (keyed on product, agency margin governance, FX version, surcharge version, and user context)
-  const cacheKey = `${product.id}_${(product as any).updatedAt || (product as any).lastUpdated || ''}_mv${(product as any).marginConfigVersion ?? ''}_${(product as any).b2bAgentMarkupPercent ?? ''}_${(product as any).defaultMarkupPercent ?? ''}_${(product as any).marginType ?? ''}_${(product as any).marginFixed ?? ''}_${(product as any).marginStatus ?? ''}_t${product.taxPercent ?? ''}_sf${(product as any).serviceFeeFixed ?? ''}_sp${(product as any).serviceFeePercent ?? ''}_an${product.adultNetPrice ?? product.adultNettCost ?? ''}_cur${product.currency || 'USD'}_pv${masterDataCache.getVersion('products')}_pmv${masterDataCache.getVersion('product_margin_configs')}_cv${masterDataCache.getVersion('companies')}_uv${masterDataCache.getVersion('system_users')}_fxv${pricingCache.getFxCatalogVersion()}_scv${pricingCache.getSurchargeCatalogVersion()}_apv${pricingCache.getAgencyPricingVersion()}_mode${agencyPricing.activeMarginMode}_${agencyPricing.productLevelMarginEnabled ? 1 : 0}_ag${agencyPricing.agentLevelMarginPercent}_${agencyPricing.lastUpdatedAt || ''}_${user?.id || 'anon'}_${user?.role || 'B2B_AGENT'}_${user?.companyId || ''}_${targetCurrency}`;
+  const cacheKey = `${product.id}_${(product as any).updatedAt || (product as any).lastUpdated || ''}_mv${(product as any).marginConfigVersion ?? ''}_${(product as any).b2bAgentMarkupPercent ?? ''}_${(product as any).defaultMarkupPercent ?? ''}_${(product as any).marginType ?? ''}_${(product as any).marginFixed ?? ''}_${(product as any).marginStatus ?? ''}_t${product.taxPercent ?? ''}_sf${(product as any).serviceFeeFixed ?? ''}_sp${(product as any).serviceFeePercent ?? ''}_an${product.adultNetPrice ?? product.adultNettCost ?? ''}_cur${product.currency || ''}_ncur${product.nativeCurrency || ''}_tcur${product.ticketConfig?.ticketTiers?.[0]?.currency || ''}_pv${masterDataCache.getVersion('products')}_pmv${masterDataCache.getVersion('product_margin_configs')}_cv${masterDataCache.getVersion('companies')}_uv${masterDataCache.getVersion('system_users')}_fxv${pricingCache.getFxCatalogVersion()}_scv${pricingCache.getSurchargeCatalogVersion()}_apv${pricingCache.getAgencyPricingVersion()}_mode${agencyPricing.activeMarginMode}_${agencyPricing.productLevelMarginEnabled ? 1 : 0}_ag${agencyPricing.agentLevelMarginPercent}_${agencyPricing.lastUpdatedAt || ''}_${user?.id || 'anon'}_${user?.role || 'B2B_AGENT'}_${user?.companyId || ''}_${targetCurrency}`;
   const cachedEntry = deliveredPriceCache.get(cacheKey);
   if (cachedEntry) {
     return cachedEntry.result;
@@ -1098,7 +1209,24 @@ export function calculateDeliveredPriceForUser(
   }
 
   const isCapacity = isCapacityBasedProduct(product);
-  const productNativeCurrency = (product.nativeCurrency || product.currency || 'USD') as CurrencyCode;
+  const isTicketProduct = isTicketCategoryProduct(product);
+  const activeTicketTier =
+    isTicketProduct && product.ticketConfig?.ticketTiers && product.ticketConfig.ticketTiers.length > 0
+      ? product.ticketConfig.ticketTiers.find(t => t && t.status !== 'INACTIVE') || product.ticketConfig.ticketTiers[0]
+      : undefined;
+
+  let productNativeCurrency: CurrencyCode;
+  if (isTicketProduct) {
+    const ticketCurrRes = resolveAuthoritativeTicketSourceCurrency(product, activeTicketTier);
+    if (!ticketCurrRes.isValid || !ticketCurrRes.currency) {
+      return cacheResult(
+        makeUnavailableResult(ticketCurrRes.error || 'Price unavailable — missing or invalid ticket native currency')
+      );
+    }
+    productNativeCurrency = ticketCurrRes.currency;
+  } else {
+    productNativeCurrency = (product.nativeCurrency || product.currency || 'USD') as CurrencyCode;
+  }
 
   let baseAdultNet = product.adultNetPrice ?? product.adultNettCost ?? 0;
   const productRates = (product as any).rates;
@@ -1106,11 +1234,8 @@ export function calculateDeliveredPriceForUser(
     const firstRate = productRates[0];
     baseAdultNet = firstRate.netPrice ?? (firstRate as any).adultNetPrice ?? 0;
   }
-  if (!baseAdultNet && product.ticketConfig?.ticketTiers && product.ticketConfig.ticketTiers.length > 0) {
-    const activeTier = product.ticketConfig.ticketTiers.find(t => t && t.status !== 'INACTIVE') || product.ticketConfig.ticketTiers[0];
-    if (activeTier && typeof activeTier.adultNetPrice === 'number') {
-      baseAdultNet = activeTier.adultNetPrice;
-    }
+  if (!baseAdultNet && activeTicketTier && typeof activeTicketTier.adultNetPrice === 'number') {
+    baseAdultNet = activeTicketTier.adultNetPrice;
   }
 
   let baseChildNet = product.childNetPrice ?? product.childNettCost ?? 0;
@@ -1476,7 +1601,10 @@ export function calculateProductPrice(
   let baseAdultNet = product.adultNetPrice ?? product.adultNettCost ?? (product as any).basePrice ?? (product as any).sellingPriceStartingFrom ?? 0;
   let baseChildNet = product.childNetPrice !== undefined ? product.childNetPrice : (product.childNettCost !== undefined ? product.childNettCost : baseAdultNet * 0.5);
   let baseInfantNet = product.infantNetPrice !== undefined ? product.infantNetPrice : (product.infantNettCost !== undefined ? product.infantNettCost : 0);
-  let nativeCurrency = product.nativeCurrency || product.currency || 'USD';
+  const isTicketCategory = isTicketCategoryProduct(product);
+  let nativeCurrency: CurrencyCode = isTicketCategory
+    ? ((product.nativeCurrency || product.currency || '') as CurrencyCode)
+    : ((product.nativeCurrency || product.currency || 'USD') as CurrencyCode);
 
   let authoritativeRateId: string | undefined = (product as any).rateId;
   let authoritativeRateVersion: string | number | undefined = (product as any).version || 1;
@@ -1538,6 +1666,9 @@ export function calculateProductPrice(
     if (matchingTier) {
       baseAdultNet = matchingTier.supplierNett ?? matchingTier.nettPrice ?? matchingTier.netCostPerPax;
       baseChildNet = baseAdultNet * 0.5;
+      if ((matchingTier as any).currency) {
+        nativeCurrency = currencyEngine.normalizeCurrencyCode((matchingTier as any).currency, nativeCurrency);
+      }
     }
   }
 
@@ -1617,6 +1748,10 @@ export function calculateProductPrice(
           : 1;
         vehiclesAllocated = tierVehicles * quantity;
         
+        if ((matchingTierFound as any).currency) {
+          nativeCurrency = currencyEngine.normalizeCurrencyCode((matchingTierFound as any).currency, nativeCurrency);
+        }
+
         // Applicable price comes from the product capacity rule
         const tierNett = matchingTierFound.supplierNett !== undefined 
           ? matchingTierFound.supplierNett 
@@ -1629,6 +1764,9 @@ export function calculateProductPrice(
         // totalOccupiedSeats exceeds configured tiers
         // Determine required vehicles using the Product's configured capacity rules (NOT generic physical vehicle capacity)
         const highestTier = sortedTiers[sortedTiers.length - 1];
+        if ((highestTier as any).currency) {
+          nativeCurrency = currencyEngine.normalizeCurrencyCode((highestTier as any).currency, nativeCurrency);
+        }
         const highestTierCapacity = highestTier.maxPax || genericPhysicalCapacity;
         const highestTierVehicles = highestTier.vehicleCount || 1;
         const capacityPerVehicle = Math.max(1, Math.floor(highestTierCapacity / highestTierVehicles));
@@ -1753,8 +1891,8 @@ export function calculateProductPrice(
       infantNetInNative = baseInfantNet * infants * quantity;
       rawTotalNetCostInNative = adultNetInNative + childNetInNative + infantNetInNative;
     }
-  } else if ((product.category as string) === 'Tickets' || (product.category as string) === 'Ticket' || (product.productType as string) === 'Ticket') {
-    // Ticket Per-Person Pricing Engine (Section 15) — STRICT TIER RESOLUTION (Zero Silent Fallback to Tier 1)
+  } else if (isTicketCategoryProduct(product)) {
+    // Ticket Per-Person Pricing Engine (Section 15) — STRICT TIER & AUTHORITATIVE NATIVE CURRENCY RESOLUTION
     const ticketTiers = product.ticketConfig?.ticketTiers || [];
     const activeTicketTiers = ticketTiers.filter(t => t && t.status !== 'INACTIVE');
     const requestedTierId = String((request as any).ticketTierId || (request as any).tierId || '').trim();
@@ -1786,13 +1924,16 @@ export function calculateProductPrice(
       matchedTier = activeTicketTiers[0];
     }
 
+    const ticketCurrRes = resolveAuthoritativeTicketSourceCurrency(product, matchedTier);
+    if (!ticketCurrRes.isValid || !ticketCurrRes.currency) {
+      throw new Error(ticketCurrRes.error || `Missing or invalid native currency for ticket product "${product.name}".`);
+    }
+    nativeCurrency = ticketCurrRes.currency;
+
     if (matchedTier) {
       selectedTicketTierId = matchedTier.id;
       selectedTicketTierName = matchedTier.name;
       selectedTicketTierDescription = matchedTier.description;
-      if (matchedTier.currency) {
-        nativeCurrency = currencyEngine.normalizeCurrencyCode(matchedTier.currency, nativeCurrency);
-      }
       const adultNett = matchedTier.adultNetPrice !== undefined ? matchedTier.adultNetPrice : baseAdultNet;
       const childNett = matchedTier.childNetPrice !== undefined ? matchedTier.childNetPrice : (adultNett * 0.5);
       const infantNett = matchedTier.infantNetPrice !== undefined ? matchedTier.infantNetPrice : 0;
@@ -1816,6 +1957,8 @@ export function calculateProductPrice(
 
   // Optional Experience Upgrades / Upsells & Add-ons Calculation (Section 20-21)
   let addonsNetInNative = 0;
+  let upsellFxValid = true;
+  let upsellFxError: string | undefined = undefined;
   const activeUpsellIds = request.selectedUpsellIds || request.selectedAddonIds || [];
   
   if (activeUpsellIds.length > 0) {
@@ -1826,18 +1969,30 @@ export function calculateProductPrice(
       );
       for (const upsell of selectedUpsells) {
         const isPerBooking = upsell.priceType === 'PER_BOOKING' || upsell.priceType === 'PER_VEHICLE';
-        const chargeablePax = isPerBooking ? 1 : (isCapacity ? 1 : (adults + children));
+        const chargeablePax = isPerBooking ? 1 : (upsell.priceType === 'PER_PERSON' ? (adults + children) : (isCapacity ? 1 : (adults + children)));
         const unitCost = upsell.netCost !== undefined ? upsell.netCost : upsell.price;
-        const upsellAmountConverted = convertCurrency(unitCost * chargeablePax * quantity, upsell.currency || nativeCurrency, nativeCurrency);
-        addonsNetInNative += upsellAmountConverted;
+        const upsellCurrency = currencyEngine.normalizeCurrencyCode(upsell.currency || nativeCurrency, nativeCurrency);
+        const upMeta = currencyEngine.convertWithMetadata(unitCost * chargeablePax * quantity, upsellCurrency, nativeCurrency);
+        if (!upMeta.isValid) {
+          upsellFxValid = false;
+          upsellFxError = upsellFxError || upMeta.error || `Missing exchange rate for upsell ${upsellCurrency} -> ${nativeCurrency}`;
+        } else {
+          addonsNetInNative += upMeta.convertedAmount;
+        }
       }
     } else if (product.addons && product.addons.length > 0) {
       // 2. Fallback to product.addons
       const selectedAddons = product.addons.filter(a => activeUpsellIds.includes(a.id));
       for (const addon of selectedAddons) {
         const chargeablePax = isCapacity ? 1 : (adults + children);
-        const addonAmountConverted = convertCurrency(addon.pricePerPax * chargeablePax * quantity, addon.currency || nativeCurrency, nativeCurrency);
-        addonsNetInNative += addonAmountConverted;
+        const addonCurrency = currencyEngine.normalizeCurrencyCode(addon.currency || nativeCurrency, nativeCurrency);
+        const addonMeta = currencyEngine.convertWithMetadata(addon.pricePerPax * chargeablePax * quantity, addonCurrency, nativeCurrency);
+        if (!addonMeta.isValid) {
+          upsellFxValid = false;
+          upsellFxError = upsellFxError || addonMeta.error || `Missing exchange rate for add-on ${addonCurrency} -> ${nativeCurrency}`;
+        } else {
+          addonsNetInNative += addonMeta.convertedAmount;
+        }
       }
     }
   }
@@ -2066,8 +2221,8 @@ export function calculateProductPrice(
       : undefined;
 
   const fxMeta = currencyEngine.convertWithMetadata(nativeTotalNetCost, nativeCurrency, targetCurrency, snapshotRateOverride);
-  const combinedFxValid = fxMeta.isValid && centralizedSurchargeEval.fxValid;
-  const combinedFxError = fxMeta.error || centralizedSurchargeEval.fxError;
+  const combinedFxValid = fxMeta.isValid && centralizedSurchargeEval.fxValid && upsellFxValid;
+  const combinedFxError = fxMeta.error || centralizedSurchargeEval.fxError || upsellFxError;
 
   const fxDetails: FXRateDetails = {
     ...currencyEngine.getRateInfo(nativeCurrency, targetCurrency),
@@ -4414,17 +4569,31 @@ export function calculateQuoteInternalBreakdown(
               (!itemTicketTierId && itemTicketTierName && (t.name || '').trim().toLowerCase() === String(itemTicketTierName).trim().toLowerCase())
           )
         : undefined;
-      const rawSourceCurrency =
-        matchedTierForCurrency?.currency ||
-        existingCalc?.nativeCurrency ||
-        item.product?.nativeCurrency ||
-        item.product?.currency ||
-        targetCurrency;
+      const isTicketItem = isTicketCategoryProduct(item.product);
+      let rawSourceCurrency: string;
+      let ticketSourceError: string | undefined;
+      if (!preserveHistoricalSnapshot && isTicketItem) {
+        const ticketSourceRes = resolveAuthoritativeTicketSourceCurrency(item.product, matchedTierForCurrency);
+        if (!ticketSourceRes.isValid || !ticketSourceRes.currency) {
+          rawSourceCurrency = '';
+          ticketSourceError = ticketSourceRes.error || `Missing or invalid native currency for ticket "${productName}".`;
+        } else {
+          rawSourceCurrency = ticketSourceRes.currency;
+        }
+      } else {
+        rawSourceCurrency =
+          (isTicketItem
+            ? (existingCalc?.nativeCurrency || item.product?.nativeCurrency || item.product?.currency || matchedTierForCurrency?.currency)
+            : (matchedTierForCurrency?.currency || existingCalc?.nativeCurrency || item.product?.nativeCurrency || item.product?.currency)) ||
+          targetCurrency;
+      }
       const snapshotRate = snapshotLine?.appliedExchangeRate ??
         (preserveHistoricalSnapshot && existingCalc?.currency === targetCurrency ? (existingCalc as any)?.fxDetails?.effectiveRate : undefined);
 
       // Explicitly validate FX rate availability BEFORE accepting any cached calculation
-      const fxCheck = snapshotRate
+      const fxCheck = ticketSourceError
+        ? { isValid: false, fromCode: 'UNKNOWN', toCode: targetCurrency, effectiveRate: 0, error: ticketSourceError }
+        : snapshotRate
         ? { isValid: true, fromCode: rawSourceCurrency, toCode: targetCurrency, effectiveRate: snapshotRate, error: undefined }
         : currencyEngine.validateConversion(rawSourceCurrency, targetCurrency);
 
@@ -4527,12 +4696,20 @@ export function calculateQuoteInternalBreakdown(
           (existingSurchargeVersion === pricingCache.getSurchargeCatalogVersion() ||
             (existingSurchargeVersion === undefined && activeCentralMasterIdSet.size === 0)));
 
+      const isNativeCurrencyStillCurrent =
+        preserveHistoricalSnapshot ||
+        !existingCalc?.nativeCurrency ||
+        (Boolean(rawSourceCurrency) &&
+          currencyEngine.normalizeCurrencyCode(existingCalc.nativeCurrency) ===
+            currencyEngine.normalizeCurrencyCode(rawSourceCurrency, rawSourceCurrency as CurrencyCode));
+
       const hasValidExistingCalc = Boolean(
         !hasItemSurchargeOverrides &&
         existingCalc &&
         typeof existingCalc.totalNetCost === 'number' &&
         existingCalc.totalNetCost > 0 &&
         existingCalcCurrency === targetCurrency &&
+        isNativeCurrencyStillCurrent &&
         isRateStillCurrent &&
         isMarginModeStillCurrent &&
         isTicketTierMatching &&
@@ -4558,6 +4735,38 @@ export function calculateQuoteInternalBreakdown(
       const itemNights = (item as any).nights || (item.product as any)?.nights || (item as any).manualHotelDetails?.numberOfNights;
       const itemRoomsCount = (item as any).roomsCount || (item.product as any)?.roomsCount || (item as any).manualHotelDetails?.numberOfRooms || 1;
       const itemCoverageDays = (item as any).coverageDays || (item.product as any)?.coverageDays;
+
+      const itemUpsellIds =
+        (item as any).selectedUpsellIds ||
+        (item as any).configuration_snapshot?.selectedUpsellIds ||
+        (item as any).configuration_snapshot?.selectedAddons ||
+        item.selectedAddonIds ||
+        [];
+      const itemDurationHours =
+        (item as any).serviceDurationHours ??
+        (item as any).configuration_snapshot?.serviceDurationHours ??
+        (item as any).configuration_snapshot?.durationHours ??
+        (item as any).selected_options?.hours ??
+        (item as any).metadata?.serviceDurationHours;
+      const itemMeal =
+        (item as any).meal ??
+        (item as any).configuration_snapshot?.meal ??
+        (item as any).configuration_snapshot?.selectedMeal ??
+        (item as any).selected_options?.meal ??
+        (item as any).metadata?.meal;
+      const itemTripType =
+        (item as any).tripType ??
+        (item as any).configuration_snapshot?.tripType ??
+        (item as any).selected_options?.tripType;
+      const itemQuantity =
+        (item as any).quantity ??
+        (item as any).configuration_snapshot?.quantity ??
+        (itemTripType === 'ROUND_TRIP' ? 2 : 1);
+      const itemVehicleId =
+        (item as any).vehicleId ??
+        (item as any).fleetId ??
+        (item as any).configuration_snapshot?.vehicleId ??
+        (item as any).selected_options?.vehicleId;
 
       const calc = hasValidExistingCalc
         ? {
@@ -4592,8 +4801,13 @@ export function calculateQuoteInternalBreakdown(
             roomsCount: itemRoomsCount,
             coverageDays: itemCoverageDays,
             bookingDate,
+            quantity: itemQuantity,
+            serviceDurationHours: itemDurationHours,
+            meal: itemMeal,
+            vehicleId: itemVehicleId,
             targetCurrency,
-            selectedAddonIds: item.selectedAddonIds || [],
+            selectedAddonIds: item.selectedAddonIds || itemUpsellIds,
+            selectedUpsellIds: itemUpsellIds,
             ticketTierId: itemTicketTierId,
             ticketTierName: itemTicketTierName,
             surchargeOverrides,
@@ -5270,7 +5484,19 @@ function buildQuoteBreakdownCacheKey(args: {
       it.ticketTierId || it.selected_options?.ticketTierId || '',
       it.ticketTierName || it.selected_options?.ticketTierName || '',
       calc.selectedTicketTierId || '',
-      calc.selectedTicketTierName || ''
+      calc.selectedTicketTierName || '',
+      Array.isArray(it.selectedUpsellIds)
+        ? it.selectedUpsellIds.join(',')
+        : Array.isArray(it.configuration_snapshot?.selectedUpsellIds)
+          ? it.configuration_snapshot.selectedUpsellIds.join(',')
+          : Array.isArray(it.configuration_snapshot?.selectedAddons)
+            ? it.configuration_snapshot.selectedAddons.join(',')
+            : '',
+      it.serviceDurationHours ?? it.configuration_snapshot?.serviceDurationHours ?? it.configuration_snapshot?.durationHours ?? '',
+      it.meal ?? it.configuration_snapshot?.meal ?? it.configuration_snapshot?.selectedMeal ?? '',
+      it.quantity ?? it.configuration_snapshot?.quantity ?? '',
+      it.tripType ?? it.configuration_snapshot?.tripType ?? '',
+      it.vehicleId ?? it.fleetId ?? it.configuration_snapshot?.vehicleId ?? ''
     ].join(':');
   }).join('|');
 
@@ -5758,14 +5984,28 @@ export function calculateQuoteTotal(
             (!itemTicketTierId && itemTicketTierName && (t.name || '').trim().toLowerCase() === String(itemTicketTierName).trim().toLowerCase())
         )
       : undefined;
-    const rawSourceCurrency =
-      matchedTierForCurr?.currency ||
-      calc?.nativeCurrency ||
-      it.product?.nativeCurrency ||
-      it.product?.currency ||
-      effectiveCurrency;
+    const isTicketItem = isTicketCategoryProduct(it.product);
+    let rawSourceCurrency: string;
+    let ticketSourceError: string | undefined;
+    if (!preserveHistorical && isTicketItem) {
+      const ticketSourceRes = resolveAuthoritativeTicketSourceCurrency(it.product, matchedTierForCurr);
+      if (!ticketSourceRes.isValid || !ticketSourceRes.currency) {
+        rawSourceCurrency = '';
+        ticketSourceError = ticketSourceRes.error;
+      } else {
+        rawSourceCurrency = ticketSourceRes.currency;
+      }
+    } else {
+      rawSourceCurrency =
+        (isTicketItem
+          ? (calc?.nativeCurrency || it.product?.nativeCurrency || it.product?.currency || matchedTierForCurr?.currency)
+          : (matchedTierForCurr?.currency || calc?.nativeCurrency || it.product?.nativeCurrency || it.product?.currency)) ||
+        effectiveCurrency;
+    }
     const snapshotRate = preserveHistorical && calc?.currency === effectiveCurrency ? calc?.fxDetails?.effectiveRate : undefined;
-    const fxCheck = snapshotRate
+    const fxCheck = ticketSourceError
+      ? { isValid: false, fromCode: 'UNKNOWN', toCode: effectiveCurrency, effectiveRate: 0 }
+      : snapshotRate
       ? { isValid: true, fromCode: rawSourceCurrency, toCode: effectiveCurrency, effectiveRate: snapshotRate }
       : currencyEngine.validateConversion(rawSourceCurrency, effectiveCurrency);
 
@@ -5822,12 +6062,20 @@ export function calculateQuoteTotal(
         (calc?.surchargeCatalogVersion === pricingCache.getSurchargeCatalogVersion() ||
           (calc?.surchargeCatalogVersion === undefined && activeCentralMasterIdSet.size === 0)));
 
+    const isNativeCurrencyStillCurrent =
+      preserveHistorical ||
+      !calc?.nativeCurrency ||
+      (Boolean(rawSourceCurrency) &&
+        currencyEngine.normalizeCurrencyCode(calc.nativeCurrency) ===
+          currencyEngine.normalizeCurrencyCode(rawSourceCurrency, rawSourceCurrency as CurrencyCode));
+
     if (
       !hasItemSurchargeOverrides &&
       calc &&
       typeof calc.totalNetCost === 'number' &&
       calc.totalNetCost > 0 &&
       calcCurrency === effectiveCurrency &&
+      isNativeCurrencyStillCurrent &&
       isRateStillCurrent &&
       isMarginModeMatching &&
       isTicketTierMatching &&
@@ -5866,6 +6114,38 @@ export function calculateQuoteTotal(
       const itemRoomsCount = (it as any).roomsCount || (it.product as any)?.roomsCount || (it as any).manualHotelDetails?.numberOfRooms || 1;
       const itemCoverageDays = (it as any).coverageDays || (it.product as any)?.coverageDays;
 
+      const itemUpsellIds =
+        (it as any).selectedUpsellIds ||
+        (it as any).configuration_snapshot?.selectedUpsellIds ||
+        (it as any).configuration_snapshot?.selectedAddons ||
+        it.selectedAddonIds ||
+        [];
+      const itemDurationHours =
+        (it as any).serviceDurationHours ??
+        (it as any).configuration_snapshot?.serviceDurationHours ??
+        (it as any).configuration_snapshot?.durationHours ??
+        (it as any).selected_options?.hours ??
+        (it as any).metadata?.serviceDurationHours;
+      const itemMeal =
+        (it as any).meal ??
+        (it as any).configuration_snapshot?.meal ??
+        (it as any).configuration_snapshot?.selectedMeal ??
+        (it as any).selected_options?.meal ??
+        (it as any).metadata?.meal;
+      const itemTripType =
+        (it as any).tripType ??
+        (it as any).configuration_snapshot?.tripType ??
+        (it as any).selected_options?.tripType;
+      const itemQuantity =
+        (it as any).quantity ??
+        (it as any).configuration_snapshot?.quantity ??
+        (itemTripType === 'ROUND_TRIP' ? 2 : 1);
+      const itemVehicleId =
+        (it as any).vehicleId ??
+        (it as any).fleetId ??
+        (it as any).configuration_snapshot?.vehicleId ??
+        (it as any).selected_options?.vehicleId;
+
       const freshCalc = calculateProductPrice(enrichedProduct, {
         productId: enrichedProduct.id,
         productName: enrichedProduct.name,
@@ -5882,8 +6162,13 @@ export function calculateQuoteTotal(
         nights: itemNights,
         roomsCount: itemRoomsCount,
         coverageDays: itemCoverageDays,
+        quantity: itemQuantity,
+        serviceDurationHours: itemDurationHours,
+        meal: itemMeal,
+        vehicleId: itemVehicleId,
         targetCurrency: effectiveCurrency,
-        selectedAddonIds: it.selectedAddonIds || [],
+        selectedAddonIds: it.selectedAddonIds || itemUpsellIds,
+        selectedUpsellIds: itemUpsellIds,
         ticketTierId: itemTicketTierId,
         ticketTierName: itemTicketTierName,
         surchargeOverrides: quoteSurchargeOverrides,

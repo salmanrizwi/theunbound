@@ -54,7 +54,24 @@ function loadUserCartService(): Promise<UserCartService> {
 interface QuotationContextType {
   items: QuoteItem[];
   setItems: React.Dispatch<React.SetStateAction<QuoteItem[]>>;
-  loadQuoteItems: (items: QuoteItem[]) => void;
+  loadQuoteItems: (
+    items: QuoteItem[],
+    options?: { preserveSavedCalculations?: boolean; savedCurrency?: CurrencyCode; isLocked?: boolean }
+  ) => void;
+  agencyPricingOverride: {
+    companyId?: string;
+    agencyName?: string;
+    productLevelMarginEnabled?: boolean;
+    agentLevelMarginPercent?: number;
+  } | null;
+  setAgencyPricingOverride: React.Dispatch<
+    React.SetStateAction<{
+      companyId?: string;
+      agencyName?: string;
+      productLevelMarginEnabled?: boolean;
+      agentLevelMarginPercent?: number;
+    } | null>
+  >;
   // Strict UID-isolated persistent user cart state
   cartItems: QuoteItem[];
   cartOwnerUid: string | null;
@@ -116,6 +133,10 @@ interface QuotationContextType {
       ticketTierId?: string;
       ticketTierName?: string;
       ticketTierDescription?: string;
+      serviceDurationHours?: number;
+      meal?: string;
+      tripType?: 'ONE_WAY' | 'ROUND_TRIP';
+      quantity?: number;
       dayNumber?: number;
       dayId?: string;
       itineraryDayId?: string;
@@ -174,6 +195,10 @@ interface QuotationContextType {
       ticketTierId?: string;
       ticketTierName?: string;
       ticketTierDescription?: string;
+      serviceDurationHours?: number;
+      meal?: string;
+      tripType?: 'ONE_WAY' | 'ROUND_TRIP';
+      quantity?: number;
       metadata?: Record<string, any>;
     }
   ) => void;
@@ -273,6 +298,7 @@ export type QuotationActionsContextType = Pick<
   QuotationContextType,
   | 'setItems'
   | 'loadQuoteItems'
+  | 'setAgencyPricingOverride'
   | 'setCurrency'
   | 'setIsQuoteDrawerOpen'
   | 'addProductToQuote'
@@ -453,6 +479,7 @@ export const QuotationProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   const prevAuthenticatedUidRef = useRef<string | null>(null);
   const cartUnsubscribeRef = useRef<(() => void) | null>(null);
   const isEditingSavedQuoteRef = useRef<boolean>(false);
+  const preservedSnapshotCurrencyRef = useRef<CurrencyCode | string | null>(null);
   const isClearingCartRef = useRef<boolean>(false);
   const activeClearPromiseRef = useRef<Promise<boolean> | null>(null);
   const latestUserRef = useRef(user);
@@ -502,7 +529,12 @@ export const QuotationProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     return 'USD';
   });
   const setCurrency = useCallback((curr: CurrencyCode) => {
-    setCurrencyState(curr);
+    setCurrencyState(prev => {
+      if (prev !== curr) {
+        preservedSnapshotCurrencyRef.current = null;
+      }
+      return curr;
+    });
     try {
       if (typeof window !== 'undefined') {
         localStorage.setItem('theunbound_selected_currency', curr);
@@ -740,6 +772,13 @@ export const QuotationProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     if (company) setClientCompany(company);
   }, []);
 
+  const [agencyPricingOverride, setAgencyPricingOverride] = useState<{
+    companyId?: string;
+    agencyName?: string;
+    productLevelMarginEnabled?: boolean;
+    agentLevelMarginPercent?: number;
+  } | null>(null);
+
   const canViewInternalCosts = canUserViewInternalCostBreakdown(user);
   const isAgent = user?.role === 'B2B_AGENT' || !canViewInternalCosts;
   const pricingTier = user && user.role !== 'PUBLIC' ? 'B2B' : 'B2C';
@@ -749,14 +788,24 @@ export const QuotationProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       ...(params || {}),
       user: params?.user !== undefined ? params.user : user,
       userRole: params?.userRole || user?.role || 'B2B_AGENT',
-      companyId: params?.companyId || user?.companyId,
-      agencyName: params?.agencyName || user?.agencyName || user?.companyName
+      companyId: params?.companyId ?? agencyPricingOverride?.companyId ?? user?.companyId,
+      agencyName: params?.agencyName ?? agencyPricingOverride?.agencyName ?? user?.agencyName ?? user?.companyName,
+      ...(params?.productLevelMarginEnabled !== undefined
+        ? { productLevelMarginEnabled: params.productLevelMarginEnabled }
+        : agencyPricingOverride?.productLevelMarginEnabled !== undefined
+          ? { productLevelMarginEnabled: agencyPricingOverride.productLevelMarginEnabled }
+          : {}),
+      ...(params?.customAgentMarginPercent !== undefined
+        ? { customAgentMarginPercent: params.customAgentMarginPercent }
+        : agencyPricingOverride?.agentLevelMarginPercent !== undefined
+          ? { customAgentMarginPercent: agencyPricingOverride.agentLevelMarginPercent }
+          : {})
     };
     if (!canViewInternalCosts) {
       return calculateProductPriceForAgent(prod, enrichedParams) as any;
     }
     return calculateProductPrice(prod, enrichedParams);
-  }, [canViewInternalCosts, user]);
+  }, [agencyPricingOverride, canViewInternalCosts, user]);
 
   const buildCommercialPricingSnapshot = (
     prod: Product,
@@ -863,18 +912,78 @@ export const QuotationProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     };
   }, []);
 
+  const extractItemCalcConfig = useCallback((item: QuoteItem) => {
+    const snap = (item as any).configuration_snapshot || {};
+    const meta = (item.metadata as any) || {};
+    const metaPayload = meta.configuration_payload || {};
+    const sel = (item as any).selected_options || {};
+    const tripType = item.tripType || snap.tripType || metaPayload.tripType || sel.tripType;
+    const serviceDurationHours =
+      item.serviceDurationHours ??
+      snap.durationHours ??
+      snap.serviceDurationHours ??
+      metaPayload.durationHours ??
+      metaPayload.serviceDurationHours ??
+      sel.durationHours ??
+      sel.serviceDurationHours;
+    const meal =
+      item.meal ||
+      snap.selectedMeal ||
+      snap.meal ||
+      metaPayload.selectedMeal ||
+      metaPayload.meal ||
+      sel.selectedMeal ||
+      sel.meal;
+    const rawQuantity =
+      item.quantity ??
+      snap.quantity ??
+      metaPayload.quantity ??
+      sel.quantity;
+    const quantity =
+      rawQuantity !== undefined
+        ? Math.max(1, Number(rawQuantity) || 1)
+        : tripType === 'ROUND_TRIP'
+          ? 2
+          : 1;
+    const vehicleId =
+      item.vehicleId ||
+      snap.vehicleId ||
+      meta.vehicleId ||
+      metaPayload.vehicleId ||
+      sel.vehicleId;
+    const selectedUpsellIds =
+      item.selectedUpsellIds && item.selectedUpsellIds.length > 0
+        ? item.selectedUpsellIds
+        : (item.selectedAddonIds || []);
+    return {
+      ...(rawQuantity !== undefined || tripType === 'ROUND_TRIP' ? { quantity } : {}),
+      ...(serviceDurationHours !== undefined ? { serviceDurationHours: Number(serviceDurationHours) } : {}),
+      ...(meal ? { meal } : {}),
+      ...(vehicleId ? { vehicleId } : {}),
+      selectedUpsellIds
+    };
+  }, []);
+
   const railJourneyServiceRef = useRef<any>(null);
   const [railServiceTick, setRailServiceTick] = useState(0);
 
-  // Recalculate all items whenever currency or user pricingTier changes (preserve locked/issued snapshots if currency unchanged)
+  // Recalculate all items whenever currency or user pricingTier changes (preserve locked/saved snapshots if currency unchanged)
   useEffect(() => {
     let needsRailModuleLoad = false;
 
     const recalcList = (prevItems: QuoteItem[], respectLock: boolean): QuoteItem[] => {
       if (prevItems.length === 0) return prevItems;
       let anyChanged = false;
+      const shouldPreserveSavedSnapshot = Boolean(
+        respectLock &&
+          (isLocked || (preservedSnapshotCurrencyRef.current && preservedSnapshotCurrencyRef.current === currency))
+      );
       const nextItems = prevItems.map(item => {
-        if (respectLock && isLocked && item.calculation && item.calculation.currency === currency) {
+        if (
+          shouldPreserveSavedSnapshot &&
+          item.calculation &&
+          (item.calculation.currency || item.currency_snapshot || currency) === currency
+        ) {
           return item;
         }
 
@@ -934,6 +1043,7 @@ export const QuotationProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         } as Product;
 
         const tierFields = resolveItemTierFields(item);
+        const itemCfg = extractItemCalcConfig(item);
 
         try {
           const calculation = calculateItemPrice(productWithContext, {
@@ -950,11 +1060,16 @@ export const QuotationProvider: React.FC<{ children: React.ReactNode }> = ({ chi
             roomsCount: item.roomsCount || item.manualHotelDetails?.numberOfRooms || (item.product as any)?.roomsCount,
             targetCurrency: currency,
             selectedAddonIds: item.selectedAddonIds,
-            selectedUpsellIds: item.selectedUpsellIds,
+            selectedUpsellIds: itemCfg.selectedUpsellIds,
+            ...(itemCfg.quantity !== undefined ? { quantity: itemCfg.quantity } : {}),
+            ...(itemCfg.serviceDurationHours !== undefined ? { serviceDurationHours: itemCfg.serviceDurationHours } : {}),
+            ...(itemCfg.meal ? { meal: itemCfg.meal } : {}),
+            ...(itemCfg.vehicleId ? { vehicleId: itemCfg.vehicleId } : {}),
             ...(tierFields.ticketTierId ? { ticketTierId: tierFields.ticketTierId } : {}),
             ...(tierFields.ticketTierName ? { ticketTierName: tierFields.ticketTierName } : {})
           });
           anyChanged = true;
+          const resolvedCurr = calculation?.currency || currency;
           return {
             ...item,
             ...(tierFields.ticketTierId || calculation?.selectedTicketTierId
@@ -966,7 +1081,15 @@ export const QuotationProvider: React.FC<{ children: React.ReactNode }> = ({ chi
             ...(tierFields.ticketTierDescription || calculation?.selectedTicketTierDescription
               ? { ticketTierDescription: tierFields.ticketTierDescription || calculation?.selectedTicketTierDescription }
               : {}),
-            calculation
+            calculation,
+            pricing_snapshot: buildCommercialPricingSnapshot(
+              productWithContext,
+              calculation,
+              item.travelDate,
+              resolvedCurr,
+              item.pricing_snapshot
+            ),
+            currency_snapshot: resolvedCurr
           };
         } catch (err) {
           console.warn('[QuotationContext] Skipping recalculation on invalid item tier:', item.id, err);
@@ -992,7 +1115,7 @@ export const QuotationProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         active = false;
       };
     }
-  }, [currency, pricingTier, isAgent, isLocked, fxRateTick, railServiceTick, calculateItemPrice, resolveItemTierFields, user?.role]);
+  }, [currency, pricingTier, isAgent, isLocked, fxRateTick, railServiceTick, calculateItemPrice, extractItemCalcConfig, resolveItemTierFields, user?.role]);
 
   const addProductToQuote = useCallback((
     product: Product,
@@ -1039,6 +1162,10 @@ export const QuotationProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       ticketTierId?: string;
       ticketTierName?: string;
       ticketTierDescription?: string;
+      serviceDurationHours?: number;
+      meal?: string;
+      tripType?: 'ONE_WAY' | 'ROUND_TRIP';
+      quantity?: number;
       dayNumber?: number;
       dayId?: string;
       itineraryDayId?: string;
@@ -1046,6 +1173,7 @@ export const QuotationProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       dayNarrativeOverview?: string;
     }
   ) => {
+    preservedSnapshotCurrencyRef.current = null;
     // Enforce active destination check when adding new products in B2B Quote / Cart
     const db = AppDatabase.getInstance();
     const deletedSet = db.getDeletedEntityIds();
@@ -1093,6 +1221,33 @@ export const QuotationProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     const itemNights = options?.nights || options?.manualHotelDetails?.numberOfNights || (product as any).manualHotelDetails?.numberOfNights || (product as any).nights;
     const itemRooms = options?.roomsCount || options?.manualHotelDetails?.numberOfRooms || (product as any).manualHotelDetails?.numberOfRooms || (product as any).roomsCount;
 
+    const serviceDurationHours =
+      options?.serviceDurationHours ??
+      options?.configuration_snapshot?.durationHours ??
+      options?.configuration_snapshot?.serviceDurationHours ??
+      options?.metadata?.configuration_payload?.durationHours;
+    const meal =
+      options?.meal ??
+      options?.configuration_snapshot?.selectedMeal ??
+      options?.metadata?.configuration_payload?.selectedMeal;
+    const tripType =
+      options?.tripType ??
+      options?.configuration_snapshot?.tripType ??
+      options?.metadata?.configuration_payload?.tripType;
+    const quantity =
+      options?.quantity !== undefined
+        ? Math.max(1, Number(options.quantity) || 1)
+        : options?.configuration_snapshot?.quantity !== undefined
+          ? Math.max(1, Number(options.configuration_snapshot.quantity) || 1)
+          : tripType === 'ROUND_TRIP'
+            ? 2
+            : undefined;
+    const vehicleId =
+      options?.vehicleId ||
+      options?.configuration_snapshot?.vehicleId ||
+      options?.metadata?.vehicleId ||
+      (product as any).vehicleId;
+
     const calculation = calculateItemPrice(product, {
       productId: product.id,
       productName: product.name,
@@ -1108,6 +1263,10 @@ export const QuotationProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       targetCurrency: currency,
       selectedAddonIds,
       selectedUpsellIds,
+      ...(quantity !== undefined ? { quantity } : {}),
+      ...(serviceDurationHours !== undefined ? { serviceDurationHours: Number(serviceDurationHours) } : {}),
+      ...(meal ? { meal } : {}),
+      ...(vehicleId ? { vehicleId } : {}),
       ...(requestedTicketTierId ? { ticketTierId: requestedTicketTierId } : {}),
       ...(requestedTicketTierName ? { ticketTierName: requestedTicketTierName } : {})
     });
@@ -1128,6 +1287,10 @@ export const QuotationProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       pax: { adults, children, infants },
       travelDate,
       serviceTime,
+      ...(serviceDurationHours !== undefined ? { serviceDurationHours: Number(serviceDurationHours) } : {}),
+      ...(meal ? { meal } : {}),
+      ...(tripType ? { tripType } : {}),
+      ...(quantity !== undefined ? { quantity } : {}),
       ...(options?.dayNumber !== undefined ? { dayNumber: options.dayNumber } : options?.metadata?.dayNumber !== undefined ? { dayNumber: Number(options.metadata.dayNumber) } : {}),
       ...(options?.dayId || options?.itineraryDayId || options?.metadata?.dayId || options?.metadata?.itineraryDayId || (options?.dayNumber !== undefined ? `day-${options.dayNumber}` : undefined)
         ? {
@@ -1175,18 +1338,22 @@ export const QuotationProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       selected_options: {
         ...(resolvedTierId ? { ticketTierId: resolvedTierId } : {}),
         ...(resolvedTierName ? { ticketTierName: resolvedTierName } : {}),
-        ...(resolvedTierDesc ? { ticketTierDescription: resolvedTierDesc } : {})
+        ...(resolvedTierDesc ? { ticketTierDescription: resolvedTierDesc } : {}),
+        ...(serviceDurationHours !== undefined ? { serviceDurationHours: Number(serviceDurationHours) } : {}),
+        ...(meal ? { selectedMeal: meal } : {}),
+        ...(tripType ? { tripType } : {}),
+        ...(quantity !== undefined ? { quantity } : {})
       },
       pricing_snapshot: buildCommercialPricingSnapshot(
         effectiveProduct,
         calculation,
         travelDate,
-        options?.currency_snapshot || currency,
+        options?.currency_snapshot || calculation?.currency || currency,
         options?.pricing_snapshot
       ),
-      currency_snapshot: options?.currency_snapshot || currency,
+      currency_snapshot: options?.currency_snapshot || calculation?.currency || currency,
       visaSnapshot: options?.visaSnapshot,
-      vehicleId: options?.vehicleId || options?.configuration_snapshot?.vehicleId || options?.metadata?.vehicleId || (effectiveProduct as any).vehicleId,
+      vehicleId,
       vehicleNameSnapshot: options?.vehicleNameSnapshot || options?.configuration_snapshot?.vehicleName || options?.metadata?.vehicleName || (effectiveProduct as any).vehicleNameSnapshot,
       vehicleTypeSnapshot: options?.vehicleTypeSnapshot || options?.configuration_snapshot?.vehicleType || options?.metadata?.vehicleType || (effectiveProduct as any).vehicleTypeSnapshot,
       vehicleCapacitySnapshot: options?.vehicleCapacitySnapshot || options?.configuration_snapshot?.masterCapacity || options?.configuration_snapshot?.maxCapacity || (effectiveProduct as any).vehicleCapacitySnapshot,
@@ -1208,8 +1375,12 @@ export const QuotationProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         accommodationStayId: options?.accommodationStayId || options?.metadata?.accommodationStayId,
         master_product_id: options?.master_product_id || (effectiveProduct as any).master_product_id || effectiveProduct.id,
         service_id: options?.service_id || (effectiveProduct as any).service_id || effectiveProduct.id,
-        vehicleId: options?.vehicleId || options?.configuration_snapshot?.vehicleId || options?.metadata?.vehicleId,
+        vehicleId,
         vehicleName: options?.vehicleNameSnapshot || options?.configuration_snapshot?.vehicleName || options?.metadata?.vehicleName,
+        ...(serviceDurationHours !== undefined ? { serviceDurationHours: Number(serviceDurationHours) } : {}),
+        ...(meal ? { selectedMeal: meal } : {}),
+        ...(tripType ? { tripType } : {}),
+        ...(quantity !== undefined ? { quantity } : {}),
         ...(resolvedTierId ? { ticketTierId: resolvedTierId } : {}),
         ...(resolvedTierName ? { ticketTierName: resolvedTierName } : {})
       }
@@ -1382,8 +1553,10 @@ export const QuotationProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   }, [authenticatedCartUid, user]);
 
   const updateItemPax = useCallback((itemId: string, pax: { adults: number; children: number; infants: number }) => {
+    preservedSnapshotCurrencyRef.current = null;
     const applyPaxUpdate = (item: QuoteItem): QuoteItem => {
       const tierFields = resolveItemTierFields(item);
+      const itemCfg = extractItemCalcConfig(item);
       const calculation = calculateItemPrice(item.product, {
         productId: item.product.id,
         productName: item.product.name,
@@ -1398,10 +1571,15 @@ export const QuotationProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         roomsCount: item.roomsCount || item.manualHotelDetails?.numberOfRooms || (item.product as any)?.roomsCount,
         targetCurrency: currency,
         selectedAddonIds: item.selectedAddonIds,
-        selectedUpsellIds: item.selectedUpsellIds,
+        selectedUpsellIds: itemCfg.selectedUpsellIds,
+        ...(itemCfg.quantity !== undefined ? { quantity: itemCfg.quantity } : {}),
+        ...(itemCfg.serviceDurationHours !== undefined ? { serviceDurationHours: itemCfg.serviceDurationHours } : {}),
+        ...(itemCfg.meal ? { meal: itemCfg.meal } : {}),
+        ...(itemCfg.vehicleId ? { vehicleId: itemCfg.vehicleId } : {}),
         ...(tierFields.ticketTierId ? { ticketTierId: tierFields.ticketTierId } : {}),
         ...(tierFields.ticketTierName ? { ticketTierName: tierFields.ticketTierName } : {})
       });
+      const resolvedCurr = calculation?.currency || currency;
       const updated: QuoteItem = {
         ...item,
         pax,
@@ -1415,6 +1593,14 @@ export const QuotationProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           ? { ticketTierDescription: tierFields.ticketTierDescription || calculation?.selectedTicketTierDescription }
           : {}),
         calculation,
+        pricing_snapshot: buildCommercialPricingSnapshot(
+          item.product,
+          calculation,
+          item.travelDate,
+          resolvedCurr,
+          item.pricing_snapshot
+        ),
+        currency_snapshot: resolvedCurr,
         source: 'USER',
         aiSuggested: false
       };
@@ -1429,11 +1615,13 @@ export const QuotationProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     }
 
     setItems(prev => prev.map(item => (item.id === itemId ? applyPaxUpdate(item) : item)));
-  }, [calculateItemPrice, currency, isInsideB2BQuoteBuilder, persistUpdatedStandaloneCartItem, pricingTier, resolveItemTierFields]);
+  }, [calculateItemPrice, currency, extractItemCalcConfig, isInsideB2BQuoteBuilder, persistUpdatedStandaloneCartItem, pricingTier, resolveItemTierFields]);
 
   const updateItemTravelDate = useCallback((itemId: string, date: string) => {
+    preservedSnapshotCurrencyRef.current = null;
     const applyDateUpdate = (item: QuoteItem): QuoteItem => {
       const tierFields = resolveItemTierFields(item);
+      const itemCfg = extractItemCalcConfig(item);
       const calculation = calculateItemPrice(item.product, {
         productId: item.product.id,
         productName: item.product.name,
@@ -1448,7 +1636,11 @@ export const QuotationProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         roomsCount: item.roomsCount || item.manualHotelDetails?.numberOfRooms || (item.product as any)?.roomsCount,
         targetCurrency: currency,
         selectedAddonIds: item.selectedAddonIds,
-        selectedUpsellIds: item.selectedUpsellIds,
+        selectedUpsellIds: itemCfg.selectedUpsellIds,
+        ...(itemCfg.quantity !== undefined ? { quantity: itemCfg.quantity } : {}),
+        ...(itemCfg.serviceDurationHours !== undefined ? { serviceDurationHours: itemCfg.serviceDurationHours } : {}),
+        ...(itemCfg.meal ? { meal: itemCfg.meal } : {}),
+        ...(itemCfg.vehicleId ? { vehicleId: itemCfg.vehicleId } : {}),
         ...(tierFields.ticketTierId ? { ticketTierId: tierFields.ticketTierId } : {}),
         ...(tierFields.ticketTierName ? { ticketTierName: tierFields.ticketTierName } : {})
       });
@@ -1460,6 +1652,7 @@ export const QuotationProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         delete updatedMeta.dayId;
         delete updatedMeta.itineraryDayId;
       }
+      const resolvedCurr = calculation?.currency || currency;
       const updated: QuoteItem = {
         ...(dateChanged ? itemRest : item),
         ...(updatedMeta ? { metadata: updatedMeta } : {}),
@@ -1474,6 +1667,14 @@ export const QuotationProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           ? { ticketTierDescription: tierFields.ticketTierDescription || calculation?.selectedTicketTierDescription }
           : {}),
         calculation,
+        pricing_snapshot: buildCommercialPricingSnapshot(
+          item.product,
+          calculation,
+          date,
+          resolvedCurr,
+          item.pricing_snapshot
+        ),
+        currency_snapshot: resolvedCurr,
         source: 'USER',
         aiSuggested: false
       };
@@ -1488,7 +1689,7 @@ export const QuotationProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     }
 
     setItems(prev => prev.map(item => (item.id === itemId ? applyDateUpdate(item) : item)));
-  }, [calculateItemPrice, currency, isInsideB2BQuoteBuilder, persistUpdatedStandaloneCartItem, pricingTier, resolveItemTierFields]);
+  }, [calculateItemPrice, currency, extractItemCalcConfig, isInsideB2BQuoteBuilder, persistUpdatedStandaloneCartItem, pricingTier, resolveItemTierFields]);
 
   const updateItemServiceTime = useCallback((itemId: string, time: string) => {
     const applyTimeUpdate = (item: QuoteItem): QuoteItem => {
@@ -1524,6 +1725,7 @@ export const QuotationProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     }
   ) => {
     const applyFullUpdate = (item: QuoteItem): QuoteItem => {
+      preservedSnapshotCurrencyRef.current = null;
       const nextDate = updates.travelDate ?? item.travelDate;
       const nextPax = updates.pax ?? item.pax;
       const nextAddons = updates.selectedAddonIds ?? item.selectedAddonIds;
@@ -1533,6 +1735,7 @@ export const QuotationProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       const nextTierId = updates.ticketTierId ?? prevTier.ticketTierId;
       const nextTierName = updates.ticketTierName ?? prevTier.ticketTierName;
       const nextTierDesc = updates.ticketTierDescription ?? prevTier.ticketTierDescription;
+      const itemCfg = extractItemCalcConfig(item);
 
       const calculation = calculateItemPrice(item.product, {
         productId: item.product.id,
@@ -1543,7 +1746,11 @@ export const QuotationProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         travelDate: nextDate,
         targetCurrency: currency,
         selectedAddonIds: nextAddons,
-        selectedUpsellIds: item.selectedUpsellIds,
+        selectedUpsellIds: nextAddons ?? itemCfg.selectedUpsellIds,
+        ...(itemCfg.quantity !== undefined ? { quantity: itemCfg.quantity } : {}),
+        ...(itemCfg.serviceDurationHours !== undefined ? { serviceDurationHours: itemCfg.serviceDurationHours } : {}),
+        ...(itemCfg.meal ? { meal: itemCfg.meal } : {}),
+        ...(itemCfg.vehicleId ? { vehicleId: itemCfg.vehicleId } : {}),
         ...(nextTierId ? { ticketTierId: nextTierId } : {}),
         ...(nextTierName ? { ticketTierName: nextTierName } : {})
       });
@@ -1551,6 +1758,7 @@ export const QuotationProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       const resolvedTierId = nextTierId || calculation?.selectedTicketTierId;
       const resolvedTierName = nextTierName || calculation?.selectedTicketTierName;
       const resolvedTierDesc = nextTierDesc || calculation?.selectedTicketTierDescription;
+      const resolvedCurr = calculation?.currency || currency;
 
       const updated: QuoteItem = {
         ...item,
@@ -1565,6 +1773,7 @@ export const QuotationProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           : {}),
         pax: nextPax,
         selectedAddonIds: nextAddons,
+        selectedUpsellIds: nextAddons,
         notes: nextNotes,
         ...(resolvedTierId ? { ticketTierId: resolvedTierId } : {}),
         ...(resolvedTierName ? { ticketTierName: resolvedTierName } : {}),
@@ -1576,6 +1785,14 @@ export const QuotationProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           ...(resolvedTierDesc ? { ticketTierDescription: resolvedTierDesc } : {})
         },
         calculation,
+        pricing_snapshot: buildCommercialPricingSnapshot(
+          item.product,
+          calculation,
+          nextDate,
+          resolvedCurr,
+          item.pricing_snapshot
+        ),
+        currency_snapshot: resolvedCurr,
         source: updates.source ?? 'USER',
         aiSuggested: updates.source === 'AI_PLANNER'
       };
@@ -1590,7 +1807,7 @@ export const QuotationProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     }
 
     setItems(prev => prev.map(item => (item.id === itemId ? applyFullUpdate(item) : item)));
-  }, [calculateItemPrice, currency, isInsideB2BQuoteBuilder, persistUpdatedStandaloneCartItem, pricingTier, resolveItemTierFields]);
+  }, [calculateItemPrice, currency, extractItemCalcConfig, isInsideB2BQuoteBuilder, persistUpdatedStandaloneCartItem, pricingTier, resolveItemTierFields]);
 
   const updateQuoteItem = useCallback((
     itemId: string,
@@ -1621,9 +1838,14 @@ export const QuotationProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       ticketTierId?: string;
       ticketTierName?: string;
       ticketTierDescription?: string;
+      serviceDurationHours?: number;
+      meal?: string;
+      tripType?: 'ONE_WAY' | 'ROUND_TRIP';
+      quantity?: number;
       metadata?: Record<string, any>;
     }
   ) => {
+    preservedSnapshotCurrencyRef.current = null;
     const effectiveProduct = isAgent ? sanitizeProductForAgent(updatedProduct) : updatedProduct;
     const applyQuoteItemUpdate = (item: QuoteItem): QuoteItem => {
       const adults = options.adults ?? item.pax.adults;
@@ -1636,6 +1858,7 @@ export const QuotationProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       const selectedUpsellIds = options.selectedUpsellIds ?? item.selectedUpsellIds ?? selectedAddonIds;
 
       const prevTier = resolveItemTierFields(item);
+      const prevCfg = extractItemCalcConfig(item);
       const requestedTierId =
         options.ticketTierId ||
         options.configuration_snapshot?.ticketTierId ||
@@ -1653,6 +1876,38 @@ export const QuotationProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         options.metadata?.ticketTierDescription ||
         prevTier.ticketTierDescription;
 
+      const nextDurationHours =
+        options.serviceDurationHours ??
+        options.configuration_snapshot?.durationHours ??
+        options.configuration_snapshot?.serviceDurationHours ??
+        options.metadata?.configuration_payload?.durationHours ??
+        prevCfg.serviceDurationHours;
+      const nextMeal =
+        options.meal ??
+        options.configuration_snapshot?.selectedMeal ??
+        options.metadata?.configuration_payload?.selectedMeal ??
+        prevCfg.meal;
+      const nextTripType =
+        options.tripType ??
+        options.configuration_snapshot?.tripType ??
+        options.metadata?.configuration_payload?.tripType ??
+        item.tripType;
+      const nextQuantity =
+        options.quantity !== undefined
+          ? Math.max(1, Number(options.quantity) || 1)
+          : options.configuration_snapshot?.quantity !== undefined
+            ? Math.max(1, Number(options.configuration_snapshot.quantity) || 1)
+            : nextTripType === 'ROUND_TRIP'
+              ? 2
+              : nextTripType === 'ONE_WAY'
+                ? 1
+                : prevCfg.quantity;
+      const nextVehicleId =
+        options.vehicleId ||
+        options.configuration_snapshot?.vehicleId ||
+        options.metadata?.vehicleId ||
+        prevCfg.vehicleId;
+
       const calculation = calculateItemPrice(effectiveProduct, {
         productId: effectiveProduct.id,
         pricingTier,
@@ -1663,6 +1918,10 @@ export const QuotationProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         targetCurrency: currency,
         selectedAddonIds,
         selectedUpsellIds,
+        ...(nextQuantity !== undefined ? { quantity: nextQuantity } : {}),
+        ...(nextDurationHours !== undefined ? { serviceDurationHours: Number(nextDurationHours) } : {}),
+        ...(nextMeal ? { meal: nextMeal } : {}),
+        ...(nextVehicleId ? { vehicleId: nextVehicleId } : {}),
         ...(requestedTierId ? { ticketTierId: requestedTierId } : {}),
         ...(requestedTierName ? { ticketTierName: requestedTierName } : {})
       });
@@ -1670,6 +1929,7 @@ export const QuotationProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       const resolvedTierId = requestedTierId || calculation?.selectedTicketTierId;
       const resolvedTierName = requestedTierName || calculation?.selectedTicketTierName;
       const resolvedTierDesc = requestedTierDesc || calculation?.selectedTicketTierDescription;
+      const resolvedCurr = options.currency_snapshot || calculation?.currency || currency;
 
       const dateChangedWithoutExplicitDay = Boolean(
         options.travelDate &&
@@ -1684,10 +1944,15 @@ export const QuotationProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         ...(options.metadata || {}),
         master_product_id: options.master_product_id || item.master_product_id || effectiveProduct.id,
         service_id: options.service_id || item.service_id || effectiveProduct.id,
-        vehicleId: options.vehicleId || options.configuration_snapshot?.vehicleId || options.metadata?.vehicleId || item.vehicleId,
+        vehicleId: nextVehicleId,
         vehicleName: options.vehicleNameSnapshot || options.configuration_snapshot?.vehicleName || options.metadata?.vehicleName || item.vehicleNameSnapshot,
+        ...(nextDurationHours !== undefined ? { serviceDurationHours: Number(nextDurationHours) } : {}),
+        ...(nextMeal ? { selectedMeal: nextMeal } : {}),
+        ...(nextTripType ? { tripType: nextTripType } : {}),
+        ...(nextQuantity !== undefined ? { quantity: nextQuantity } : {}),
         ...(resolvedTierId ? { ticketTierId: resolvedTierId } : {}),
-        ...(resolvedTierName ? { ticketTierName: resolvedTierName } : {})
+        ...(resolvedTierName ? { ticketTierName: resolvedTierName } : {}),
+        ...(resolvedTierDesc ? { ticketTierDescription: resolvedTierDesc } : {})
       };
       if (dateChangedWithoutExplicitDay) {
         delete mergedMeta.dayNumber;
@@ -1701,6 +1966,10 @@ export const QuotationProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         pax: { adults, children, infants },
         travelDate,
         serviceTime,
+        ...(nextDurationHours !== undefined ? { serviceDurationHours: Number(nextDurationHours) } : {}),
+        ...(nextMeal ? { meal: nextMeal } : {}),
+        ...(nextTripType ? { tripType: nextTripType } : {}),
+        ...(nextQuantity !== undefined ? { quantity: nextQuantity } : {}),
         notes,
         selectedAddonIds,
         selectedUpsellIds,
@@ -1726,18 +1995,22 @@ export const QuotationProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           ...(item.selected_options || {}),
           ...(resolvedTierId ? { ticketTierId: resolvedTierId } : {}),
           ...(resolvedTierName ? { ticketTierName: resolvedTierName } : {}),
-          ...(resolvedTierDesc ? { ticketTierDescription: resolvedTierDesc } : {})
+          ...(resolvedTierDesc ? { ticketTierDescription: resolvedTierDesc } : {}),
+          ...(nextDurationHours !== undefined ? { serviceDurationHours: Number(nextDurationHours) } : {}),
+          ...(nextMeal ? { selectedMeal: nextMeal } : {}),
+          ...(nextTripType ? { tripType: nextTripType } : {}),
+          ...(nextQuantity !== undefined ? { quantity: nextQuantity } : {})
         },
         pricing_snapshot: buildCommercialPricingSnapshot(
           effectiveProduct,
           calculation,
           travelDate,
-          options.currency_snapshot || item.currency_snapshot || currency,
+          resolvedCurr,
           options.pricing_snapshot
         ),
-        currency_snapshot: options.currency_snapshot || item.currency_snapshot || currency,
+        currency_snapshot: resolvedCurr,
         visaSnapshot: options.visaSnapshot || item.visaSnapshot,
-        vehicleId: options.vehicleId || options.configuration_snapshot?.vehicleId || options.metadata?.vehicleId || item.vehicleId,
+        vehicleId: nextVehicleId,
         vehicleNameSnapshot: options.vehicleNameSnapshot || options.configuration_snapshot?.vehicleName || options.metadata?.vehicleName || item.vehicleNameSnapshot,
         vehicleTypeSnapshot: options.vehicleTypeSnapshot || options.configuration_snapshot?.vehicleType || options.metadata?.vehicleType || item.vehicleTypeSnapshot,
         vehicleCapacitySnapshot: options.vehicleCapacitySnapshot || options.configuration_snapshot?.masterCapacity || options.configuration_snapshot?.maxCapacity || item.vehicleCapacitySnapshot,
@@ -1757,15 +2030,17 @@ export const QuotationProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     }
 
     setItems(prev => prev.map(item => (item.id === itemId ? applyQuoteItemUpdate(item) : item)));
-  }, [calculateItemPrice, currency, isAgent, isInsideB2BQuoteBuilder, persistUpdatedStandaloneCartItem, pricingTier, resolveItemTierFields]);
+  }, [calculateItemPrice, currency, extractItemCalcConfig, isAgent, isInsideB2BQuoteBuilder, persistUpdatedStandaloneCartItem, pricingTier, resolveItemTierFields]);
 
   const toggleItemAddon = useCallback((itemId: string, addonId: string) => {
+    preservedSnapshotCurrencyRef.current = null;
     const applyToggle = (item: QuoteItem): QuoteItem => {
       const currentAddons = item.selectedAddonIds || [];
       const nextAddons = currentAddons.includes(addonId)
         ? currentAddons.filter(id => id !== addonId)
         : [...currentAddons, addonId];
       const tierFields = resolveItemTierFields(item);
+      const itemCfg = extractItemCalcConfig(item);
 
       const calculation = calculateItemPrice(item.product, {
         productId: item.product.id,
@@ -1777,13 +2052,19 @@ export const QuotationProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         targetCurrency: currency,
         selectedAddonIds: nextAddons,
         selectedUpsellIds: nextAddons,
+        ...(itemCfg.quantity !== undefined ? { quantity: itemCfg.quantity } : {}),
+        ...(itemCfg.serviceDurationHours !== undefined ? { serviceDurationHours: itemCfg.serviceDurationHours } : {}),
+        ...(itemCfg.meal ? { meal: itemCfg.meal } : {}),
+        ...(itemCfg.vehicleId ? { vehicleId: itemCfg.vehicleId } : {}),
         ...(tierFields.ticketTierId ? { ticketTierId: tierFields.ticketTierId } : {}),
         ...(tierFields.ticketTierName ? { ticketTierName: tierFields.ticketTierName } : {})
       });
+      const resolvedCurr = calculation?.currency || currency;
 
       return {
         ...item,
         selectedAddonIds: nextAddons,
+        selectedUpsellIds: nextAddons,
         ...(tierFields.ticketTierId || calculation?.selectedTicketTierId
           ? { ticketTierId: tierFields.ticketTierId || calculation?.selectedTicketTierId }
           : {}),
@@ -1794,6 +2075,14 @@ export const QuotationProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           ? { ticketTierDescription: tierFields.ticketTierDescription || calculation?.selectedTicketTierDescription }
           : {}),
         calculation,
+        pricing_snapshot: buildCommercialPricingSnapshot(
+          item.product,
+          calculation,
+          item.travelDate,
+          resolvedCurr,
+          item.pricing_snapshot
+        ),
+        currency_snapshot: resolvedCurr,
         source: 'USER' as const,
         aiSuggested: false
       };
@@ -1806,7 +2095,7 @@ export const QuotationProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     }
 
     setItems(prev => prev.map(item => (item.id === itemId ? applyToggle(item) : item)));
-  }, [calculateItemPrice, currency, isInsideB2BQuoteBuilder, persistUpdatedStandaloneCartItem, pricingTier, resolveItemTierFields]);
+  }, [calculateItemPrice, currency, extractItemCalcConfig, isInsideB2BQuoteBuilder, persistUpdatedStandaloneCartItem, pricingTier, resolveItemTierFields]);
 
   const updateItemNotes = useCallback((itemId: string, notes: string) => {
     const applyNotes = (item: QuoteItem): QuoteItem => ({
@@ -1912,6 +2201,8 @@ export const QuotationProvider: React.FC<{ children: React.ReactNode }> = ({ chi
    */
   const clearQuote = useCallback(() => {
     isEditingSavedQuoteRef.current = false;
+    preservedSnapshotCurrencyRef.current = null;
+    setAgencyPricingOverride(null);
     setItems([]);
     setQuoteTitle('');
     setSourcePackageId(null);
@@ -1988,8 +2279,9 @@ export const QuotationProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         const infants = item.pax?.infants || payload.pax.infants || 0;
         const travelDate = item.travelDate || payload.travelDates.startDate || '';
         const tierFields = resolveItemTierFields(item);
+        const itemCfg = extractItemCalcConfig(item);
 
-        const calc = calculateProductPrice(dbProduct, {
+        const calc = calculateItemPrice(dbProduct, {
           productId: dbProduct.id,
           pricingTier,
           adults,
@@ -1998,7 +2290,11 @@ export const QuotationProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           travelDate,
           targetCurrency: currency,
           selectedAddonIds: item.selectedAddonIds || [],
-          selectedUpsellIds: item.selectedUpsellIds || item.selectedAddonIds || [],
+          selectedUpsellIds: itemCfg.selectedUpsellIds,
+          ...(itemCfg.quantity !== undefined ? { quantity: itemCfg.quantity } : {}),
+          ...(itemCfg.serviceDurationHours !== undefined ? { serviceDurationHours: itemCfg.serviceDurationHours } : {}),
+          ...(itemCfg.meal ? { meal: itemCfg.meal } : {}),
+          ...(itemCfg.vehicleId ? { vehicleId: itemCfg.vehicleId } : {}),
           ...(tierFields.ticketTierId ? { ticketTierId: tierFields.ticketTierId } : {}),
           ...(tierFields.ticketTierName ? { ticketTierName: tierFields.ticketTierName } : {})
         });
@@ -2062,7 +2358,7 @@ export const QuotationProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       oldPrice: aiExpectedPrice,
       newPrice: sumRecalculatedPrice
     };
-  }, [currency, pricingTier]);
+  }, [calculateItemPrice, currency, extractItemCalcConfig, pricingTier, resolveItemTierFields]);
 
   // Aggregated financials
   const totals = useMemo(() => {
@@ -2337,6 +2633,9 @@ export const QuotationProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   const loadSavedQuote = useCallback((quote: Quotation) => {
     // Editing an existing saved quotation is strictly isolated from the user's standalone cart
     isEditingSavedQuoteRef.current = true;
+    const savedCurr = quote.currency || 'USD';
+    setCurrency(savedCurr);
+    preservedSnapshotCurrencyRef.current = savedCurr;
     setItems(quote.items || []);
     setQuoteTitle(quote.title || '');
     setSourcePackageId(quote.sourcePackageId || null);
@@ -2355,7 +2654,6 @@ export const QuotationProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     setExclusions(quote.exclusions || []);
     setImportantInformation(quote.importantInformation || '');
     setCancellationPolicy(quote.cancellationPolicy || '');
-    setCurrency(quote.currency || 'USD');
     setClientName(quote.clientName || '');
     setClientEmail(quote.clientEmail || '');
     setClientCompany(quote.clientCompany || '');
@@ -2426,9 +2724,20 @@ export const QuotationProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     setSavedQuotes(prev => prev.filter(q => q.id !== quoteId));
   }, [user]);
 
-  const loadQuoteItems = useCallback((newItems: QuoteItem[]) => {
+  const loadQuoteItems = useCallback((
+    newItems: QuoteItem[],
+    options?: { preserveSavedCalculations?: boolean; savedCurrency?: CurrencyCode; isLocked?: boolean }
+  ) => {
+    if (options?.preserveSavedCalculations) {
+      preservedSnapshotCurrencyRef.current = options.savedCurrency || currency;
+    } else {
+      preservedSnapshotCurrencyRef.current = null;
+    }
+    if (typeof options?.isLocked === 'boolean') {
+      setIsLocked(options.isLocked);
+    }
     setItems(newItems || []);
-  }, []);
+  }, [currency]);
 
   const draftDestinationReview = useMemo<QuotationDestinationReviewResult>(() => {
     const db = AppDatabase.getInstance();
@@ -2462,6 +2771,8 @@ export const QuotationProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     items,
     setItems,
     loadQuoteItems,
+    agencyPricingOverride,
+    setAgencyPricingOverride,
     cartItems: isCartVerified && cartOwnerUid === authenticatedCartUid ? cartItems : [],
     cartOwnerUid,
     isCartVerified,
@@ -2587,6 +2898,8 @@ export const QuotationProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     updateItemNotes,
     clearQuote,
     loadQuoteItems,
+    agencyPricingOverride,
+    setAgencyPricingOverride,
     setQuotationDates,
     setClientDetails,
     clearPriceRefreshNotice,
@@ -2636,6 +2949,7 @@ export const QuotationProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   const actionsValue = useMemo<QuotationActionsContextType>(() => ({
     setItems,
     loadQuoteItems,
+    setAgencyPricingOverride,
     setCurrency,
     setIsQuoteDrawerOpen,
     addProductToQuote,

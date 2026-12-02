@@ -756,7 +756,7 @@ export const PricingConfigurationComponent: React.FC<PricingConfigurationCompone
   const handleUpdateTicketTier = (index: number, field: keyof TicketTierPrice, val: any) => {
     const updated = [...ticketTiers];
     const prev = updated[index] || ({} as TicketTierPrice);
-    const nextItem: TicketTierPrice = { ...prev, [field]: val };
+    const nextItem: TicketTierPrice = { ...prev, [field]: val, currency };
     if (field === 'adultNetPrice') {
       nextItem.sellingPriceStartingFrom = calcSellingPrice(Number(val), b2bAgentMarginPercent);
       if (index === 0 && onAdultNetPriceChange) onAdultNetPriceChange(Number(val));
@@ -968,7 +968,19 @@ export const PricingConfigurationComponent: React.FC<PricingConfigurationCompone
               <label className="text-[10px] font-bold text-slate-500 uppercase tracking-wider block">Native Currency</label>
               <select
                 value={currency}
-                onChange={(e) => onCurrencyChange(e.target.value as CurrencyCode)}
+                onChange={(e) => {
+                  const nextCurrency = e.target.value as CurrencyCode;
+                  onCurrencyChange(nextCurrency);
+                  if (onTicketConfigChange && ticketConfig?.ticketTiers) {
+                    onTicketConfigChange({
+                      ...ticketConfig,
+                      ticketTiers: ticketConfig.ticketTiers.map(t => ({
+                        ...t,
+                        currency: nextCurrency
+                      }))
+                    });
+                  }
+                }}
                 className="p-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-bold text-slate-800 focus:outline-none focus:border-[#00C6A6]"
               >
                 {SUPPORTED_CURRENCIES.map(c => <option key={c.code} value={c.code}>{c.code} ({c.symbol})</option>)}

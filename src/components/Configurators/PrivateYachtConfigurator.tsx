@@ -2,7 +2,8 @@ import React, { useState, useMemo } from 'react';
 import { Product, QuoteItem, CurrencyCode, YachtMaster } from '../../types';
 import { useQuotation } from '../../context/QuotationContext';
 import { useAuth } from '../../context/AuthContext';
-import { formatCurrency, convertCurrency, calculateProductPrice } from '../../services/pricingEngine';
+import { formatCurrency, calculateProductPrice, calculateProductPriceForAgent } from '../../services/pricingEngine';
+import { currencyEngine } from '../../services/currencyEngine';
 import { generateConfigurationIdentity, getActiveUpsellsForProduct, createUpsellSnapshot } from '../../services/configuratorRegistry';
 import { operationalMasterInventory } from '../../services/operationalMasterInventoryService';
 import { operationalAssetEligibility } from '../../services/operationalAssetEligibilityService';
@@ -65,7 +66,7 @@ export const PrivateYachtConfigurator: React.FC<PrivateYachtConfiguratorProps> =
   onClose,
   onSuccess
 }) => {
-  const { currency, addProductToQuote, updateQuoteItem } = useQuotation();
+  const { currency, addProductToQuote, updateQuoteItem, agencyPricingOverride } = useQuotation();
   const { user } = useAuth();
 
   const product: Product = itemOrProduct?.product || itemOrProduct;
@@ -137,34 +138,79 @@ export const PrivateYachtConfigurator: React.FC<PrivateYachtConfiguratorProps> =
   const isCapacityExceeded = totalGuests > masterCapacity;
 
   // Centralized Authoritative Capacity-Based Yacht Pricing
-  const pricing = useMemo(() => {
-    if (!product) return { grossSellingPrice: 0, finalPrice: 0, baseCharterSelling: 0, addonsCost: 0, currency };
-    const calc = calculateProductPrice(product, {
-      productId: product.id,
-      adults,
-      children,
-      infants: 0,
-      travelDate,
-      targetCurrency: currency,
-      user,
-      selectedAddonIds: selectedAddons,
-      selectedUpsellIds: selectedAddons
-    });
+  const pricingFn = user?.role === 'B2B_AGENT' ? calculateProductPriceForAgent : calculateProductPrice;
 
-    return {
-      grossSellingPrice: calc.finalTotalSellingPrice,
-      finalPrice: calc.finalTotalSellingPrice,
-      baseCharterSelling: calc.adultsSubtotalSelling,
-      addonsCost: calc.addonsSubtotalSelling || 0,
-      currency: calc.currency,
-      calcResult: calc
-    };
-  }, [product, adults, children, travelDate, selectedAddons, currency, user]);
+  const pricing = useMemo(() => {
+    if (!product) {
+      return {
+        grossSellingPrice: 0,
+        finalPrice: 0,
+        baseCharterSelling: 0,
+        addonsCost: 0,
+        currency,
+        pricingError: 'Product record unavailable.' as string | null
+      };
+    }
+
+    try {
+      const agencyOverrideParams = {
+        ...(agencyPricingOverride?.companyId ? { companyId: agencyPricingOverride.companyId } : {}),
+        ...(agencyPricingOverride?.agencyName ? { agencyName: agencyPricingOverride.agencyName } : {}),
+        ...(agencyPricingOverride?.productLevelMarginEnabled !== undefined ? { productLevelMarginEnabled: agencyPricingOverride.productLevelMarginEnabled } : {}),
+        ...(agencyPricingOverride?.agentLevelMarginPercent !== undefined ? { customAgentMarginPercent: agencyPricingOverride.agentLevelMarginPercent } : {})
+      };
+
+      const calc = pricingFn(product, {
+        productId: product.id,
+        pricingTier: user && user.role !== 'PUBLIC' ? 'B2B' : 'B2C',
+        adults,
+        children,
+        infants,
+        travelDate,
+        targetCurrency: currency,
+        user,
+        selectedAddonIds: selectedAddons,
+        selectedUpsellIds: selectedAddons,
+        vehicleId: masterYacht?.id || product.yachtId,
+        ...agencyOverrideParams
+      } as any);
+
+      if ((calc as any)?.fxDetails?.isValid === false) {
+        return {
+          grossSellingPrice: 0,
+          finalPrice: 0,
+          baseCharterSelling: 0,
+          addonsCost: 0,
+          currency,
+          pricingError: (calc as any).fxDetails.validationError || `FX conversion rate unavailable for ${product.currency || 'USD'} → ${currency}.`
+        };
+      }
+
+      return {
+        grossSellingPrice: calc.finalTotalSellingPrice,
+        finalPrice: calc.finalTotalSellingPrice,
+        baseCharterSelling: calc.adultsSubtotalSelling,
+        addonsCost: calc.addonsSubtotalSelling || 0,
+        currency: calc.currency,
+        calcResult: calc,
+        pricingError: null as string | null
+      };
+    } catch (err: any) {
+      return {
+        grossSellingPrice: 0,
+        finalPrice: 0,
+        baseCharterSelling: 0,
+        addonsCost: 0,
+        currency,
+        pricingError: err?.message || 'Unable to calculate yacht charter price.'
+      };
+    }
+  }, [product, pricingFn, adults, children, infants, travelDate, selectedAddons, masterYacht?.id, currency, user, agencyPricingOverride]);
 
   if (!isOpen || !product) return null;
 
   const handleSave = () => {
-    if (isCapacityExceeded) return;
+    if (isCapacityExceeded || pricing.pricingError) return;
 
     const configIdentity = generateConfigurationIdentity(
       'Private Yacht',
@@ -205,6 +251,8 @@ export const PrivateYachtConfigurator: React.FC<PrivateYachtConfiguratorProps> =
       pricingSummary: pricing
     };
 
+    const activeYachtId = masterYacht?.id || product.yachtId;
+
     if (isEditing && existingQuoteItemId) {
       updateQuoteItem(existingQuoteItemId, product, {
         adults,
@@ -215,7 +263,22 @@ export const PrivateYachtConfigurator: React.FC<PrivateYachtConfiguratorProps> =
         notes: `Private Yacht (${yachtName}, ${yachtDimensions}) | ${departureMarina}. ${cateringNotes}`,
         selectedAddonIds: selectedAddons,
         selectedUpsellIds: selectedAddons,
-        selectedUpsellSnapshots: selectedUpsellSnapshots as any
+        selectedUpsellSnapshots: selectedUpsellSnapshots as any,
+        configuration_id: configIdentity.configuration_id,
+        configuration_snapshot: configurationPayload,
+        pricing_snapshot: pricing,
+        currency_snapshot: pricing.currency,
+        category: 'Private Yacht',
+        service_type: 'PRIVATE_YACHT_CONFIGURATOR',
+        vehicleId: activeYachtId,
+        vehicleNameSnapshot: yachtName,
+        vehicleTypeSnapshot: yachtType,
+        vehicleCapacitySnapshot: masterCapacity,
+        metadata: {
+          configuration_payload: configurationPayload,
+          configurator_type: 'PRIVATE_YACHT_CONFIGURATOR',
+          yachtId: activeYachtId
+        }
       });
     } else {
       addProductToQuote(product, {
@@ -232,11 +295,17 @@ export const PrivateYachtConfigurator: React.FC<PrivateYachtConfiguratorProps> =
         configuration_id: configIdentity.configuration_id,
         configuration_snapshot: configurationPayload,
         pricing_snapshot: pricing,
+        currency_snapshot: pricing.currency,
         category: 'Private Yacht',
         service_type: 'PRIVATE_YACHT_CONFIGURATOR',
+        vehicleId: activeYachtId,
+        vehicleNameSnapshot: yachtName,
+        vehicleTypeSnapshot: yachtType,
+        vehicleCapacitySnapshot: masterCapacity,
         metadata: {
           configuration_payload: configurationPayload,
-          configurator_type: 'PRIVATE_YACHT_CONFIGURATOR'
+          configurator_type: 'PRIVATE_YACHT_CONFIGURATOR',
+          yachtId: activeYachtId
         }
       });
     }
@@ -516,7 +585,17 @@ export const PrivateYachtConfigurator: React.FC<PrivateYachtConfiguratorProps> =
                       <div className="flex-1 min-w-0">
                         <div className="font-bold text-xs leading-snug">{upsell.name}</div>
                         <div className="text-[10px] text-slate-500 mt-0.5">
-                          +{formatCurrency(convertCurrency(upsell.price, ((upsell as any).currency || product.currency || 'USD') as CurrencyCode, currency), currency)} {upsell.priceType === 'PER_BOOKING' ? '(Total)' : '/ guest'}
+                          {(() => {
+                            const upMeta = currencyEngine.convertWithMetadata(
+                              upsell.price,
+                              ((upsell as any).currency || product.currency || 'USD') as CurrencyCode,
+                              currency
+                            );
+                            if (!upMeta.isValid) {
+                              return <span className="text-rose-600 font-semibold">FX Unavailable</span>;
+                            }
+                            return `+${formatCurrency(upMeta.convertedAmount, currency)} ${upsell.priceType === 'PER_BOOKING' ? '(Total)' : '/ guest'}`;
+                          })()}
                         </div>
                       </div>
                     </button>
@@ -539,6 +618,13 @@ export const PrivateYachtConfigurator: React.FC<PrivateYachtConfiguratorProps> =
               className="w-full p-2.5 bg-slate-50 border border-slate-200 rounded-xl text-xs text-slate-800"
             />
           </div>
+
+          {pricing.pricingError && (
+            <div className="p-3 rounded-xl bg-rose-50 border border-rose-300 text-rose-900 text-xs flex items-start space-x-2">
+              <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+              <span>{pricing.pricingError}</span>
+            </div>
+          )}
         </div>
 
         {/* MODAL FOOTER */}
@@ -568,9 +654,9 @@ export const PrivateYachtConfigurator: React.FC<PrivateYachtConfiguratorProps> =
             <button
               type="button"
               onClick={handleSave}
-              disabled={isCapacityExceeded}
+              disabled={isCapacityExceeded || Boolean(pricing.pricingError)}
               className={`px-6 py-2.5 rounded-xl text-xs font-black shadow-lg transition-all cursor-pointer flex items-center space-x-1.5 ${
-                isCapacityExceeded
+                isCapacityExceeded || Boolean(pricing.pricingError)
                   ? 'bg-slate-800 text-slate-500 cursor-not-allowed border border-slate-700'
                   : 'bg-cyan-400 text-slate-950 hover:bg-cyan-300'
               }`}

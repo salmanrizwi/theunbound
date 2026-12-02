@@ -2,7 +2,13 @@ import React, { useState, useMemo } from 'react';
 import { Product, QuoteItem, CurrencyCode } from '../../types';
 import { useQuotation } from '../../context/QuotationContext';
 import { useAuth } from '../../context/AuthContext';
-import { formatCurrency, convertCurrency, calculateProductPrice, calculateProductPriceForAgent } from '../../services/pricingEngine';
+import {
+  formatCurrency,
+  calculateProductPrice,
+  calculateProductPriceForAgent,
+  resolveAuthoritativeTicketSourceCurrency
+} from '../../services/pricingEngine';
+import { currencyEngine } from '../../services/currencyEngine';
 import { generateConfigurationIdentity, getActiveUpsellsForProduct, createUpsellSnapshot } from '../../services/configuratorRegistry';
 import { 
   X, 
@@ -64,7 +70,7 @@ export const TicketConfigurator: React.FC<TicketConfiguratorProps> = ({
   onClose,
   onSuccess
 }) => {
-  const { currency, addProductToQuote, updateQuoteItem } = useQuotation();
+  const { currency, addProductToQuote, updateQuoteItem, agencyPricingOverride } = useQuotation();
   const { user } = useAuth();
 
   const product: Product = itemOrProduct?.product || itemOrProduct;
@@ -82,20 +88,24 @@ export const TicketConfigurator: React.FC<TicketConfiguratorProps> = ({
 
   const tierOptions = useMemo(() => {
     if (hasConfiguredTiers) {
-      return activeTiers.map(t => ({
-        id: t.id,
-        name: t.name,
-        description: t.description || '',
-        currency: (t.currency || product.currency || 'USD') as CurrencyCode,
-        rawTier: t
-      }));
+      return activeTiers.map(t => {
+        const resolvedSource = resolveAuthoritativeTicketSourceCurrency(product, t);
+        return {
+          id: t.id,
+          name: t.name,
+          description: t.description || '',
+          currency: (resolvedSource.isValid ? resolvedSource.currency : undefined) as CurrencyCode | undefined,
+          rawTier: t
+        };
+      });
     }
+    const resolvedBase = resolveAuthoritativeTicketSourceCurrency(product, null);
     return [
       {
         id: 'standard',
         name: product?.ticketConfig?.ticketType ? `${product.ticketConfig.ticketType.replace(/_/g, ' ')}` : 'Standard General Admission',
         description: '',
-        currency: (product.currency || 'USD') as CurrencyCode,
+        currency: (resolvedBase.isValid ? resolvedBase.currency : undefined) as CurrencyCode | undefined,
         rawTier: null
       }
     ];
@@ -180,6 +190,12 @@ export const TicketConfigurator: React.FC<TicketConfiguratorProps> = ({
   const tierPreviewPrices = useMemo(() => {
     const map: Record<string, { adultUnit: number; childUnit: number; infantUnit: number; error?: string }> = {};
     if (!product) return map;
+    const agencyOverrideParams = {
+      ...(agencyPricingOverride?.companyId ? { companyId: agencyPricingOverride.companyId } : {}),
+      ...(agencyPricingOverride?.agencyName ? { agencyName: agencyPricingOverride.agencyName } : {}),
+      ...(agencyPricingOverride?.productLevelMarginEnabled !== undefined ? { productLevelMarginEnabled: agencyPricingOverride.productLevelMarginEnabled } : {}),
+      ...(agencyPricingOverride?.agentLevelMarginPercent !== undefined ? { customAgentMarginPercent: agencyPricingOverride.agentLevelMarginPercent } : {})
+    };
     tierOptions.forEach(tier => {
       try {
         const res = pricingFn(product, {
@@ -191,8 +207,18 @@ export const TicketConfigurator: React.FC<TicketConfiguratorProps> = ({
           travelDate: visitDate,
           targetCurrency: currency,
           user,
+          ...agencyOverrideParams,
           ...(hasConfiguredTiers ? { ticketTierId: tier.id, ticketTierName: tier.name } : {})
         });
+        if ((res as any)?.fxDetails?.isValid === false) {
+          map[tier.id] = {
+            adultUnit: 0,
+            childUnit: 0,
+            infantUnit: 0,
+            error: (res as any).fxDetails.validationError || `FX rate unavailable for ${currency}`
+          };
+          return;
+        }
         map[tier.id] = {
           adultUnit: res.adultPricePerPax,
           childUnit: res.childPricePerPax,
@@ -203,10 +229,14 @@ export const TicketConfigurator: React.FC<TicketConfiguratorProps> = ({
       }
     });
     return map;
-  }, [product, tierOptions, pricingFn, user, visitDate, currency, hasConfiguredTiers]);
+  }, [product, tierOptions, pricingFn, user, visitDate, currency, hasConfiguredTiers, agencyPricingOverride]);
 
   // Centralized Authoritative Pricing Calculation
   const { pricing, tierError } = useMemo(() => {
+    const resolvedNativeCheck = resolveAuthoritativeTicketSourceCurrency(
+      product,
+      hasConfiguredTiers ? selectedTier?.rawTier : null
+    );
     const fallbackEmpty = {
       grossSellingPrice: 0,
       finalPrice: 0,
@@ -217,7 +247,7 @@ export const TicketConfigurator: React.FC<TicketConfiguratorProps> = ({
       baseChildTotal: 0,
       addonsCost: 0,
       currency,
-      nativeCurrency: (product?.currency || 'USD') as CurrencyCode,
+      nativeCurrency: (resolvedNativeCheck.isValid ? resolvedNativeCheck.currency : undefined) as CurrencyCode | undefined,
       calcResult: null as any
     };
 
@@ -242,7 +272,22 @@ export const TicketConfigurator: React.FC<TicketConfiguratorProps> = ({
       };
     }
 
+    if (!resolvedNativeCheck.isValid || !resolvedNativeCheck.currency) {
+      return {
+        pricing: fallbackEmpty,
+        tierError:
+          resolvedNativeCheck.error ||
+          'Ticket native currency is missing or invalid in Product Management. Please contact Admin.'
+      };
+    }
+
     try {
+      const agencyOverrideParams = {
+        ...(agencyPricingOverride?.companyId ? { companyId: agencyPricingOverride.companyId } : {}),
+        ...(agencyPricingOverride?.agencyName ? { agencyName: agencyPricingOverride.agencyName } : {}),
+        ...(agencyPricingOverride?.productLevelMarginEnabled !== undefined ? { productLevelMarginEnabled: agencyPricingOverride.productLevelMarginEnabled } : {}),
+        ...(agencyPricingOverride?.agentLevelMarginPercent !== undefined ? { customAgentMarginPercent: agencyPricingOverride.agentLevelMarginPercent } : {})
+      };
       const calc = pricingFn(product, {
         productId: product.id,
         pricingTier: user && user.role !== 'PUBLIC' ? 'B2B' : 'B2C',
@@ -254,8 +299,22 @@ export const TicketConfigurator: React.FC<TicketConfiguratorProps> = ({
         user,
         selectedAddonIds: selectedAddons,
         selectedUpsellIds: selectedAddons,
+        ...agencyOverrideParams,
         ...(hasConfiguredTiers && selectedTier ? { ticketTierId: selectedTier.id, ticketTierName: selectedTier.name } : {})
       });
+
+      if ((calc as any)?.fxDetails?.isValid === false) {
+        return {
+          pricing: fallbackEmpty,
+          tierError:
+            (calc as any).fxDetails.validationError ||
+            `FX conversion rate unavailable for ${resolvedNativeCheck.currency} → ${currency}.`
+        };
+      }
+
+      const derivedInfantUnit =
+        (calc as any).infantPricePerPax ??
+        (infants > 0 ? ((calc as any).infantsSubtotalSelling || 0) / infants : 0);
 
       return {
         pricing: {
@@ -263,12 +322,12 @@ export const TicketConfigurator: React.FC<TicketConfiguratorProps> = ({
           finalPrice: calc.finalTotalSellingPrice,
           adultPrice: calc.adultPricePerPax,
           childPrice: calc.childPricePerPax,
-          infantPrice: (calc as any).infantPricePerPax || 0,
+          infantPrice: derivedInfantUnit,
           baseAdultTotal: calc.adultsSubtotalSelling,
           baseChildTotal: calc.childrenSubtotalSelling,
           addonsCost: calc.addonsSubtotalSelling || 0,
           currency: calc.currency,
-          nativeCurrency: ((calc as any).nativeCurrency || selectedTier?.currency || product.currency || 'USD') as CurrencyCode,
+          nativeCurrency: ((calc as any).nativeCurrency || resolvedNativeCheck.currency) as CurrencyCode,
           calcResult: calc
         },
         tierError: null as string | null
@@ -279,7 +338,7 @@ export const TicketConfigurator: React.FC<TicketConfiguratorProps> = ({
         tierError: err?.message || 'Unable to calculate price for the selected admission tier.'
       };
     }
-  }, [product, hasConfiguredTiers, activeTiers.length, rawTiers, selectedTier, selectedTierId, pricingFn, user, adults, children, infants, visitDate, currency, selectedAddons]);
+  }, [product, hasConfiguredTiers, activeTiers.length, rawTiers, selectedTier, selectedTierId, pricingFn, user, adults, children, infants, visitDate, currency, selectedAddons, agencyPricingOverride]);
 
   if (!isOpen || !product) return null;
 
@@ -337,7 +396,20 @@ export const TicketConfigurator: React.FC<TicketConfiguratorProps> = ({
         selectedUpsellSnapshots: selectedUpsellSnapshots as any,
         ticketTierId: activeTierId,
         ticketTierName: activeTierName,
-        ticketTierDescription: activeTierDesc
+        ticketTierDescription: activeTierDesc,
+        configuration_id: configIdentity.configuration_id,
+        configuration_snapshot: configurationPayload,
+        pricing_snapshot: pricing,
+        currency_snapshot: pricing.currency,
+        category: 'Tickets',
+        service_type: 'TICKET_CONFIGURATOR',
+        metadata: {
+          configuration_payload: configurationPayload,
+          configurator_type: 'TICKET_CONFIGURATOR',
+          ticketTierId: activeTierId,
+          ticketTierName: activeTierName,
+          ticketTierDescription: activeTierDesc
+        }
       });
     } else {
       addProductToQuote(product, {
@@ -357,6 +429,7 @@ export const TicketConfigurator: React.FC<TicketConfiguratorProps> = ({
         configuration_id: configIdentity.configuration_id,
         configuration_snapshot: configurationPayload,
         pricing_snapshot: pricing,
+        currency_snapshot: pricing.currency,
         category: 'Tickets',
         service_type: 'TICKET_CONFIGURATOR',
         metadata: {
@@ -698,7 +771,17 @@ export const TicketConfigurator: React.FC<TicketConfiguratorProps> = ({
                       <div className="flex-1 min-w-0">
                         <div className="font-bold text-xs leading-snug">{upsell.name}</div>
                         <div className="text-[10px] text-slate-500 mt-0.5">
-                          +{formatCurrency(convertCurrency(upsell.price, ((upsell as any).currency || product.currency || 'USD') as CurrencyCode, currency), currency)} {upsell.priceType === 'PER_BOOKING' ? '(Total)' : '/ ticket'}
+                          {(() => {
+                            const upMeta = currencyEngine.convertWithMetadata(
+                              upsell.price,
+                              ((upsell as any).currency || pricing.nativeCurrency || product.nativeCurrency || product.currency || '') as CurrencyCode,
+                              currency
+                            );
+                            if (!upMeta.isValid) {
+                              return <span className="text-rose-600 font-semibold">FX Unavailable</span>;
+                            }
+                            return `+${formatCurrency(upMeta.convertedAmount, currency)} ${upsell.priceType === 'PER_BOOKING' ? '(Total)' : '/ ticket'}`;
+                          })()}
                         </div>
                       </div>
                     </button>

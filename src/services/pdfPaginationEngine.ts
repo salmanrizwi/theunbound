@@ -2139,6 +2139,104 @@ function decomposeRichTermsHtmlIntoBlocks(rawHtml: string): TermFragment[] {
   return results;
 }
 
+type DayTextHeaderMode = 'INITIAL' | 'CONTINUED' | 'NONE';
+
+function detectDayTextHeaderMode(html: string): DayTextHeaderMode {
+  if (!/data-pdf-synthetic-label\s*=\s*(['"])true\1/i.test(html)) {
+    return 'NONE';
+  }
+  if (/\(Continued\)/i.test(html)) {
+    return 'CONTINUED';
+  }
+  return 'INITIAL';
+}
+
+function extractInnerRichTextFromDayBox(html: string): string {
+  const richMatch = html.match(/<div\s+class=(['"])theunbound-rich-text\1[^>]*>([\s\S]*)<\/div>\s*<\/div>\s*$/i);
+  if (richMatch) {
+    return richMatch[2];
+  }
+  const withoutChrome = stripSyntheticPdfChromeLabels(html);
+  return withoutChrome
+    .replace(/^\s*<div\b[^>]*>/i, '')
+    .replace(/<\/div>\s*$/i, '')
+    .trim();
+}
+
+function renderDayOverviewBoxHtml(
+  dayId: string | undefined,
+  dayNumber: number | undefined,
+  innerHtml: string,
+  opts: { headerMode: DayTextHeaderMode; roundTop: boolean; roundBottom: boolean }
+): string {
+  const dayIdAttr = dayId ? ` data-day-id="${dayId}"` : '';
+  const borderRadius =
+    opts.roundTop && opts.roundBottom
+      ? '10px'
+      : opts.roundTop
+        ? '10px 10px 0 0'
+        : opts.roundBottom
+          ? '0 0 10px 10px'
+          : '0';
+  const paddingTop = opts.headerMode !== 'NONE' || opts.roundTop ? '10px' : '4px';
+  const paddingBottom = opts.roundBottom ? '10px' : '4px';
+  const borderTopRule = opts.roundTop ? '' : 'border-top: none; ';
+  const marginBottomRule = opts.roundBottom ? 'margin-bottom: 10px;' : 'margin-bottom: 0;';
+  const labelText =
+    dayNumber !== undefined
+      ? opts.headerMode === 'CONTINUED'
+        ? `Day ${dayNumber} Overview (Continued)`
+        : `Day ${dayNumber} Overview`
+      : opts.headerMode === 'CONTINUED'
+        ? 'Journey Overview (Continued)'
+        : 'Journey Overview';
+  const labelHtml =
+    opts.headerMode === 'NONE'
+      ? ''
+      : `<span data-pdf-synthetic-label="true" style="font-size: 9px; font-weight: 800; text-transform: uppercase; color: #0d9488; display: block; margin-bottom: 2px;">${labelText}</span>`;
+  return `
+    <div${dayIdAttr} style="padding: ${paddingTop} 14px ${paddingBottom} 14px; border-radius: ${borderRadius}; background: #f8fafc; border: 1px solid #e2e8f0; ${borderTopRule}${marginBottomRule} font-size: 10.5px; color: #334155; line-height: 1.45; word-break: break-word;">
+      ${labelHtml}
+      <div class="theunbound-rich-text">${innerHtml}</div>
+    </div>
+  `.trim();
+}
+
+function renderDayNotesBoxHtml(
+  dayId: string | undefined,
+  dayNumber: number | undefined,
+  innerHtml: string,
+  opts: { headerMode: DayTextHeaderMode; roundTop: boolean; roundBottom: boolean }
+): string {
+  const dayIdAttr = dayId ? ` data-day-id="${dayId}"` : '';
+  const borderRadius =
+    opts.roundTop && opts.roundBottom
+      ? '10px'
+      : opts.roundTop
+        ? '10px 10px 0 0'
+        : opts.roundBottom
+          ? '0 0 10px 10px'
+          : '0';
+  const paddingTop = opts.headerMode !== 'NONE' || opts.roundTop ? '8px' : '4px';
+  const paddingBottom = opts.roundBottom ? '8px' : '4px';
+  const borderTopRule = opts.roundTop ? '' : 'border-top: none; ';
+  const marginBottomRule = opts.roundBottom ? 'margin-bottom: 10px;' : 'margin-bottom: 0;';
+  const labelText =
+    opts.headerMode === 'CONTINUED'
+      ? `Day ${dayNumber ?? ''} Operational Notes (Continued): `
+      : `Day ${dayNumber ?? ''} Operational Notes: `;
+  const labelHtml =
+    opts.headerMode === 'NONE'
+      ? ''
+      : `<strong data-pdf-synthetic-label="true">${labelText}</strong>`;
+  const innerDisplayStyle = opts.headerMode === 'NONE' ? '' : ' style="display: inline;"';
+  return `
+    <div${dayIdAttr} style="padding: ${paddingTop} 14px ${paddingBottom} 14px; border-radius: ${borderRadius}; background: #fffbeb; border: 1px solid #fde68a; ${borderTopRule}${marginBottomRule} font-size: 10px; color: #78350f; line-height: 1.4; word-break: break-word;">
+      ${labelHtml}<div class="theunbound-rich-text"${innerDisplayStyle}>${innerHtml}</div>
+    </div>
+  `.trim();
+}
+
 /**
  * Deconstruct a QuotePresentationModel into discrete semantic pagination blocks.
  * Strictly keeps footer contact/company addresses out of the body block sequence.
@@ -2412,12 +2510,11 @@ export function buildSemanticBlocks(model: QuotePresentationModel): PaginationBl
         blocks.push({
           id: `block-day-${day.dayNumber}-overview`,
           type: 'DAY_OVERVIEW_BLOCK',
-          html: `
-            <div data-day-id="${dayId}" style="padding: 10px 14px; border-radius: 10px; background: #f8fafc; border: 1px solid #e2e8f0; margin-bottom: 10px; font-size: 10.5px; color: #334155; line-height: 1.45; word-break: break-word;">
-              <span data-pdf-synthetic-label="true" style="font-size: 9px; font-weight: 800; text-transform: uppercase; color: #0d9488; display: block; margin-bottom: 2px;">Day ${day.dayNumber} Overview</span>
-              <div class="theunbound-rich-text">${compactDayOvHtml}</div>
-            </div>
-          `,
+          html: renderDayOverviewBoxHtml(dayId, day.dayNumber, compactDayOvHtml, {
+            headerMode: 'INITIAL',
+            roundTop: true,
+            roundBottom: true
+          }),
           estimatedHeight: ovEst,
           splittable: false,
           minMeaningfulHeight: ovEst,
@@ -2431,16 +2528,15 @@ export function buildSemanticBlocks(model: QuotePresentationModel): PaginationBl
         fragList.forEach((seg, fIdx) => {
           const isFirst = fIdx === 0;
           const isLast = fIdx === fragList.length - 1;
-          const fragEst = estimateRichHtmlBlockHeight(seg, isFirst ? 34 : 26);
+          const fragEst = estimateRichHtmlBlockHeight(seg, isFirst ? 34 : 12);
           blocks.push({
             id: `block-day-${day.dayNumber}-overview-frag-${fIdx}`,
             type: 'DAY_OVERVIEW_FRAGMENT',
-            html: `
-              <div data-day-id="${dayId}" style="padding: ${isFirst ? '10px 14px 6px 14px' : '6px 14px'}; border-radius: ${isFirst && isLast ? '10px' : isFirst ? '10px 10px 0 0' : isLast ? '0 0 10px 10px' : '0'}; background: #f8fafc; border: 1px solid #e2e8f0; ${!isFirst ? 'border-top: none;' : ''} ${isLast ? 'margin-bottom: 10px; padding-bottom: 10px;' : 'margin-bottom: 0;'} font-size: 10.5px; color: #334155; line-height: 1.45; word-break: break-word;">
-                <span data-pdf-synthetic-label="true" style="font-size: 9px; font-weight: 800; text-transform: uppercase; color: #0d9488; display: block; margin-bottom: 2px;">Day ${day.dayNumber} Overview${isFirst ? '' : ' (Continued)'}</span>
-                <div class="theunbound-rich-text">${formatOverviewSegmentsHtml([seg])}</div>
-              </div>
-            `,
+            html: renderDayOverviewBoxHtml(dayId, day.dayNumber, formatOverviewSegmentsHtml([seg]), {
+              headerMode: isFirst ? 'INITIAL' : 'NONE',
+              roundTop: isFirst,
+              roundBottom: isLast
+            }),
             estimatedHeight: fragEst,
             splittable: false,
             minMeaningfulHeight: fragEst,
@@ -2490,11 +2586,11 @@ export function buildSemanticBlocks(model: QuotePresentationModel): PaginationBl
         blocks.push({
           id: `block-day-${day.dayNumber}-notes`,
           type: 'DAY_NOTES_BLOCK',
-          html: `
-            <div data-day-id="${dayId}" style="padding: 10px 14px; border-radius: 10px; background: #fffbeb; border: 1px solid #fde68a; margin-bottom: 10px; font-size: 10px; color: #78350f; line-height: 1.4; word-break: break-word;">
-              <strong data-pdf-synthetic-label="true">Day ${day.dayNumber} Operational Notes: </strong>${compactNotesHtml}
-            </div>
-          `,
+          html: renderDayNotesBoxHtml(dayId, day.dayNumber, compactNotesHtml, {
+            headerMode: 'INITIAL',
+            roundTop: true,
+            roundBottom: true
+          }),
           estimatedHeight: noteEst,
           splittable: false,
           minMeaningfulHeight: noteEst,
@@ -2507,15 +2603,15 @@ export function buildSemanticBlocks(model: QuotePresentationModel): PaginationBl
         fragList.forEach((seg, fIdx) => {
           const isFirst = fIdx === 0;
           const isLast = fIdx === fragList.length - 1;
-          const fragEst = estimateRichHtmlBlockHeight(seg, 32);
+          const fragEst = estimateRichHtmlBlockHeight(seg, isFirst ? 32 : 12);
           blocks.push({
             id: `block-day-${day.dayNumber}-notes-frag-${fIdx}`,
             type: 'DAY_NOTES_FRAGMENT',
-            html: `
-              <div data-day-id="${dayId}" style="padding: 8px 14px; border-radius: ${isFirst && isLast ? '10px' : isFirst ? '10px 10px 0 0' : isLast ? '0 0 10px 10px' : '0'}; background: #fffbeb; border: 1px solid #fde68a; ${!isFirst ? 'border-top: none;' : ''} ${isLast ? 'margin-bottom: 10px;' : 'margin-bottom: 0;'} font-size: 10px; color: #78350f; line-height: 1.4; word-break: break-word;">
-                <strong data-pdf-synthetic-label="true">Day ${day.dayNumber} Operational Notes${isFirst ? '' : ' (Continued)'}: </strong>${formatOverviewSegmentsHtml([seg])}
-              </div>
-            `,
+            html: renderDayNotesBoxHtml(dayId, day.dayNumber, formatOverviewSegmentsHtml([seg]), {
+              headerMode: isFirst ? 'INITIAL' : 'NONE',
+              roundTop: isFirst,
+              roundBottom: isLast
+            }),
             estimatedHeight: fragEst,
             splittable: false,
             minMeaningfulHeight: fragEst,
@@ -3628,6 +3724,43 @@ export function paginateQuotePresentationModel(model: QuotePresentationModel): R
 
       // Fragmented Day Overview / Day Notes flow strictly inside remaining height and break under CONTINUE DAY X
       if (item.type === 'DAY_OVERVIEW_FRAGMENT' || item.type === 'DAY_NOTES_FRAGMENT' || item.type === 'DAY_NOTES_BLOCK') {
+        const isOvFrag = item.type === 'DAY_OVERVIEW_FRAGMENT';
+        const isNotesBlock = item.type === 'DAY_NOTES_FRAGMENT' || item.type === 'DAY_NOTES_BLOCK';
+        const promoteToContinuedIfNewPageAfterPrior = (): void => {
+          if (item.dayNumber === undefined) return;
+          const hasPriorOnEarlierPages = rawPages.some((p) =>
+            p.blocks.some(
+              (b) =>
+                b.dayNumber === item.dayNumber &&
+                (isOvFrag
+                  ? b.type === 'DAY_OVERVIEW_BLOCK' || b.type === 'DAY_OVERVIEW_FRAGMENT'
+                  : b.type === 'DAY_NOTES_BLOCK' || b.type === 'DAY_NOTES_FRAGMENT')
+            )
+          );
+          const hasOnCurrentPage = currentPageBlocks.some(
+            (b) =>
+              b.dayNumber === item.dayNumber &&
+              (isOvFrag
+                ? b.type === 'DAY_OVERVIEW_BLOCK' || b.type === 'DAY_OVERVIEW_FRAGMENT'
+                : b.type === 'DAY_NOTES_BLOCK' || b.type === 'DAY_NOTES_FRAGMENT')
+          );
+          if (hasPriorOnEarlierPages && !hasOnCurrentPage && detectDayTextHeaderMode(item.html) === 'NONE') {
+            const inner = extractInnerRichTextFromDayBox(item.html);
+            item.html = isOvFrag
+              ? renderDayOverviewBoxHtml(item.dayId, item.dayNumber, inner, { headerMode: 'CONTINUED', roundTop: true, roundBottom: true })
+              : renderDayNotesBoxHtml(item.dayId, item.dayNumber, inner, { headerMode: 'CONTINUED', roundTop: true, roundBottom: true });
+            item.estimatedHeight = measureSingleBlockHtmlHeight(item.html, item.estimatedHeight + 18);
+          } else if (!hasPriorOnEarlierPages && !hasOnCurrentPage && detectDayTextHeaderMode(item.html) !== 'INITIAL') {
+            const inner = extractInnerRichTextFromDayBox(item.html);
+            item.html = isOvFrag
+              ? renderDayOverviewBoxHtml(item.dayId, item.dayNumber, inner, { headerMode: 'INITIAL', roundTop: true, roundBottom: true })
+              : renderDayNotesBoxHtml(item.dayId, item.dayNumber, inner, { headerMode: 'INITIAL', roundTop: true, roundBottom: true });
+            item.estimatedHeight = measureSingleBlockHtmlHeight(item.html, item.estimatedHeight + 18);
+          }
+        };
+
+        promoteToContinuedIfNewPageAfterPrior();
+
         if (item.estimatedHeight <= rem) {
           appendBlock(item, 'FIT_ON_PAGE');
           hasRenderedContentOnCurrentPageForDay = true;
@@ -3636,6 +3769,9 @@ export function paginateQuotePresentationModel(model: QuotePresentationModel): R
         if (hasRenderedContentOnCurrentPageForDay) {
           createNextPage();
           appendBlock(allocContinueDayHeaderBlock(day), 'CONTINUE_DAY_FOR_FRAGMENT');
+          if (isOvFrag || isNotesBlock) {
+            promoteToContinuedIfNewPageAfterPrior();
+          }
           appendBlock(item, 'BREAK_TO_NEXT_PAGE');
           hasRenderedContentOnCurrentPageForDay = true;
           continue;
@@ -3857,6 +3993,44 @@ export function paginateQuotePresentationModel(model: QuotePresentationModel): R
   const pushOverflowBlocksToNextPage = (fromPageIdx: number, overflowBlocks: PaginationBlock[]): void => {
     if (overflowBlocks.length === 0) return;
 
+    // If an overflowed headerless overview/notes fragment is moving to the next page while an earlier
+    // fragment for the same day remains on fromPageIdx (or earlier), promote it to CONTINUED before P+1 rebalance.
+    const prevBlocksUpToFrom = rawPages.slice(0, fromPageIdx + 1).flatMap(p => p.blocks);
+    const promotedOvDays = new Set<number>();
+    const promotedNoteDays = new Set<number>();
+    for (const ob of overflowBlocks) {
+      if (ob.dayNumber === undefined) continue;
+      if (ob.type === 'DAY_OVERVIEW_FRAGMENT' && !promotedOvDays.has(ob.dayNumber)) {
+        promotedOvDays.add(ob.dayNumber);
+        const hadEarlier = prevBlocksUpToFrom.some(
+          b => b.dayNumber === ob.dayNumber && (b.type === 'DAY_OVERVIEW_BLOCK' || b.type === 'DAY_OVERVIEW_FRAGMENT')
+        );
+        if (hadEarlier && detectDayTextHeaderMode(ob.html) === 'NONE') {
+          const inner = extractInnerRichTextFromDayBox(ob.html);
+          ob.html = renderDayOverviewBoxHtml(ob.dayId, ob.dayNumber, inner, {
+            headerMode: 'CONTINUED',
+            roundTop: true,
+            roundBottom: true
+          });
+          ob.estimatedHeight = measureSingleBlockHtmlHeight(ob.html, ob.estimatedHeight + 18);
+        }
+      } else if (ob.type === 'DAY_NOTES_FRAGMENT' && !promotedNoteDays.has(ob.dayNumber)) {
+        promotedNoteDays.add(ob.dayNumber);
+        const hadEarlier = prevBlocksUpToFrom.some(
+          b => b.dayNumber === ob.dayNumber && (b.type === 'DAY_NOTES_BLOCK' || b.type === 'DAY_NOTES_FRAGMENT')
+        );
+        if (hadEarlier && detectDayTextHeaderMode(ob.html) === 'NONE') {
+          const inner = extractInnerRichTextFromDayBox(ob.html);
+          ob.html = renderDayNotesBoxHtml(ob.dayId, ob.dayNumber, inner, {
+            headerMode: 'CONTINUED',
+            roundTop: true,
+            roundBottom: true
+          });
+          ob.estimatedHeight = measureSingleBlockHtmlHeight(ob.html, ob.estimatedHeight + 18);
+        }
+      }
+    }
+
     const firstOverflow = overflowBlocks[0];
     const hasNext = fromPageIdx + 1 < rawPages.length;
 
@@ -3945,7 +4119,8 @@ export function paginateQuotePresentationModel(model: QuotePresentationModel): R
 
     // Helper: extracts granular fragments from any generic or day-card HTML container as a fallback split
     const buildGenericSplitFragments = (block: PaginationBlock): {
-      prefixWrap: string;
+      firstPrefixWrap: string;
+      continuedPrefixWrap: string;
       suffixWrap: string;
       frags: TermFragment[];
       splitType: PaginationBlockType;
@@ -3958,11 +4133,7 @@ export function paginateQuotePresentationModel(model: QuotePresentationModel): R
         block.type === 'DAY_NOTES_FRAGMENT' ||
         block.type === 'ITINERARY_OVERVIEW_BLOCK'
       ) {
-        const richMatch = block.html.match(/<div class="theunbound-rich-text"[^>]*>([\s\S]*)<\/div>\s*<\/div>\s*$/i);
-        const rawWithoutChrome = stripSyntheticPdfChromeLabels(block.html);
-        const innerRaw = richMatch
-          ? richMatch[1]
-          : rawWithoutChrome.replace(/^\s*<div\b[^>]*>/i, '').replace(/<\/div>\s*$/i, '').trim();
+        const innerRaw = extractInnerRichTextFromDayBox(block.html);
         let frags = decomposeRichTermsHtmlIntoBlocks(innerRaw);
         if (frags.length <= 1) {
           const segs = extractOverviewSegments(innerRaw);
@@ -3984,12 +4155,37 @@ export function paginateQuotePresentationModel(model: QuotePresentationModel): R
           }
         }
         const dayIdAttr = block.dayId ? ` data-day-id="${block.dayId}"` : '';
-        const dayLabel = block.dayNumber !== undefined ? `Day ${block.dayNumber} Overview (Continued)` : 'Journey Overview';
         const isNote = block.type === 'DAY_NOTES_BLOCK' || block.type === 'DAY_NOTES_FRAGMENT';
+        const origMode = detectDayTextHeaderMode(block.html);
+        const makeOverviewWrap = (mode: DayTextHeaderMode): string => {
+          const label =
+            block.dayNumber !== undefined
+              ? mode === 'CONTINUED'
+                ? `Day ${block.dayNumber} Overview (Continued)`
+                : `Day ${block.dayNumber} Overview`
+              : mode === 'CONTINUED'
+                ? 'Journey Overview (Continued)'
+                : 'Journey Overview';
+          const labelSpan =
+            mode === 'NONE'
+              ? ''
+              : `<span data-pdf-synthetic-label="true" style="font-size: 9px; font-weight: 800; text-transform: uppercase; color: #0d9488; display: block; margin-bottom: 2px;">${label}</span>`;
+          return `<div${dayIdAttr} style="padding: ${mode === 'NONE' ? '4px 14px 8px 14px' : '10px 14px'}; border-radius: 10px; background: #f8fafc; border: 1px solid #e2e8f0; margin-bottom: 8px; font-size: 10.5px; color: #334155; line-height: 1.45; word-break: break-word;">${labelSpan}<div class="theunbound-rich-text">`;
+        };
+        const makeNotesWrap = (mode: DayTextHeaderMode): string => {
+          const label =
+            mode === 'CONTINUED'
+              ? `Day ${block.dayNumber ?? ''} Operational Notes (Continued): `
+              : `Day ${block.dayNumber ?? ''} Operational Notes: `;
+          const labelStrong =
+            mode === 'NONE'
+              ? ''
+              : `<strong data-pdf-synthetic-label="true">${label}</strong>`;
+          return `<div${dayIdAttr} style="padding: 8px 14px; border-radius: 10px; background: #fffbeb; border: 1px solid #fde68a; margin-bottom: 8px; font-size: 10px; color: #78350f; line-height: 1.4; word-break: break-word;">${labelStrong}<div class="theunbound-rich-text"${mode === 'NONE' ? '' : ' style="display: inline;"'}>`;
+        };
         return {
-          prefixWrap: isNote
-            ? `<div${dayIdAttr} style="padding: 8px 14px; border-radius: 10px; background: #fffbeb; border: 1px solid #fde68a; margin-bottom: 8px; font-size: 10px; color: #78350f; line-height: 1.4; word-break: break-word;"><strong data-pdf-synthetic-label="true">Day ${block.dayNumber ?? ''} Operational Notes (Continued): </strong><div class="theunbound-rich-text">`
-            : `<div${dayIdAttr} style="padding: 8px 14px; border-radius: 10px; background: #f8fafc; border: 1px solid #e2e8f0; margin-bottom: 8px; font-size: 10.5px; color: #334155; line-height: 1.45; word-break: break-word;"><span data-pdf-synthetic-label="true" style="font-size: 9px; font-weight: 800; text-transform: uppercase; color: #0d9488; display: block; margin-bottom: 2px;">${dayLabel}</span><div class="theunbound-rich-text">`,
+          firstPrefixWrap: isNote ? makeNotesWrap(origMode) : makeOverviewWrap(origMode),
+          continuedPrefixWrap: isNote ? makeNotesWrap('CONTINUED') : makeOverviewWrap('CONTINUED'),
           suffixWrap: '</div></div>',
           frags,
           splitType:
@@ -4013,7 +4209,8 @@ export function paginateQuotePresentationModel(model: QuotePresentationModel): R
         }
       }
       return {
-        prefixWrap: '<div style="word-break: break-word;">',
+        firstPrefixWrap: '<div style="word-break: break-word;">',
+        continuedPrefixWrap: '<div style="word-break: break-word;">',
         suffixWrap: '</div>',
         frags,
         splitType: block.type
@@ -4128,13 +4325,13 @@ export function paginateQuotePresentationModel(model: QuotePresentationModel): R
           const leadingBlocks = rp.blocks.slice(0, -1);
           const leadingH = leadingBlocks.length > 0 ? measurePageHeight(leadingBlocks) : 0;
           const remainingBudget = maxAllowed - leadingH - 6;
-          const { prefixWrap, suffixWrap, frags, splitType } = buildGenericSplitFragments(lastBlock);
+          const { firstPrefixWrap, continuedPrefixWrap, suffixWrap, frags, splitType } = buildGenericSplitFragments(lastBlock);
 
           if (frags.length > 1 && remainingBudget >= 55) {
             let takeCount = 0;
             let bestCandidate: PaginationBlock | null = null;
             for (let k = frags.length - 1; k >= 1; k--) {
-              const firstHtml = `${prefixWrap}${frags.slice(0, k).map(f => f.html).join('')}${suffixWrap}`;
+              const firstHtml = `${firstPrefixWrap}${frags.slice(0, k).map(f => f.html).join('')}${suffixWrap}`;
               const candBlock: PaginationBlock = {
                 ...lastBlock,
                 type: splitType,
@@ -4153,7 +4350,7 @@ export function paginateQuotePresentationModel(model: QuotePresentationModel): R
               }
             }
             if (bestCandidate && takeCount >= 1 && takeCount < frags.length) {
-              const remHtml = `${prefixWrap}${frags.slice(takeCount).map(f => f.html).join('')}${suffixWrap}`;
+              const remHtml = `${continuedPrefixWrap}${frags.slice(takeCount).map(f => f.html).join('')}${suffixWrap}`;
               const remBlock: PaginationBlock = {
                 ...lastBlock,
                 type: splitType,
@@ -4216,6 +4413,101 @@ export function paginateQuotePresentationModel(model: QuotePresentationModel): R
       pageBlocks[0].type === 'DAY_CONTINUATION_HEADER'
     ) {
       rawPages.splice(idx, 1);
+    }
+  }
+
+  // Normalize Day Overview & Operational Notes continuation headings strictly by actual page transitions:
+  // - First fragment of Day D on its starting page renders non-continued ("Day D Overview").
+  // - Additional fragments of Day D on the SAME page render NO "(Continued)" / duplicate heading.
+  // - First fragment of Day D on a genuinely NEW page after earlier page(s) renders "Day D Overview (Continued)" once.
+  {
+    const seenOverviewDays = new Set<number>();
+    const seenNotesDays = new Set<number>();
+
+    for (const rp of rawPages) {
+      const overviewIndicesByDay = new Map<number, number[]>();
+      const notesIndicesByDay = new Map<number, number[]>();
+
+      rp.blocks.forEach((b, bIdx) => {
+        if (b.dayNumber === undefined) return;
+        if (b.type === 'DAY_OVERVIEW_BLOCK' || b.type === 'DAY_OVERVIEW_FRAGMENT') {
+          const list = overviewIndicesByDay.get(b.dayNumber) || [];
+          list.push(bIdx);
+          overviewIndicesByDay.set(b.dayNumber, list);
+        } else if (b.type === 'DAY_NOTES_BLOCK' || b.type === 'DAY_NOTES_FRAGMENT') {
+          const list = notesIndicesByDay.get(b.dayNumber) || [];
+          list.push(bIdx);
+          notesIndicesByDay.set(b.dayNumber, list);
+        }
+      });
+
+      let pageModified = false;
+
+      overviewIndicesByDay.forEach((indices, dayNum) => {
+        const startedBefore = seenOverviewDays.has(dayNum);
+        seenOverviewDays.add(dayNum);
+        indices.forEach((bIdx, pos) => {
+          const block = rp.blocks[bIdx];
+          const desiredMode: DayTextHeaderMode =
+            pos === 0 ? (startedBefore ? 'CONTINUED' : 'INITIAL') : 'NONE';
+          const roundTop = pos === 0;
+          const roundBottom = pos === indices.length - 1;
+          const currentMode = detectDayTextHeaderMode(block.html);
+          const needsBoxSync =
+            currentMode !== desiredMode ||
+            (block.type === 'DAY_OVERVIEW_FRAGMENT' && indices.length > 0);
+          if (needsBoxSync) {
+            const inner = extractInnerRichTextFromDayBox(block.html);
+            const normalizedHtml = renderDayOverviewBoxHtml(block.dayId, dayNum, inner, {
+              headerMode: desiredMode,
+              roundTop,
+              roundBottom
+            });
+            if (normalizedHtml !== block.html) {
+              block.html = normalizedHtml;
+              block.estimatedHeight = measureSingleBlockHtmlHeight(normalizedHtml, block.estimatedHeight);
+              pageModified = true;
+            }
+          }
+        });
+      });
+
+      notesIndicesByDay.forEach((indices, dayNum) => {
+        const startedBefore = seenNotesDays.has(dayNum);
+        seenNotesDays.add(dayNum);
+        indices.forEach((bIdx, pos) => {
+          const block = rp.blocks[bIdx];
+          const desiredMode: DayTextHeaderMode =
+            pos === 0 ? (startedBefore ? 'CONTINUED' : 'INITIAL') : 'NONE';
+          const roundTop = pos === 0;
+          const roundBottom = pos === indices.length - 1;
+          const currentMode = detectDayTextHeaderMode(block.html);
+          const needsBoxSync =
+            currentMode !== desiredMode ||
+            (block.type === 'DAY_NOTES_FRAGMENT' && indices.length > 0);
+          if (needsBoxSync) {
+            const inner = extractInnerRichTextFromDayBox(block.html);
+            const normalizedHtml = renderDayNotesBoxHtml(block.dayId, dayNum, inner, {
+              headerMode: desiredMode,
+              roundTop,
+              roundBottom
+            });
+            if (normalizedHtml !== block.html) {
+              block.html = normalizedHtml;
+              block.estimatedHeight = measureSingleBlockHtmlHeight(normalizedHtml, block.estimatedHeight);
+              pageModified = true;
+            }
+          }
+        });
+      });
+
+      if (pageModified) {
+        const hasDom = typeof document !== 'undefined' && Boolean(document.body);
+        const updatedH =
+          (hasDom ? measureBlocksCombinedHeightInDOM(rp.blocks) : null) ??
+          rp.blocks.reduce((s, b) => s + b.estimatedHeight, 0);
+        rp.usedHeight = updatedH;
+      }
     }
   }
 

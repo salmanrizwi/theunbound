@@ -307,6 +307,8 @@ const UnifiedB2BQuotationBuilderBase: React.FC<UnifiedB2BQuotationBuilderProps> 
   const { 
     items, 
     setItems,
+    loadQuoteItems,
+    setAgencyPricingOverride,
     addProductToQuote, 
     removeProductFromQuote,
     removeProductsByIds,
@@ -411,6 +413,44 @@ const UnifiedB2BQuotationBuilderBase: React.FC<UnifiedB2BQuotationBuilderProps> 
   const [quoteAgentAgency, setQuoteAgentAgency] = useState<string | undefined>(undefined);
   const [quoteProductLevelMarginEnabled, setQuoteProductLevelMarginEnabled] = useState<boolean | undefined>(undefined);
   const [quoteAgentLevelMarginPercent, setQuoteAgentLevelMarginPercent] = useState<number | undefined>(undefined);
+
+  const quoteAgencyContext = useMemo(() => {
+    return resolveQuoteAgencyPricingContext(
+      {
+        companyId: quoteCompanyId,
+        agentAgency: quoteAgentAgency,
+        agentId: quoteAgentId,
+        productLevelMarginEnabled: quoteProductLevelMarginEnabled,
+        agentLevelMarginPercent: quoteAgentLevelMarginPercent
+      },
+      user
+    );
+  }, [quoteCompanyId, quoteAgentAgency, quoteAgentId, quoteProductLevelMarginEnabled, quoteAgentLevelMarginPercent, user]);
+
+  const agencyPricingSettings = useMemo(() => ({
+    productLevelMarginEnabled: quoteAgencyContext.productLevelMarginEnabled,
+    agentLevelMarginPercent: quoteAgencyContext.agentLevelMarginPercent,
+    activeMarginMode: quoteAgencyContext.activeMarginMode
+  }), [quoteAgencyContext]);
+  const isProductLevelMarginActive = agencyPricingSettings.productLevelMarginEnabled !== false;
+
+  useEffect(() => {
+    setAgencyPricingOverride({
+      companyId: quoteAgencyContext.companyId,
+      agencyName: quoteAgencyContext.agencyName,
+      productLevelMarginEnabled: isProductLevelMarginActive,
+      agentLevelMarginPercent: agencyPricingSettings.agentLevelMarginPercent
+    });
+    return () => {
+      setAgencyPricingOverride(null);
+    };
+  }, [
+    setAgencyPricingOverride,
+    quoteAgencyContext.companyId,
+    quoteAgencyContext.agencyName,
+    isProductLevelMarginActive,
+    agencyPricingSettings.agentLevelMarginPercent
+  ]);
 
   // Top-Level View State & Independent Per-Tab Scroll Restoration
   const [activeViewTab, setActiveViewTab] = useState<'BUILDER' | 'PROPOSAL_PREVIEW'>('BUILDER');
@@ -856,6 +896,27 @@ const UnifiedB2BQuotationBuilderBase: React.FC<UnifiedB2BQuotationBuilderProps> 
         item.configuration_snapshot?.ticketTierName ||
         (item.calculation as any)?.selectedTicketTierName;
 
+      const cfgSnap = (item.configuration_snapshot || (item.metadata as any)?.configuration_payload || {}) as any;
+      const selectedUpsellIds = item.selectedUpsellIds || item.selectedAddonIds || cfgSnap.selectedAddons || [];
+      const serviceDurationHours =
+        item.serviceDurationHours ??
+        cfgSnap.durationHours ??
+        (item.selected_options as any)?.serviceDurationHours;
+      const meal =
+        item.meal ||
+        cfgSnap.selectedMeal ||
+        (item.selected_options as any)?.meal;
+      const quantity =
+        item.quantity ??
+        (cfgSnap.tripType === 'ROUND_TRIP' ? 2 : cfgSnap.tripType === 'ONE_WAY' ? 1 : undefined) ??
+        (item.selected_options as any)?.quantity;
+      const vehicleId =
+        item.vehicleId ||
+        cfgSnap.vehicleId ||
+        cfgSnap.assetId ||
+        (item.selected_options as any)?.vehicleId ||
+        (item.metadata as any)?.vehicleId;
+
       // 3. Centralized Pricing Engine Execution
       const calcParams = {
         productId: effectiveProduct.id,
@@ -871,13 +932,24 @@ const UnifiedB2BQuotationBuilderBase: React.FC<UnifiedB2BQuotationBuilderProps> 
         nights: item.nights || nextManualDetails?.numberOfNights || (effectiveProduct as any).nights,
         roomsCount: item.roomsCount || nextManualDetails?.numberOfRooms || (effectiveProduct as any).roomsCount,
         targetCurrency,
-        selectedAddonIds: item.selectedAddonIds || [],
+        selectedAddonIds: item.selectedAddonIds || selectedUpsellIds,
+        selectedUpsellIds,
+        ...(serviceDurationHours !== undefined ? { serviceDurationHours } : {}),
+        ...(meal ? { meal } : {}),
+        ...(quantity !== undefined ? { quantity } : {}),
+        ...(vehicleId ? { vehicleId } : {}),
         ticketTierId,
         ticketTierName,
         userRole: user?.role || 'B2B_AGENT',
         user,
-        companyId: user?.companyId,
-        agencyName: user?.agencyName
+        companyId: quoteAgencyContext.companyId ?? user?.companyId,
+        agencyName: quoteAgencyContext.agencyName ?? user?.agencyName,
+        ...(quoteAgencyContext.productLevelMarginEnabled !== undefined
+          ? { productLevelMarginEnabled: isProductLevelMarginActive }
+          : {}),
+        ...(typeof agencyPricingSettings.agentLevelMarginPercent === 'number'
+          ? { customAgentMarginPercent: agencyPricingSettings.agentLevelMarginPercent }
+          : {})
       };
 
       let calculation: any;
@@ -930,17 +1002,26 @@ const UnifiedB2BQuotationBuilderBase: React.FC<UnifiedB2BQuotationBuilderProps> 
           inventoryId: effectiveProduct.id,
           selectedServiceDate: nextTravelDate,
           basePriceSnapshot: calculation?.baseSellingPriceBeforeSurcharges ?? calculation?.finalTotalSellingPrice ?? 0,
-          currency: targetCurrency,
+          currency: calculation?.currency || targetCurrency,
           finalCalculatedPrice: calculation?.finalTotalSellingPrice ?? calculation?.sellingPriceFinal ?? 0,
           pricingRuleVersion: calculation?.rateVersion || 'v2.1-validity-surcharge',
           capturedAt: new Date().toISOString()
         },
-        currency_snapshot: targetCurrency
+        currency_snapshot: calculation?.currency || targetCurrency
       };
     });
 
     return { updatedItems, failedItems };
-  }, [user, canViewInternalCosts, currentDestination]);
+  }, [
+    user,
+    canViewInternalCosts,
+    currentDestination,
+    quoteAgencyContext.companyId,
+    quoteAgencyContext.agencyName,
+    quoteAgencyContext.productLevelMarginEnabled,
+    isProductLevelMarginActive,
+    agencyPricingSettings.agentLevelMarginPercent
+  ]);
 
   // Backward-compatible helper for pax and date delta changes
   const recalculateItemsForPaxAndDateShift = useCallback((
@@ -1348,7 +1429,11 @@ const UnifiedB2BQuotationBuilderBase: React.FC<UnifiedB2BQuotationBuilderProps> 
                 (it.product as any).category === 'Hotels'
               ))
             : q.items;
-          setItems(cleanedLoadedItems);
+          loadQuoteItems(cleanedLoadedItems, {
+            preserveSavedCalculations: true,
+            savedCurrency: (q.currency || currency) as CurrencyCode,
+            isLocked: opts.isRestore ? false : Boolean(q.isLocked || opts.isReadOnlyHist)
+          });
         }
         if (q.routeHubs) {
           const normalizedHubs = normalizeLoadedHubs(q.routeHubs, loadedScope);
@@ -2514,6 +2599,26 @@ const UnifiedB2BQuotationBuilderBase: React.FC<UnifiedB2BQuotationBuilderProps> 
           items: next[optNum].items.map(item => {
             if (item.calculation?.currency === currency) return item;
             const calcFn = canViewInternalCosts ? calculateProductPrice : calculateProductPriceForAgent;
+            const cfgSnap = (item.configuration_snapshot || (item.metadata as any)?.configuration_payload || {}) as any;
+            const selectedUpsellIds = item.selectedUpsellIds || item.selectedAddonIds || cfgSnap.selectedAddons || [];
+            const serviceDurationHours =
+              item.serviceDurationHours ??
+              cfgSnap.durationHours ??
+              (item.selected_options as any)?.serviceDurationHours;
+            const meal =
+              item.meal ||
+              cfgSnap.selectedMeal ||
+              (item.selected_options as any)?.meal;
+            const quantity =
+              item.quantity ??
+              (cfgSnap.tripType === 'ROUND_TRIP' ? 2 : cfgSnap.tripType === 'ONE_WAY' ? 1 : undefined) ??
+              (item.selected_options as any)?.quantity;
+            const vehicleId =
+              item.vehicleId ||
+              cfgSnap.vehicleId ||
+              cfgSnap.assetId ||
+              (item.selected_options as any)?.vehicleId ||
+              (item.metadata as any)?.vehicleId;
             const ticketTierId =
               item.ticketTierId ||
               item.selected_options?.ticketTierId ||
@@ -2538,10 +2643,24 @@ const UnifiedB2BQuotationBuilderBase: React.FC<UnifiedB2BQuotationBuilderProps> 
               nights: item.nights || item.manualHotelDetails?.numberOfNights || (item.product as any)?.nights,
               roomsCount: item.roomsCount || item.manualHotelDetails?.numberOfRooms || (item.product as any)?.roomsCount,
               targetCurrency: currency,
-              selectedAddonIds: item.selectedAddonIds || [],
+              selectedAddonIds: item.selectedAddonIds || selectedUpsellIds,
+              selectedUpsellIds,
+              ...(serviceDurationHours !== undefined ? { serviceDurationHours } : {}),
+              ...(meal ? { meal } : {}),
+              ...(quantity !== undefined ? { quantity } : {}),
+              ...(vehicleId ? { vehicleId } : {}),
               ticketTierId,
-              ticketTierName
-            }) as any;
+              ticketTierName,
+              user,
+              companyId: quoteAgencyContext.companyId ?? user?.companyId,
+              agencyName: quoteAgencyContext.agencyName ?? user?.agencyName,
+              ...(quoteAgencyContext.productLevelMarginEnabled !== undefined
+                ? { productLevelMarginEnabled: isProductLevelMarginActive }
+                : {}),
+              ...(typeof agencyPricingSettings.agentLevelMarginPercent === 'number'
+                ? { customAgentMarginPercent: agencyPricingSettings.agentLevelMarginPercent }
+                : {})
+            } as any) as any;
             return {
               ...item,
               ...(calculation?.selectedTicketTierId || ticketTierId ? { ticketTierId: calculation?.selectedTicketTierId || ticketTierId } : {}),
@@ -2549,7 +2668,15 @@ const UnifiedB2BQuotationBuilderBase: React.FC<UnifiedB2BQuotationBuilderProps> 
               ...(calculation?.selectedTicketTierDescription || item.ticketTierDescription
                 ? { ticketTierDescription: calculation?.selectedTicketTierDescription || item.ticketTierDescription }
                 : {}),
-              calculation
+              calculation,
+              pricing_snapshot: {
+                ...(item.pricing_snapshot || {}),
+                ...calculation,
+                currency: calculation?.currency || currency,
+                finalCalculatedPrice: calculation?.finalTotalSellingPrice ?? 0,
+                capturedAt: new Date().toISOString()
+              },
+              currency_snapshot: calculation?.currency || currency
             };
           })
         };
@@ -3037,26 +3164,6 @@ const UnifiedB2BQuotationBuilderBase: React.FC<UnifiedB2BQuotationBuilderProps> 
   const visaTotalSelling = useMemo(() => visaItems.reduce((sum, it) => sum + (it.calculation?.finalTotalSellingPrice || 0), 0), [visaItems]);
   const experienceTotalSelling = useMemo(() => experienceItems.reduce((sum, it) => sum + (it.calculation?.finalTotalSellingPrice || 0), 0), [experienceItems]);
 
-  const quoteAgencyContext = useMemo(() => {
-    return resolveQuoteAgencyPricingContext(
-      {
-        companyId: quoteCompanyId,
-        agentAgency: quoteAgentAgency,
-        agentId: quoteAgentId,
-        productLevelMarginEnabled: quoteProductLevelMarginEnabled,
-        agentLevelMarginPercent: quoteAgentLevelMarginPercent
-      },
-      user
-    );
-  }, [quoteCompanyId, quoteAgentAgency, quoteAgentId, quoteProductLevelMarginEnabled, quoteAgentLevelMarginPercent, user]);
-
-  const agencyPricingSettings = useMemo(() => ({
-    productLevelMarginEnabled: quoteAgencyContext.productLevelMarginEnabled,
-    agentLevelMarginPercent: quoteAgencyContext.agentLevelMarginPercent,
-    activeMarginMode: quoteAgencyContext.activeMarginMode
-  }), [quoteAgencyContext]);
-  const isProductLevelMarginActive = agencyPricingSettings.productLevelMarginEnabled !== false;
-
   const [appliedPromotion, setAppliedPromotion] = useState<AppliedPromotionSnapshot | null>(null);
   const [isApplyingPromotion, setIsApplyingPromotion] = useState<boolean>(false);
   const [promotionError, setPromotionError] = useState<string | null>(null);
@@ -3324,7 +3431,7 @@ const UnifiedB2BQuotationBuilderBase: React.FC<UnifiedB2BQuotationBuilderProps> 
     const itemSig = items
       .map(
         it =>
-          `${it.id}:${it.product?.id}:${it.ticketTierId || (it.calculation as any)?.selectedTicketTierId || ''}:${it.ticketTierName || (it.calculation as any)?.selectedTicketTierName || ''}:${it.travelDate || ''}:${it.pax?.adults || 0}:${it.pax?.children || 0}:${it.pax?.infants || 0}:${it.calculation?.finalTotalSellingPrice || 0}:${it.agentAdditionalMarkupType || ''}:${it.agentAdditionalMarkupValue || 0}:${(it.selectedAddonIds || []).join(',')}:${it.serviceTime || ''}:${it.notes || ''}`
+          `${it.id}:${it.product?.id}:${it.ticketTierId || (it.calculation as any)?.selectedTicketTierId || ''}:${it.ticketTierName || (it.calculation as any)?.selectedTicketTierName || ''}:${it.travelDate || ''}:${it.pax?.adults || 0}:${it.pax?.children || 0}:${it.pax?.infants || 0}:${it.calculation?.finalTotalSellingPrice || 0}:${it.agentAdditionalMarkupType || ''}:${it.agentAdditionalMarkupValue || 0}:${(it.selectedAddonIds || []).join(',')}:${it.serviceDurationHours || ''}:${it.meal || ''}:${it.tripType || ''}:${it.quantity || ''}:${it.vehicleId || ''}:${it.serviceTime || ''}:${it.notes || ''}`
       )
       .join('|');
     const hubSig = routeHubs
@@ -3506,7 +3613,13 @@ const UnifiedB2BQuotationBuilderBase: React.FC<UnifiedB2BQuotationBuilderProps> 
       if (qToApply.childrenCount !== undefined) setChildrenCount(qToApply.childrenCount);
       if (qToApply.infantsCount !== undefined) setInfantsCount(qToApply.infantsCount);
       if (qToApply.title) setQuoteTitle(qToApply.title);
-      if (qToApply.items) setItems(qToApply.items);
+      if (qToApply.items) {
+        loadQuoteItems(qToApply.items, {
+          preserveSavedCalculations: true,
+          savedCurrency: (qToApply.currency || currency) as CurrencyCode,
+          isLocked: false
+        });
+      }
       if (qToApply.routeHubs) handleUpdateRouteHubs(qToApply.routeHubs);
       if (qToApply.dayThemes) handleUpdateDayThemes(qToApply.dayThemes);
       if (qToApply.dayDescriptions || qToApply.dayOverviews) {
@@ -3635,7 +3748,13 @@ const UnifiedB2BQuotationBuilderBase: React.FC<UnifiedB2BQuotationBuilderProps> 
     if (snapQuote.travelStartDate) setStartDate(snapQuote.travelStartDate);
     if (snapQuote.travelEndDate) setEndDate(snapQuote.travelEndDate);
     if (snapQuote.title) setQuoteTitle(snapQuote.title);
-    if (snapQuote.items) setItems(snapQuote.items);
+    if (snapQuote.items) {
+      loadQuoteItems(snapQuote.items, {
+        preserveSavedCalculations: true,
+        savedCurrency: (snapQuote.currency || currency) as CurrencyCode,
+        isLocked: Boolean(snapQuote.isLocked || readOnlyHist)
+      });
+    }
     if (snapQuote.routeHubs) handleUpdateRouteHubs(snapQuote.routeHubs);
     if (snapQuote.dayThemes) handleUpdateDayThemes(snapQuote.dayThemes);
     if (snapQuote.dayDescriptions || snapQuote.dayOverviews) {

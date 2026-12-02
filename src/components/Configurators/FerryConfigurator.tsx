@@ -2,7 +2,8 @@ import React, { useState, useMemo } from 'react';
 import { Product, QuoteItem, CurrencyCode, FerryMaster } from '../../types';
 import { useQuotation } from '../../context/QuotationContext';
 import { useAuth } from '../../context/AuthContext';
-import { formatCurrency, convertCurrency, calculateProductPrice } from '../../services/pricingEngine';
+import { formatCurrency, calculateProductPrice, calculateProductPriceForAgent } from '../../services/pricingEngine';
+import { currencyEngine } from '../../services/currencyEngine';
 import { generateConfigurationIdentity, getActiveUpsellsForProduct, createUpsellSnapshot } from '../../services/configuratorRegistry';
 import { operationalMasterInventory } from '../../services/operationalMasterInventoryService';
 import { operationalAssetEligibility } from '../../services/operationalAssetEligibilityService';
@@ -19,7 +20,8 @@ import {
   Plus, 
   Minus, 
   ArrowRight,
-  Info
+  Info,
+  AlertTriangle
 } from 'lucide-react';
 
 export interface FerryConfiguratorProps {
@@ -64,7 +66,7 @@ export const FerryConfigurator: React.FC<FerryConfiguratorProps> = ({
   onClose,
   onSuccess
 }) => {
-  const { currency, addProductToQuote, updateQuoteItem } = useQuotation();
+  const { currency, addProductToQuote, updateQuoteItem, agencyPricingOverride } = useQuotation();
   const { user } = useAuth();
 
   const product: Product = itemOrProduct?.product || itemOrProduct;
@@ -131,39 +133,84 @@ export const FerryConfigurator: React.FC<FerryConfiguratorProps> = ({
     );
   };
 
+  const tripMultiplier = tripType === 'ROUND_TRIP' ? 2 : 1;
+  const pricingFn = user?.role === 'B2B_AGENT' ? calculateProductPriceForAgent : calculateProductPrice;
+
   // Centralized Authoritative Per-Passenger Ferry Pricing
   const pricing = useMemo(() => {
-    if (!product) return { grossSellingPrice: 0, finalPrice: 0, baseSelling: 0, addonsCost: 0, currency };
-    const tripMultiplier = tripType === 'ROUND_TRIP' ? 2 : 1;
-    const calc = calculateProductPrice(product, {
-      productId: product.id,
-      adults,
-      children,
-      infants: 0,
-      quantity: tripMultiplier,
-      travelDate: departureDate,
-      targetCurrency: currency,
-      user,
-      selectedAddonIds: selectedAddons,
-      selectedUpsellIds: selectedAddons
-    });
+    if (!product) {
+      return {
+        grossSellingPrice: 0,
+        finalPrice: 0,
+        baseSelling: 0,
+        addonsCost: 0,
+        currency,
+        pricingError: 'Product record unavailable.' as string | null
+      };
+    }
 
-    return {
-      grossSellingPrice: calc.finalTotalSellingPrice,
-      finalPrice: calc.finalTotalSellingPrice,
-      adultFare: calc.adultPricePerPax,
-      childFare: calc.childPricePerPax,
-      baseAdultTotal: calc.adultsSubtotalSelling,
-      baseChildTotal: calc.childrenSubtotalSelling,
-      addonsCost: calc.addonsSubtotalSelling || 0,
-      currency: calc.currency,
-      calcResult: calc
-    };
-  }, [product, tripType, adults, children, departureDate, selectedAddons, currency, user]);
+    try {
+      const agencyOverrideParams = {
+        ...(agencyPricingOverride?.companyId ? { companyId: agencyPricingOverride.companyId } : {}),
+        ...(agencyPricingOverride?.agencyName ? { agencyName: agencyPricingOverride.agencyName } : {}),
+        ...(agencyPricingOverride?.productLevelMarginEnabled !== undefined ? { productLevelMarginEnabled: agencyPricingOverride.productLevelMarginEnabled } : {}),
+        ...(agencyPricingOverride?.agentLevelMarginPercent !== undefined ? { customAgentMarginPercent: agencyPricingOverride.agentLevelMarginPercent } : {})
+      };
+
+      const calc = pricingFn(product, {
+        productId: product.id,
+        pricingTier: user && user.role !== 'PUBLIC' ? 'B2B' : 'B2C',
+        adults,
+        children,
+        infants,
+        quantity: tripMultiplier,
+        travelDate: departureDate,
+        targetCurrency: currency,
+        user,
+        selectedAddonIds: selectedAddons,
+        selectedUpsellIds: selectedAddons,
+        ...agencyOverrideParams
+      });
+
+      if ((calc as any)?.fxDetails?.isValid === false) {
+        return {
+          grossSellingPrice: 0,
+          finalPrice: 0,
+          baseSelling: 0,
+          addonsCost: 0,
+          currency,
+          pricingError: (calc as any).fxDetails.validationError || `FX conversion rate unavailable for ${product.currency || 'USD'} → ${currency}.`
+        };
+      }
+
+      return {
+        grossSellingPrice: calc.finalTotalSellingPrice,
+        finalPrice: calc.finalTotalSellingPrice,
+        adultFare: calc.adultPricePerPax,
+        childFare: calc.childPricePerPax,
+        baseAdultTotal: calc.adultsSubtotalSelling,
+        baseChildTotal: calc.childrenSubtotalSelling,
+        addonsCost: calc.addonsSubtotalSelling || 0,
+        currency: calc.currency,
+        calcResult: calc,
+        pricingError: null as string | null
+      };
+    } catch (err: any) {
+      return {
+        grossSellingPrice: 0,
+        finalPrice: 0,
+        baseSelling: 0,
+        addonsCost: 0,
+        currency,
+        pricingError: err?.message || 'Unable to calculate ferry fare.'
+      };
+    }
+  }, [product, pricingFn, tripMultiplier, adults, children, infants, departureDate, selectedAddons, currency, user, agencyPricingOverride]);
 
   if (!isOpen || !product) return null;
 
   const handleSave = () => {
+    if (pricing.pricingError) return;
     const configIdentity = generateConfigurationIdentity(
       'Ferries',
       product.id,
@@ -211,10 +258,22 @@ export const FerryConfigurator: React.FC<FerryConfiguratorProps> = ({
         infants,
         travelDate: departureDate,
         serviceTime: departureSlot,
+        tripType,
+        quantity: tripMultiplier,
         notes: `${vesselName} (${departurePort} ➔ ${arrivalPort}) [${tripType}]. ${specialInstructions}`,
         selectedAddonIds: selectedAddons,
         selectedUpsellIds: selectedAddons,
-        selectedUpsellSnapshots: selectedUpsellSnapshots as any
+        selectedUpsellSnapshots: selectedUpsellSnapshots as any,
+        configuration_id: configIdentity.configuration_id,
+        configuration_snapshot: configurationPayload,
+        pricing_snapshot: pricing,
+        currency_snapshot: pricing.currency,
+        category: 'Ferries',
+        service_type: 'FERRY_CONFIGURATOR',
+        metadata: {
+          configuration_payload: configurationPayload,
+          configurator_type: 'FERRY_CONFIGURATOR'
+        }
       });
     } else {
       addProductToQuote(product, {
@@ -223,6 +282,8 @@ export const FerryConfigurator: React.FC<FerryConfiguratorProps> = ({
         infants,
         travelDate: departureDate,
         serviceTime: departureSlot,
+        tripType,
+        quantity: tripMultiplier,
         notes: `${vesselName} (${departurePort} ➔ ${arrivalPort}) [${tripType}]. ${specialInstructions}`,
         selectedAddonIds: selectedAddons,
         selectedUpsellIds: selectedAddons,
@@ -231,6 +292,7 @@ export const FerryConfigurator: React.FC<FerryConfiguratorProps> = ({
         configuration_id: configIdentity.configuration_id,
         configuration_snapshot: configurationPayload,
         pricing_snapshot: pricing,
+        currency_snapshot: pricing.currency,
         category: 'Ferries',
         service_type: 'FERRY_CONFIGURATOR',
         metadata: {
@@ -515,7 +577,17 @@ export const FerryConfigurator: React.FC<FerryConfiguratorProps> = ({
                       <div className="flex-1 min-w-0">
                         <div className="font-bold text-xs leading-snug">{upsell.name}</div>
                         <div className="text-[10px] text-slate-500 mt-0.5">
-                          +{formatCurrency(convertCurrency(upsell.price, ((upsell as any).currency || product.currency || 'USD') as CurrencyCode, currency), currency)} {upsell.priceType === 'PER_BOOKING' ? '(Total)' : '/ passenger'}
+                          {(() => {
+                            const upMeta = currencyEngine.convertWithMetadata(
+                              upsell.price,
+                              ((upsell as any).currency || product.currency || 'USD') as CurrencyCode,
+                              currency
+                            );
+                            if (!upMeta.isValid) {
+                              return <span className="text-rose-600 font-semibold">FX Unavailable</span>;
+                            }
+                            return `+${formatCurrency(upMeta.convertedAmount, currency)} ${upsell.priceType === 'PER_BOOKING' ? '(Total)' : '/ passenger'}`;
+                          })()}
                         </div>
                       </div>
                     </button>
@@ -538,6 +610,13 @@ export const FerryConfigurator: React.FC<FerryConfiguratorProps> = ({
               className="w-full p-2.5 bg-slate-50 border border-slate-200 rounded-xl text-xs text-slate-800"
             />
           </div>
+
+          {pricing.pricingError && (
+            <div className="p-3 rounded-xl bg-rose-50 border border-rose-300 text-rose-900 text-xs flex items-start space-x-2">
+              <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+              <span>{pricing.pricingError}</span>
+            </div>
+          )}
         </div>
 
         {/* MODAL FOOTER */}
@@ -567,7 +646,8 @@ export const FerryConfigurator: React.FC<FerryConfiguratorProps> = ({
             <button
               type="button"
               onClick={handleSave}
-              className="px-6 py-2.5 rounded-xl text-xs font-black shadow-lg transition-all cursor-pointer flex items-center space-x-1.5 bg-cyan-400 text-slate-950 hover:bg-cyan-300"
+              disabled={Boolean(pricing.pricingError)}
+              className="px-6 py-2.5 rounded-xl text-xs font-black shadow-lg transition-all cursor-pointer flex items-center space-x-1.5 bg-cyan-400 text-slate-950 hover:bg-cyan-300 disabled:opacity-50 disabled:cursor-not-allowed"
             >
               <Check className="w-4 h-4" />
               <span>{isEditing ? 'Update Configuration' : 'Add to Quote'}</span>

@@ -3485,6 +3485,15 @@ const StepByStepQuotationWorkspaceBase: React.FC<StepByStepQuotationWorkspacePro
       );
       const matchedTier = activeTiers.find((t: any) => t.id === nextTierId);
       if (!matchedTier) return;
+      const nextConfigSnap = item.configuration_snapshot
+        ? {
+            ...item.configuration_snapshot,
+            ticketTier: matchedTier.name,
+            ticketTierId: matchedTier.id,
+            ticketTierName: matchedTier.name,
+            ticketTierDescription: matchedTier.description
+          }
+        : undefined;
       updateQuoteItem(item.id, masterProd, {
         adults: item.pax?.adults ?? adultsCount,
         children: item.pax?.children ?? childrenCount,
@@ -3493,12 +3502,26 @@ const StepByStepQuotationWorkspaceBase: React.FC<StepByStepQuotationWorkspacePro
         serviceTime: item.serviceTime,
         notes: item.notes,
         selectedAddonIds: item.selectedAddonIds,
+        selectedUpsellIds: item.selectedUpsellIds || item.selectedAddonIds,
         ticketTierId: matchedTier.id,
         ticketTierName: matchedTier.name,
-        ticketTierDescription: matchedTier.description
+        ticketTierDescription: matchedTier.description,
+        currency_snapshot: currency,
+        ...(nextConfigSnap ? { configuration_snapshot: nextConfigSnap } : {}),
+        ...(item.metadata || nextConfigSnap
+          ? {
+              metadata: {
+                ...(item.metadata || {}),
+                ...(nextConfigSnap ? { configuration_payload: nextConfigSnap } : {}),
+                ticketTierId: matchedTier.id,
+                ticketTierName: matchedTier.name,
+                ticketTierDescription: matchedTier.description
+              }
+            }
+          : {})
       });
     },
-    [isReadOnlyHistoricalMode, updateQuoteItem, adultsCount, childrenCount, infantsCount]
+    [isReadOnlyHistoricalMode, updateQuoteItem, adultsCount, childrenCount, infantsCount, currency]
   );
 
   const hotelTotalSelling = useMemo(() => {
