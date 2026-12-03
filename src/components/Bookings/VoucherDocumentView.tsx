@@ -23,12 +23,14 @@ import {
 } from 'lucide-react';
 import { AppDatabase } from '../../services/db';
 import {
+  ChronologicalDayGroup,
   formatPassengerBreakdown,
   formatReadableDate,
   groupBookingItemsByDay,
   hydrateBookingServiceItem,
   HydratedBookingServiceItem,
-  resolveVoucherServiceDisplayContent,
+  resolveAuthoritativeDayNarrative,
+  resolveVoucherActivityDisplayContent,
   sanitizeVerifiedGoogleMapsUrl,
   sortBookingItemsChronologically
 } from '../../services/bookingOperationsSyncService';
@@ -181,11 +183,63 @@ export const VoucherDocumentView: React.FC<VoucherDocumentViewProps> = ({
 
   const dayGroups = useMemo(() => {
     if (!voucher.isCompleteBookingVoucher) return [];
-    return groupBookingItemsByDay(confirmedItems, resolvedBooking?.travelStartDate);
-  }, [voucher.isCompleteBookingVoucher, confirmedItems, resolvedBooking?.travelStartDate]);
+    return groupBookingItemsByDay(
+      confirmedItems,
+      resolvedBooking?.travelStartDate,
+      resolvedBooking,
+      voucher.itineraryDaysSnapshot
+    );
+  }, [voucher.isCompleteBookingVoucher, voucher.itineraryDaysSnapshot, confirmedItems, resolvedBooking]);
 
-  const fallbackDisplayContent = useMemo(
-    () => resolveVoucherServiceDisplayContent(null, resolvedBooking, voucher),
+  const pendingDayGroups = useMemo(() => {
+    if (!voucher.isCompleteBookingVoucher || pendingItems.length === 0) return [];
+    return groupBookingItemsByDay(
+      pendingItems,
+      resolvedBooking?.travelStartDate,
+      resolvedBooking,
+      voucher.itineraryDaysSnapshot
+    );
+  }, [voucher.isCompleteBookingVoucher, voucher.itineraryDaysSnapshot, pendingItems, resolvedBooking]);
+
+  const groupedActivityDayGroups = useMemo(() => {
+    if (voucher.isCompleteBookingVoucher || groupedActivityItems.length === 0) return [];
+    return groupBookingItemsByDay(
+      groupedActivityItems,
+      resolvedBooking?.travelStartDate,
+      resolvedBooking,
+      voucher.itineraryDaysSnapshot
+    );
+  }, [voucher.isCompleteBookingVoucher, voucher.itineraryDaysSnapshot, groupedActivityItems, resolvedBooking]);
+
+  const singleActivityDayGroups = useMemo(() => {
+    if (voucher.isCompleteBookingVoucher || !singleHydratedItem) return [];
+    return groupBookingItemsByDay(
+      [singleHydratedItem],
+      resolvedBooking?.travelStartDate,
+      resolvedBooking,
+      voucher.itineraryDaysSnapshot
+    );
+  }, [voucher.isCompleteBookingVoucher, voucher.itineraryDaysSnapshot, singleHydratedItem, resolvedBooking]);
+
+  const fallbackActivityContent = useMemo(
+    () => resolveVoucherActivityDisplayContent(null, voucher),
+    [voucher]
+  );
+
+  const fallbackDayDisplay = useMemo(
+    () =>
+      resolveAuthoritativeDayNarrative({
+        itineraryDayId: voucher.itineraryDayId,
+        dayId: voucher.dayId,
+        dayNumber: voucher.dayNumber ?? null,
+        date: voucher.serviceDate,
+        fallbackDestination: voucher.destination,
+        fallbackHub: voucher.hub || voucher.city,
+        fallbackTheme: voucher.dayTheme,
+        booking: resolvedBooking,
+        itineraryDaysSnapshot: voucher.itineraryDaysSnapshot,
+        legacyFallbackTexts: [voucher.dayNarrativeOverview]
+      }),
     [resolvedBooking, voucher]
   );
 
@@ -263,7 +317,7 @@ export const VoucherDocumentView: React.FC<VoucherDocumentViewProps> = ({
 
   const renderServiceDetailCard = (item: HydratedBookingServiceItem, idxLabel: string, isPending: boolean) => {
     const itemMaps = sanitizeVerifiedGoogleMapsUrl(item.resolvedGoogleMapsUrl);
-    const displayContent = resolveVoucherServiceDisplayContent(item, resolvedBooking);
+    const activityContent = resolveVoucherActivityDisplayContent(item);
 
     return (
       <div
@@ -352,30 +406,13 @@ export const VoucherDocumentView: React.FC<VoucherDocumentViewProps> = ({
           </div>
         </div>
 
-        {/* Authoritative Description & Daywise Narrative & Overview (omit empty fields cleanly) */}
-        {displayContent.description && (
+        {/* Authoritative Activity-Specific Description ONLY (Daywise Narrative & Overview renders once at parent Itinerary Day level) */}
+        {activityContent.description && (
           <div className="p-3.5 rounded-xl bg-slate-50/80 border border-slate-200/80">
             <span className="text-[10px] font-black uppercase tracking-wider text-slate-500 block mb-1.5">
               Description
             </span>
-            <FormattedVoucherText text={displayContent.description} />
-          </div>
-        )}
-
-        {displayContent.dayNarrativeOverview && (
-          <div className="p-3.5 rounded-xl bg-teal-50/35 border border-teal-200/70">
-            <div className="flex items-center justify-between gap-2 mb-1.5">
-              <span className="text-[10px] font-black uppercase tracking-wider text-[#008972]">
-                Daywise Narrative &amp; Overview
-              </span>
-              {displayContent.dayNumber !== undefined && (
-                <span className="text-[10px] font-bold text-teal-800 bg-teal-100/70 px-2 py-0.5 rounded-md">
-                  Day {displayContent.dayNumber}
-                  {displayContent.dayTheme ? ` • ${displayContent.dayTheme}` : ''}
-                </span>
-              )}
-            </div>
-            <FormattedVoucherText text={displayContent.dayNarrativeOverview} />
+            <FormattedVoucherText text={activityContent.description} />
           </div>
         )}
 
@@ -533,90 +570,238 @@ export const VoucherDocumentView: React.FC<VoucherDocumentViewProps> = ({
       )}
 
       {/* COMPLETE BOOKING VOUCHER VIEW */}
-      {voucher.isCompleteBookingVoucher ? (
-        <div className="space-y-6">
-          {/* Booking Overview */}
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
-            <div className="p-3 rounded-2xl bg-slate-50 border border-slate-200">
-              <span className="text-[10px] font-bold uppercase text-slate-400 block">Lead Traveller</span>
-              <strong className="text-slate-900 text-sm">{voucher.leadPaxName}</strong>
-            </div>
-            <div className="p-3 rounded-2xl bg-slate-50 border border-slate-200">
-              <span className="text-[10px] font-bold uppercase text-slate-400 block">Travel Dates</span>
-              <strong className="text-slate-900">
-                {resolvedBooking?.travelStartDate
-                  ? `${formatReadableDate(resolvedBooking.travelStartDate)} - ${formatReadableDate(resolvedBooking.travelEndDate)}`
-                  : formatReadableDate(voucher.serviceDate)}
-              </strong>
-            </div>
-            <div className="p-3 rounded-2xl bg-slate-50 border border-slate-200">
-              <span className="text-[10px] font-bold uppercase text-slate-400 block">Passengers</span>
-              <strong className="text-slate-900">
-                {resolvedBooking?.travelers
-                  ? formatPassengerBreakdown(
-                      resolvedBooking.travelers.adults || 0,
-                      resolvedBooking.travelers.children || 0,
-                      resolvedBooking.travelers.infants || 0
-                    )
-                  : voucher.passengerBreakdown}
-              </strong>
-            </div>
-          </div>
+      {voucher.isCompleteBookingVoucher ? (() => {
+        const renderedNarrativeDayKeys = new Set<string>();
+        const renderParentDayBlock = (grp: ChronologicalDayGroup, isPendingSection: boolean) => {
+          const shouldShowDayNarrative =
+            Boolean(grp.dayNarrativeOverview) && !renderedNarrativeDayKeys.has(grp.dayKey);
+          if (shouldShowDayNarrative) {
+            renderedNarrativeDayKeys.add(grp.dayKey);
+          }
+          const locationToken = grp.hubName || grp.destinationName || '';
+          const showDistinctTheme =
+            Boolean(grp.dayTheme) &&
+            grp.dayTheme!.trim().toLowerCase() !== locationToken.trim().toLowerCase();
 
-          {pendingItems.length > 0 && (
-            <div className="p-3.5 rounded-2xl bg-amber-50 border border-amber-200 text-xs text-amber-950 flex items-start gap-2">
-              <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
-              <div>
-                <strong>{pendingItems.length} Service(s) Pending Supplier Confirmation:</strong> Listed separately below. Confirmed services are grouped chronologically by actual travel date.
-              </div>
-            </div>
-          )}
-
-          {/* Day-Wise Chronological Confirmed Itinerary */}
-          <div className="space-y-5">
-            {dayGroups.map(grp => (
-              <div key={grp.dayKey} className="space-y-3">
-                <div className="px-4 py-2 rounded-xl bg-[#0B1F2A] text-white flex items-center justify-between text-xs">
+          return (
+            <div
+              key={`${isPendingSection ? 'pending' : 'confirmed'}-${grp.dayKey}`}
+              data-itinerary-day-id={grp.itineraryDayId || grp.dayKey}
+              className="space-y-3"
+            >
+              <div className="px-4 py-2.5 rounded-xl bg-[#0B1F2A] text-white flex flex-wrap items-center justify-between gap-2 text-xs">
+                <div className="flex items-center gap-2 flex-wrap">
                   <span className="font-black text-[#00C6A6] uppercase tracking-wider">
-                    {grp.dayNumber !== null ? `DAY ${grp.dayNumber}` : 'UNSCHEDULED DATE'}
+                    {grp.dayTitleLabel}
                   </span>
-                  <span className="font-semibold flex items-center gap-1.5">
-                    <Calendar className="w-3.5 h-3.5 text-teal-300" />
-                    {grp.displayDateLabel}
-                  </span>
+                  {showDistinctTheme && (
+                    <span className="text-[11px] font-medium text-teal-100/90">
+                      • {grp.dayTheme}
+                    </span>
+                  )}
                 </div>
-                <div className="space-y-3">
-                  {grp.items.map((it, idx) => renderServiceDetailCard(it, `D${grp.dayNumber ?? '?'}-${idx + 1}`, false))}
-                </div>
+                <span className="font-semibold flex items-center gap-1.5 text-slate-200">
+                  <Calendar className="w-3.5 h-3.5 text-teal-300" />
+                  {grp.displayDateLabel}
+                </span>
               </div>
-            ))}
-          </div>
 
-          {/* Separate Pending Services Section */}
-          {pendingItems.length > 0 && (
-            <div className="space-y-3 pt-4 border-t border-amber-200">
-              <h4 className="text-xs font-black uppercase tracking-wider text-amber-800 flex items-center gap-1.5">
-                <AlertTriangle className="w-4 h-4" /> Services Pending Supplier Confirmation (Not Yet Confirmed)
-              </h4>
+              {shouldShowDayNarrative && (
+                <div
+                  data-day-narrative-block="true"
+                  className="p-4 rounded-xl bg-teal-50/45 border border-teal-200/80"
+                >
+                  <span className="text-[10px] font-black uppercase tracking-wider text-[#008972] block mb-1.5">
+                    Daywise Narrative &amp; Overview
+                  </span>
+                  <FormattedVoucherText text={grp.dayNarrativeOverview} />
+                </div>
+              )}
+
               <div className="space-y-3">
-                {pendingItems.map((it, idx) => renderServiceDetailCard(it, `P${idx + 1}`, true))}
+                {grp.items.map((it, idx) =>
+                  renderServiceDetailCard(
+                    it,
+                    isPendingSection
+                      ? `P${grp.dayNumber ?? '?'}-${idx + 1}`
+                      : `D${grp.dayNumber ?? '?'}-${idx + 1}`,
+                    isPendingSection
+                  )
+                )}
               </div>
             </div>
-          )}
-        </div>
-      ) : (
+          );
+        };
+
+        return (
+          <div className="space-y-6">
+            {/* Booking Overview */}
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
+              <div className="p-3 rounded-2xl bg-slate-50 border border-slate-200">
+                <span className="text-[10px] font-bold uppercase text-slate-400 block">Lead Traveller</span>
+                <strong className="text-slate-900 text-sm">{voucher.leadPaxName}</strong>
+              </div>
+              <div className="p-3 rounded-2xl bg-slate-50 border border-slate-200">
+                <span className="text-[10px] font-bold uppercase text-slate-400 block">Travel Dates</span>
+                <strong className="text-slate-900">
+                  {resolvedBooking?.travelStartDate
+                    ? `${formatReadableDate(resolvedBooking.travelStartDate)} - ${formatReadableDate(resolvedBooking.travelEndDate)}`
+                    : formatReadableDate(voucher.serviceDate)}
+                </strong>
+              </div>
+              <div className="p-3 rounded-2xl bg-slate-50 border border-slate-200">
+                <span className="text-[10px] font-bold uppercase text-slate-400 block">Passengers</span>
+                <strong className="text-slate-900">
+                  {resolvedBooking?.travelers
+                    ? formatPassengerBreakdown(
+                        resolvedBooking.travelers.adults || 0,
+                        resolvedBooking.travelers.children || 0,
+                        resolvedBooking.travelers.infants || 0
+                      )
+                    : voucher.passengerBreakdown}
+                </strong>
+              </div>
+            </div>
+
+            {pendingItems.length > 0 && (
+              <div className="p-3.5 rounded-2xl bg-amber-50 border border-amber-200 text-xs text-amber-950 flex items-start gap-2">
+                <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                <div>
+                  <strong>{pendingItems.length} Service(s) Pending Supplier Confirmation:</strong> Listed separately below. Confirmed services are grouped by itinerary day.
+                </div>
+              </div>
+            )}
+
+            {/* Day-Wise Authoritative Itinerary (Daywise Narrative & Overview once per day, Activities underneath) */}
+            <div className="space-y-6">
+              {dayGroups.map(grp => renderParentDayBlock(grp, false))}
+            </div>
+
+            {/* Separate Pending Services Section */}
+            {pendingDayGroups.length > 0 && (
+              <div className="space-y-4 pt-4 border-t border-amber-200">
+                <h4 className="text-xs font-black uppercase tracking-wider text-amber-800 flex items-center gap-1.5">
+                  <AlertTriangle className="w-4 h-4" /> Services Pending Supplier Confirmation (Not Yet Confirmed)
+                </h4>
+                <div className="space-y-5">
+                  {pendingDayGroups.map(grp => renderParentDayBlock(grp, true))}
+                </div>
+              </div>
+            )}
+          </div>
+        );
+      })() : (
         /* INDIVIDUAL OR GROUPED ACTIVITY VOUCHER VIEW */
         <div className="space-y-5">
-          {singleHydratedItem ? (
-            renderServiceDetailCard(singleHydratedItem, 'ACTIVITY', !singleHydratedItem.isConfirmedForVoucher)
-          ) : groupedActivityItems.length > 0 ? (
-            <div className="space-y-3">
-              {groupedActivityItems.map((it, idx) =>
-                renderServiceDetailCard(it, `ACT-${idx + 1}`, !it.isConfirmedForVoucher)
-              )}
+          {singleActivityDayGroups.length > 0 ? (
+            <div className="space-y-5">
+              {singleActivityDayGroups.map(grp => (
+                <div
+                  key={grp.dayKey}
+                  data-itinerary-day-id={grp.itineraryDayId || grp.dayKey}
+                  className="space-y-3"
+                >
+                  <div className="px-4 py-2.5 rounded-xl bg-[#0B1F2A] text-white flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <span className="font-black text-[#00C6A6] uppercase tracking-wider">
+                      {grp.dayTitleLabel}
+                    </span>
+                    <span className="font-semibold flex items-center gap-1.5 text-slate-200">
+                      <Calendar className="w-3.5 h-3.5 text-teal-300" />
+                      {grp.displayDateLabel}
+                    </span>
+                  </div>
+
+                  {grp.dayNarrativeOverview && (
+                    <div
+                      data-day-narrative-block="true"
+                      className="p-4 rounded-xl bg-teal-50/45 border border-teal-200/80"
+                    >
+                      <span className="text-[10px] font-black uppercase tracking-wider text-[#008972] block mb-1.5">
+                        Daywise Narrative &amp; Overview
+                      </span>
+                      <FormattedVoucherText text={grp.dayNarrativeOverview} />
+                    </div>
+                  )}
+
+                  <div className="space-y-3">
+                    {grp.items.map(it => renderServiceDetailCard(it, 'ACTIVITY', !it.isConfirmedForVoucher))}
+                  </div>
+                </div>
+              ))}
+            </div>
+          ) : groupedActivityDayGroups.length > 0 ? (
+            <div className="space-y-6">
+              {groupedActivityDayGroups.map(grp => (
+                <div
+                  key={grp.dayKey}
+                  data-itinerary-day-id={grp.itineraryDayId || grp.dayKey}
+                  className="space-y-3"
+                >
+                  <div className="px-4 py-2.5 rounded-xl bg-[#0B1F2A] text-white flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <span className="font-black text-[#00C6A6] uppercase tracking-wider">
+                      {grp.dayTitleLabel}
+                    </span>
+                    <span className="font-semibold flex items-center gap-1.5 text-slate-200">
+                      <Calendar className="w-3.5 h-3.5 text-teal-300" />
+                      {grp.displayDateLabel}
+                    </span>
+                  </div>
+
+                  {grp.dayNarrativeOverview && (
+                    <div
+                      data-day-narrative-block="true"
+                      className="p-4 rounded-xl bg-teal-50/45 border border-teal-200/80"
+                    >
+                      <span className="text-[10px] font-black uppercase tracking-wider text-[#008972] block mb-1.5">
+                        Daywise Narrative &amp; Overview
+                      </span>
+                      <FormattedVoucherText text={grp.dayNarrativeOverview} />
+                    </div>
+                  )}
+
+                  <div className="space-y-3">
+                    {grp.items.map((it, idx) =>
+                      renderServiceDetailCard(
+                        it,
+                        `D${grp.dayNumber ?? '?'}-${idx + 1}`,
+                        !it.isConfirmedForVoucher
+                      )
+                    )}
+                  </div>
+                </div>
+              ))}
             </div>
           ) : (
             <div className="space-y-4">
+              {(fallbackDayDisplay.dayNumber !== null || fallbackDayDisplay.dayNarrativeOverview) && (
+                <div
+                  data-itinerary-day-id={fallbackDayDisplay.itineraryDayId || fallbackDayDisplay.dayKey}
+                  className="space-y-3"
+                >
+                  <div className="px-4 py-2.5 rounded-xl bg-[#0B1F2A] text-white flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <span className="font-black text-[#00C6A6] uppercase tracking-wider">
+                      {fallbackDayDisplay.dayTitleLabel}
+                    </span>
+                    <span className="font-semibold flex items-center gap-1.5 text-slate-200">
+                      <Calendar className="w-3.5 h-3.5 text-teal-300" />
+                      {fallbackDayDisplay.displayDateLabel}
+                    </span>
+                  </div>
+
+                  {fallbackDayDisplay.dayNarrativeOverview && (
+                    <div
+                      data-day-narrative-block="true"
+                      className="p-4 rounded-xl bg-teal-50/45 border border-teal-200/80"
+                    >
+                      <span className="text-[10px] font-black uppercase tracking-wider text-[#008972] block mb-1.5">
+                        Daywise Narrative &amp; Overview
+                      </span>
+                      <FormattedVoucherText text={fallbackDayDisplay.dayNarrativeOverview} />
+                    </div>
+                  )}
+                </div>
+              )}
+
               <div className="grid grid-cols-1 sm:grid-cols-4 gap-3 text-xs">
                 <div className="p-3 rounded-2xl bg-teal-50/70 border border-teal-200">
                   <span className="text-[10px] font-bold uppercase text-teal-700 block">Service Date</span>
@@ -636,29 +821,12 @@ export const VoucherDocumentView: React.FC<VoucherDocumentViewProps> = ({
                 </div>
               </div>
 
-              {fallbackDisplayContent.description && (
+              {fallbackActivityContent.description && (
                 <div className="p-4 rounded-2xl bg-slate-50 border border-slate-200">
                   <span className="text-[10px] font-black uppercase tracking-wider text-slate-500 block mb-1.5">
                     Description
                   </span>
-                  <FormattedVoucherText text={fallbackDisplayContent.description} />
-                </div>
-              )}
-
-              {fallbackDisplayContent.dayNarrativeOverview && (
-                <div className="p-4 rounded-2xl bg-teal-50/35 border border-teal-200/70">
-                  <div className="flex items-center justify-between gap-2 mb-1.5">
-                    <span className="text-[10px] font-black uppercase tracking-wider text-[#008972]">
-                      Daywise Narrative &amp; Overview
-                    </span>
-                    {fallbackDisplayContent.dayNumber !== undefined && (
-                      <span className="text-[10px] font-bold text-teal-800 bg-teal-100/70 px-2 py-0.5 rounded-md">
-                        Day {fallbackDisplayContent.dayNumber}
-                        {fallbackDisplayContent.dayTheme ? ` • ${fallbackDisplayContent.dayTheme}` : ''}
-                      </span>
-                    )}
-                  </div>
-                  <FormattedVoucherText text={fallbackDisplayContent.dayNarrativeOverview} />
+                  <FormattedVoucherText text={fallbackActivityContent.description} />
                 </div>
               )}
 

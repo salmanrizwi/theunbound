@@ -16,6 +16,8 @@ import {
 import { AppDatabase } from '../services/db';
 import {
   buildBookingItemFromQuoteItem,
+  extractAuthoritativeItineraryDays,
+  hydrateBookingServiceItem,
   syncMissingServiceContentFromQuotation
 } from '../services/bookingOperationsSyncService';
 import {
@@ -431,30 +433,51 @@ async function runAudit() {
     })
   );
 
+  const extractedQuoteDays = extractAuthoritativeItineraryDays(confirmedQuote as Quotation);
+  const quoteHydrationBooking = {
+    id: 'bk-preview-check',
+    bookingReference: 'UB-CHECK',
+    travelStartDate: '2026-11-10',
+    travelEndDate: '2026-11-13',
+    itineraryOverview: masterTripNarrative,
+    itineraryDays: extractedQuoteDays,
+    items: builtItems
+  } as unknown as Booking;
+  const hydratedBuilt = builtItems.map(bi => hydrateBookingServiceItem(bi, quoteHydrationBooking));
+
   assert(
     builtItems[0].dayNumber === 1 &&
       builtItems[0].dayId === 'day-1' &&
-      builtItems[0].dayNarrativeOverview === day1Narrative &&
-      builtItems[0].quotationNarrativeOverview === day1Narrative &&
+      builtItems[0].itineraryDayId === 'day-1' &&
+      !builtItems[0].dayNarrativeOverview &&
+      hydratedBuilt[0].resolvedDayNarrativeOverview === day1Narrative &&
       builtItems[0].serviceNarrative === narrativeActA &&
       builtItems[0].serviceDescription === descriptionActA,
-    'Day 1 Service Item A receives Day 1 Narrative & Overview (NOT Journey Narrative) separately from Description'
+    'Day 1 Service Item A binds to itineraryDayId without duplicating Day 1 narrative onto item and resolves Day 1 narrative authoritatively'
   );
   assert(
     builtItems[1].dayNumber === 2 &&
-      builtItems[1].dayNarrativeOverview === day2Narrative &&
+      builtItems[1].itineraryDayId === 'day-2' &&
+      !builtItems[1].dayNarrativeOverview &&
       builtItems[2].dayNumber === 2 &&
-      builtItems[2].dayNarrativeOverview === day2Narrative,
-    'Multiple activities on Day 2 (Item B + Item C) both receive Day 2 Narrative & Overview'
+      builtItems[2].itineraryDayId === 'day-2' &&
+      !builtItems[2].dayNarrativeOverview &&
+      hydratedBuilt[1].resolvedDayNarrativeOverview === day2Narrative &&
+      hydratedBuilt[2].resolvedDayNarrativeOverview === day2Narrative,
+    'Multiple activities on Day 2 (Item B + Item C) share parent itineraryDayId without duplicating day narrative onto each activity'
   );
   assert(
-    builtItems[3].dayNumber === 3 && builtItems[3].dayNarrativeOverview === day3Narrative,
-    'Day 3 Service Item D receives Day 3 Narrative & Overview'
+    builtItems[3].dayNumber === 3 &&
+      builtItems[3].itineraryDayId === 'day-3' &&
+      !builtItems[3].dayNarrativeOverview &&
+      hydratedBuilt[3].resolvedDayNarrativeOverview === day3Narrative,
+    'Day 3 Service Item D resolves Day 3 Narrative & Overview strictly from itineraryDays'
   );
   assert(
     builtItems[4].dayNumber === 4 &&
       !builtItems[4].dayNarrativeOverview &&
-      !builtItems[4].quotationNarrativeOverview,
+      !builtItems[4].quotationNarrativeOverview &&
+      !hydratedBuilt[4].resolvedDayNarrativeOverview,
     'Day 4 Service Item E stays EMPTY when Day 4 has no narrative (never falls back to Journey Narrative or another day)'
   );
   assert(
@@ -462,8 +485,11 @@ async function runAudit() {
       it =>
         !String(it.dayNarrativeOverview || '').includes('JOURNEY_LEVEL_ONLY_DO_NOT_LEAK') &&
         !String(it.quotationNarrativeOverview || '').includes('JOURNEY_LEVEL_ONLY_DO_NOT_LEAK')
-    ),
-    'Journey Narrative & Overview NEVER leaks into any built Service Item'
+    ) &&
+      hydratedBuilt.every(
+        it => !String(it.resolvedDayNarrativeOverview || '').includes('JOURNEY_LEVEL_ONLY_DO_NOT_LEAK')
+      ),
+    'Journey Narrative & Overview NEVER leaks into any built Service Item or hydrated narrative'
   );
   assert(
     !builtItems[1].serviceNarrative && !builtItems[1].serviceOverview,
@@ -563,23 +589,39 @@ async function runAudit() {
     confirmedQuote,
     [productA, productB, productC, productD, productE]
   );
+  const hydratedBackfilled0 = hydrateBookingServiceItem(
+    backfillRes.updatedBooking.items[0],
+    backfillRes.updatedBooking
+  );
+  const hydratedBackfilled1 = hydrateBookingServiceItem(
+    backfillRes.updatedBooking.items[1],
+    backfillRes.updatedBooking
+  );
+  const hydratedBackfilled4 = hydrateBookingServiceItem(
+    backfillRes.updatedBooking.items[4],
+    backfillRes.updatedBooking
+  );
+
   assert(
     backfillRes.changed &&
       backfillRes.updatedBooking.dayOverviews?.[1] === day1Narrative &&
-      backfillRes.updatedBooking.items[0].dayNarrativeOverview === day1Narrative &&
-      backfillRes.updatedBooking.items[0].quotationNarrativeOverview === day1Narrative &&
+      backfillRes.updatedBooking.itineraryDays?.find(d => d.itineraryDayId === 'day-1')?.narrativeOverview === day1Narrative &&
+      !backfillRes.updatedBooking.items[0].dayNarrativeOverview &&
+      hydratedBackfilled0.resolvedDayNarrativeOverview === day1Narrative &&
       backfillRes.updatedBooking.items[0].serviceNarrative === narrativeActA &&
       backfillRes.updatedBooking.items[0].pickupLocation === 'Four Seasons Resort Jumeirah',
-    'Non-destructive backfill populates Day 1 Narrative & Overview and missing Pickup Location from saved quotation'
+    'Non-destructive backfill populates Day 1 Narrative on itineraryDays (not duplicated on items) and missing Pickup Location from saved quotation'
   );
   assert(
-    backfillRes.updatedBooking.items[1].dayNarrativeOverview === day2Narrative &&
-      backfillRes.updatedBooking.items[1].quotationNarrativeOverview === day2Narrative,
-    'Backfill repairs legacy Item B that erroneously stored Journey Narrative -> replaces with Day 2 Narrative'
+    !backfillRes.updatedBooking.items[1].quotationNarrativeOverview &&
+      !backfillRes.updatedBooking.items[1].dayNarrativeOverview &&
+      hydratedBackfilled1.resolvedDayNarrativeOverview === day2Narrative,
+    'Backfill clears erroneous Journey Narrative from legacy Item B and resolves Day 2 Narrative from authoritative itineraryDays'
   );
   assert(
     !backfillRes.updatedBooking.items[4].dayNarrativeOverview &&
-      !backfillRes.updatedBooking.items[4].quotationNarrativeOverview,
+      !backfillRes.updatedBooking.items[4].quotationNarrativeOverview &&
+      !hydratedBackfilled4.resolvedDayNarrativeOverview,
     'Backfill clears erroneous Journey Narrative from Day 4 Item E so empty Day 4 remains empty'
   );
   assert(
@@ -771,12 +813,14 @@ async function runAudit() {
     'findExistingOrdersForItems warns Operations when Service Items already belong to an active Booking Order'
   );
 
-  // Verify master booking item prices & Day 2 narrative were NOT touched by Booking Order edits
+  // Verify master booking item prices & authoritative Day 2 narrative were NOT touched by Booking Order edits
   const freshBooking = db.getBookingById(cleanBackedBooking.id, adminUser);
+  const freshDay2 = (freshBooking?.itineraryDays || []).find(d => d.dayNumber === 2);
   assert(
     freshBooking?.items[0].sellingPrice === 710 &&
       freshBooking?.items[2].netPrice === undefined &&
-      freshBooking?.items[2].dayNarrativeOverview === day2Narrative,
+      !freshBooking?.items[2].dayNarrativeOverview &&
+      freshDay2?.narrativeOverview === day2Narrative,
     'Booking Order edits remain completely isolated from master Booking & historical quotation data'
   );
 

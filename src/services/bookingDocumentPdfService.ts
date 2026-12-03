@@ -16,8 +16,9 @@ import {
   groupBookingItemsByDay,
   hydrateBookingServiceItem,
   HydratedBookingServiceItem,
+  resolveAuthoritativeDayNarrative,
   resolveAuthoritativeProformaAmount,
-  resolveVoucherServiceDisplayContent,
+  resolveVoucherActivityDisplayContent,
   sanitizeVerifiedGoogleMapsUrl,
   sortBookingItemsChronologically
 } from './bookingOperationsSyncService';
@@ -731,12 +732,12 @@ export function generateActivityVoucherPDF(
     3
   );
 
-  // Service Identity, Description & Daywise Narrative & Overview
+  // Service Identity, Parent Itinerary Day Narrative (once per day) & Activity Description (once per activity)
   const serviceName = hydrated?.productName || voucher.serviceName || 'Activity Service';
   const category = hydrated?.category || voucher.category || 'Activity';
   const destination = hydrated?.destination || voucher.destination || booking?.destination || '';
   const hub = hydrated?.hub || voucher.hub || voucher.city || '';
-  const displayContent = resolveVoucherServiceDisplayContent(hydrated, booking, voucher);
+  const activityDisplay = resolveVoucherActivityDisplayContent(hydrated, voucher);
   const groupedSnapshotItems: HydratedBookingServiceItem[] = (() => {
     if (hydrated || !Array.isArray(voucher.serviceItemsSnapshot) || voucher.serviceItemsSnapshot.length <= 1) {
       return [];
@@ -749,35 +750,79 @@ export function generateActivityVoucherPDF(
     );
   })();
 
-  engine.drawSectionTitle('Activity & Service Details', category);
-  engine.drawKeyValueGrid(
-    [
-      { label: 'Service / Activity Name', value: serviceName, accent: true },
-      { label: 'Category', value: category },
-      { label: 'Destination / Hub', value: [destination, hub].filter(Boolean).join(' - ') },
-      { label: 'Confirmation Ref', value: hydrated?.supplierConfirmationRef || voucher.supplierConfirmationRef || 'Pending Confirmation' }
-    ],
-    2
-  );
-
   if (groupedSnapshotItems.length > 0) {
-    groupedSnapshotItems.forEach((grpItem, idx) => {
-      const grpContent = resolveVoucherServiceDisplayContent(grpItem, booking, grpItem);
-      const dayLabelSuffix = grpContent.dayNumber ? ` (Day ${grpContent.dayNumber})` : '';
-      engine.drawSectionTitle(`${idx + 1}. ${grpItem.productName}${dayLabelSuffix}`, grpItem.resolvedServiceDate ? formatReadableDate(grpItem.resolvedServiceDate) : undefined);
-      if (grpContent.description) {
-        engine.drawParagraphBlock('Description', grpContent.description);
+    engine.drawSectionTitle('Activity & Service Summary', category);
+    engine.drawKeyValueGrid(
+      [
+        { label: 'Voucher Title', value: serviceName, accent: true },
+        { label: 'Category', value: category },
+        { label: 'Destination / Hub', value: [destination, hub].filter(Boolean).join(' - ') },
+        { label: 'Confirmation Ref', value: voucher.supplierConfirmationRef || 'As Per Individual Activities' }
+      ],
+      2
+    );
+
+    const groupedDayGroups = groupBookingItemsByDay(
+      groupedSnapshotItems,
+      booking?.travelStartDate,
+      booking,
+      voucher.itineraryDaysSnapshot
+    );
+    let actIdx = 1;
+    for (const grp of groupedDayGroups) {
+      engine.drawDayBanner(grp.dayTitleLabel.toUpperCase(), grp.displayDateLabel);
+      if (grp.dayNarrativeOverview) {
+        engine.drawParagraphBlock('Daywise Narrative & Overview', grp.dayNarrativeOverview, { highlight: true });
       }
-      if (grpContent.dayNarrativeOverview) {
-        engine.drawParagraphBlock('Daywise Narrative & Overview', grpContent.dayNarrativeOverview);
+      for (const grpItem of grp.items) {
+        const grpActivity = resolveVoucherActivityDisplayContent(grpItem, grpItem);
+        engine.drawSectionTitle(
+          `${actIdx++}. ${grpItem.productName}`,
+          grpItem.resolvedServiceDate ? formatReadableDate(grpItem.resolvedServiceDate) : undefined
+        );
+        if (grpActivity.description) {
+          engine.drawParagraphBlock('Description', grpActivity.description);
+        }
       }
-    });
-  } else {
-    if (displayContent.description) {
-      engine.drawParagraphBlock('Description', displayContent.description);
     }
-    if (displayContent.dayNarrativeOverview) {
-      engine.drawParagraphBlock('Daywise Narrative & Overview', displayContent.dayNarrativeOverview);
+  } else {
+    const singleDayDisplay = resolveAuthoritativeDayNarrative({
+      itineraryDayId: hydrated?.resolvedItineraryDayId || voucher.itineraryDayId,
+      dayId: hydrated?.resolvedDayId || voucher.dayId,
+      dayNumber: hydrated?.resolvedDayNumber ?? voucher.dayNumber ?? null,
+      date: serviceDate,
+      fallbackDestination: destination,
+      fallbackHub: hub,
+      fallbackTheme: hydrated?.resolvedDayTheme || voucher.dayTheme,
+      booking,
+      itineraryDaysSnapshot: voucher.itineraryDaysSnapshot,
+      legacyFallbackTexts: [
+        hydrated?.dayNarrativeOverview,
+        hydrated?.quotationNarrativeOverview,
+        voucher.dayNarrativeOverview
+      ]
+    });
+
+    if (singleDayDisplay.dayNumber !== null || singleDayDisplay.dayNarrativeOverview) {
+      engine.drawDayBanner(singleDayDisplay.dayTitleLabel.toUpperCase(), singleDayDisplay.displayDateLabel);
+      if (singleDayDisplay.dayNarrativeOverview) {
+        engine.drawParagraphBlock('Daywise Narrative & Overview', singleDayDisplay.dayNarrativeOverview, { highlight: true });
+      }
+    }
+
+    engine.drawSectionTitle('Activity & Service Details', category);
+    engine.drawKeyValueGrid(
+      [
+        { label: 'Service / Activity Name', value: serviceName, accent: true },
+        { label: 'Category', value: category },
+        { label: 'Destination / Hub', value: [destination, hub].filter(Boolean).join(' - ') },
+        { label: 'Confirmation Ref', value: hydrated?.supplierConfirmationRef || voucher.supplierConfirmationRef || 'Pending Confirmation' }
+      ],
+      2
+    );
+
+    if (activityDisplay.description) {
+      engine.drawParagraphBlock('Description', activityDisplay.description);
     }
   }
 
@@ -1088,13 +1133,10 @@ export function generateCompleteVoucherPDF(
 
     engine.drawKeyValueGrid(timingPairs, 3);
 
-    // Description & Daywise Narrative & Overview (authoritative itinerary-day mapping; omits empty fields cleanly)
-    const voucherDisplay = resolveVoucherServiceDisplayContent(item, booking);
-    if (voucherDisplay.description) {
-      engine.drawParagraphBlock('Description', voucherDisplay.description);
-    }
-    if (voucherDisplay.dayNarrativeOverview) {
-      engine.drawParagraphBlock('Daywise Narrative & Overview', voucherDisplay.dayNarrativeOverview);
+    // Activity-Specific Description ONLY (Daywise Narrative & Overview renders once at parent Itinerary Day level)
+    const activityDisplay = resolveVoucherActivityDisplayContent(item);
+    if (activityDisplay.description) {
+      engine.drawParagraphBlock('Description', activityDisplay.description);
     }
 
     // Category-Specific Block: TRANSPORT ONLY
@@ -1159,15 +1201,26 @@ export function generateCompleteVoucherPDF(
     engine.cursorY += 2;
   };
 
-  // Chronological Day-Wise Confirmed Services
+  // Track rendered day keys so each Itinerary Day's narrative renders strictly ONCE across the entire PDF
+  const renderedNarrativeDayKeys = new Set<string>();
+
+  // Chronological Day-Wise Confirmed Services grouped by authoritative itineraryDayId
   if (confirmedItems.length > 0) {
-    engine.drawSectionTitle('Confirmed Services -- Chronological Day-Wise Itinerary');
-    const dayGroups = groupBookingItemsByDay(confirmedItems, booking.travelStartDate);
+    engine.drawSectionTitle('Confirmed Services -- Day-Wise Itinerary');
+    const dayGroups = groupBookingItemsByDay(
+      confirmedItems,
+      booking.travelStartDate,
+      booking,
+      voucher.itineraryDaysSnapshot
+    );
     let globalIdx = 1;
 
     for (const grp of dayGroups) {
-      const dayTitle = grp.dayNumber !== null ? `DAY ${grp.dayNumber}` : 'UNSCHEDULED DATE';
-      engine.drawDayBanner(dayTitle, grp.displayDateLabel);
+      engine.drawDayBanner(grp.dayTitleLabel.toUpperCase(), grp.displayDateLabel);
+      if (grp.dayNarrativeOverview && !renderedNarrativeDayKeys.has(grp.dayKey)) {
+        engine.drawParagraphBlock('Daywise Narrative & Overview', grp.dayNarrativeOverview, { highlight: true });
+        renderedNarrativeDayKeys.add(grp.dayKey);
+      }
       for (const item of grp.items) {
         renderServiceCard(item, String(globalIdx++), false);
       }
@@ -1180,12 +1233,26 @@ export function generateCompleteVoucherPDF(
     );
   }
 
-  // Separate Pending / Unconfirmed Services Section (if any exist — never fabricated as confirmed)
+  // Separate Pending / Unconfirmed Services Section (grouped by itineraryDayId; never repeats already-rendered day narratives)
   if (pendingItems.length > 0) {
     engine.drawSectionTitle('Services Pending Supplier Confirmation', 'NOT YET CONFIRMED');
-    pendingItems.forEach((item, idx) => {
-      renderServiceCard(item, `P${idx + 1}`, true);
-    });
+    const pendingDayGroups = groupBookingItemsByDay(
+      pendingItems,
+      booking.travelStartDate,
+      booking,
+      voucher.itineraryDaysSnapshot
+    );
+    let pendingIdx = 1;
+    for (const grp of pendingDayGroups) {
+      engine.drawDayBanner(grp.dayTitleLabel.toUpperCase(), grp.displayDateLabel);
+      if (grp.dayNarrativeOverview && !renderedNarrativeDayKeys.has(grp.dayKey)) {
+        engine.drawParagraphBlock('Daywise Narrative & Overview', grp.dayNarrativeOverview, { highlight: true });
+        renderedNarrativeDayKeys.add(grp.dayKey);
+      }
+      for (const item of grp.items) {
+        renderServiceCard(item, `P${pendingIdx++}`, true);
+      }
+    }
   }
 
   // Emergency Contacts & Terms

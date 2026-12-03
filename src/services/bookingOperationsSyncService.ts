@@ -144,9 +144,18 @@ export interface VoucherCompletenessValidation {
 }
 
 export interface ChronologicalDayGroup {
-  dayKey: string; // YYYY-MM-DD or 'UNSCHEDULED'
-  dayNumber: number | null; // Computed strictly from actual travelStartDate / dated days; never invented
+  dayKey: string; // Authoritative itineraryDayId first, then day-{dayNumber}, then YYYY-MM-DD, then 'UNSCHEDULED'
+  itineraryDayId?: string;
+  dayNumber: number | null;
+  daySequence?: number;
+  date?: string;
+  destinationName?: string;
+  hubName?: string;
+  dayTheme?: string;
+  dayTitleLabel: string; // e.g. "Day 1 – Tokyo" or "UNSCHEDULED DATE"
   displayDateLabel: string;
+  /** Authoritative Daywise Narrative & Overview resolved ONCE at the Itinerary Day level (never repeated per activity) */
+  dayNarrativeOverview: string;
   items: HydratedBookingServiceItem[];
 }
 
@@ -725,10 +734,11 @@ export function hydrateBookingServiceItem(
     rawJourneyTexts.has(formattedLegacyItemQuoteNarrative) &&
     (!formattedAuthoritativeDayRecordText || formattedAuthoritativeDayRecordText !== formattedLegacyItemQuoteNarrative);
 
+  const hasAuthoritativeDayRecord = Boolean(matchedItineraryDay);
   const resolvedDayNarrativeOverview = formatRichContentForDisplay(
-    (!isExplicitDayJourneyLeak ? explicitDayNarrative : '') ||
-      (!isAuthoritativeDayJourneyLeak ? authoritativeDayRecordText : '') ||
-      (!isLegacyJourneyLeak ? legacyItemQuoteNarrative : '')
+    (!isAuthoritativeDayJourneyLeak ? authoritativeDayRecordText : '') ||
+      (!hasAuthoritativeDayRecord && !isExplicitDayJourneyLeak ? explicitDayNarrative : '') ||
+      (!hasAuthoritativeDayRecord && !isLegacyJourneyLeak ? legacyItemQuoteNarrative : '')
   );
   const resolvedQuotationNarrativeOverview = resolvedDayNarrativeOverview;
 
@@ -1084,14 +1094,293 @@ export interface VoucherServiceDisplayContent {
   dayTheme?: string;
 }
 
+export interface ResolvedItineraryDayDisplay {
+  dayKey: string;
+  itineraryDayId?: string;
+  dayNumber: number | null;
+  daySequence?: number;
+  date?: string;
+  destinationName?: string;
+  hubName?: string;
+  dayTheme?: string;
+  dayTitleLabel: string;
+  displayDateLabel: string;
+  dayNarrativeOverview: string;
+}
+
+function buildVoucherDayTitleLabel(params: {
+  dayNumber: number | null;
+  hubName?: string;
+  destinationName?: string;
+  dayTheme?: string;
+}): string {
+  if (params.dayNumber === null || !Number.isInteger(params.dayNumber) || params.dayNumber < 1) {
+    return 'Unscheduled Date';
+  }
+  const locationLabel = firstNonEmpty(params.hubName, params.destinationName, params.dayTheme);
+  return locationLabel ? `Day ${params.dayNumber} – ${locationLabel}` : `Day ${params.dayNumber}`;
+}
+
 /**
- * Single Source of Truth for voucher-facing service narrative fields shared by
- * Voucher Preview (VoucherDocumentView) and Voucher PDFs (Activity & Complete).
+ * Resolves authoritative day-level metadata and Daywise Narrative & Overview ONCE for an Itinerary Day.
+ * Priority:
+ *  1. Authoritative booking.itineraryDays (or voucher.itineraryDaysSnapshot) matched strictly by itineraryDayId / dayId
+ *  2. booking.dayOverviews[dayNumber] / booking.dayDescriptions[dayNumber] (when matching dayNumber, non-Journey)
+ *  3. Legacy-only fallback (ONLY when no authoritative itinerary-day record exists for this day)
  *
- * Included fields:
- *   1. Description (from authoritative service item / voucher snapshot)
- *   2. Daywise Narrative & Overview (strictly resolved from the service's itineraryDayId / dayNumber;
- *      NEVER falls back to overall Journey Narrative & Overview or another day's narrative)
+ * Strictly NEVER falls back to Journey Narrative & Overview or another day's narrative.
+ * When a day genuinely has no narrative, returns empty string so the section is omitted cleanly.
+ */
+export function resolveAuthoritativeDayNarrative(params: {
+  itineraryDayId?: string;
+  dayId?: string;
+  dayNumber?: number | null;
+  date?: string;
+  fallbackDestination?: string;
+  fallbackHub?: string;
+  fallbackTheme?: string;
+  booking?: Booking | null;
+  itineraryDaysSnapshot?: ItineraryDayMetadata[];
+  legacyFallbackTexts?: (string | undefined | null)[];
+}): ResolvedItineraryDayDisplay {
+  const { booking, itineraryDaysSnapshot } = params;
+  const authoritativeDays: ItineraryDayMetadata[] =
+    Array.isArray(booking?.itineraryDays) && booking!.itineraryDays.length > 0
+      ? booking!.itineraryDays
+      : Array.isArray(itineraryDaysSnapshot)
+      ? itineraryDaysSnapshot
+      : [];
+
+  const explicitDayId = firstNonEmpty(params.itineraryDayId, params.dayId);
+  const matchedById = explicitDayId
+    ? authoritativeDays.find(
+        d => d.itineraryDayId === explicitDayId || d.dayId === explicitDayId || d.id === explicitDayId
+      )
+    : undefined;
+
+  const explicitDayNum =
+    typeof params.dayNumber === 'number' && Number.isInteger(params.dayNumber) && params.dayNumber >= 1
+      ? params.dayNumber
+      : undefined;
+
+  // Match by dayNumber ONLY when explicitDayId didn't match an ID AND wasn't pointing to a different ID
+  const matchedByNumber =
+    !matchedById && explicitDayNum !== undefined
+      ? authoritativeDays.find(d => d.dayNumber === explicitDayNum)
+      : undefined;
+
+  const isoDate = params.date && /^\d{4}-\d{2}-\d{2}/.test(params.date) ? params.date.slice(0, 10) : '';
+  const matchedByUniqueDate =
+    !matchedById && !matchedByNumber && !explicitDayId && isoDate
+      ? (() => {
+          const hits = authoritativeDays.filter(d => d.date && d.date.slice(0, 10) === isoDate);
+          return hits.length === 1 ? hits[0] : undefined;
+        })()
+      : undefined;
+
+  const matchedDay = matchedById || matchedByNumber || matchedByUniqueDate;
+
+  const resolvedDayNumber: number | null =
+    matchedDay?.dayNumber && Number.isInteger(matchedDay.dayNumber) && matchedDay.dayNumber >= 1
+      ? matchedDay.dayNumber
+      : explicitDayNum ?? null;
+
+  const resolvedItineraryDayId =
+    firstNonEmpty(matchedDay?.itineraryDayId, matchedDay?.dayId, matchedDay?.id, explicitDayId) ||
+    (resolvedDayNumber !== null ? `day-${resolvedDayNumber}` : undefined);
+
+  const resolvedDate = firstNonEmpty(matchedDay?.date, isoDate) || undefined;
+  const resolvedHubName = firstNonEmpty(matchedDay?.hubName, params.fallbackHub) || undefined;
+  const resolvedDestinationName =
+    firstNonEmpty(matchedDay?.destinationName, params.fallbackDestination) || undefined;
+  const resolvedTheme =
+    firstNonEmpty(
+      matchedDay?.theme,
+      params.fallbackTheme,
+      resolvedDayNumber !== null ? booking?.dayThemes?.[resolvedDayNumber] : undefined
+    ) || undefined;
+
+  const rawJourneyTexts = new Set(
+    [booking?.itineraryOverview, booking?.bookingNarrative]
+      .filter((s): s is string => typeof s === 'string' && s.trim().length > 0)
+      .map(s => formatRichContentForDisplay(s))
+  );
+
+  const isJourneyLeak = (candidate: string, isFromExplicitDayRecord: boolean): boolean => {
+    if (!candidate) return false;
+    const formatted = formatRichContentForDisplay(candidate);
+    if (!formatted) return false;
+    return rawJourneyTexts.has(formatted) && !isFromExplicitDayRecord;
+  };
+
+  let rawNarrative = '';
+
+  if (matchedDay) {
+    // Authoritative Itinerary Day record exists -> use ONLY its own narrative (or matching dayNumber map if day record has empty overview)
+    const dayMetaText = firstNonEmpty(matchedDay.narrativeOverview, matchedDay.overview);
+    if (dayMetaText) {
+      rawNarrative = dayMetaText;
+    } else if (resolvedDayNumber !== null) {
+      const bookingMapText = firstNonEmpty(
+        booking?.dayOverviews?.[resolvedDayNumber],
+        booking?.dayDescriptions?.[resolvedDayNumber]
+      );
+      if (bookingMapText && !isJourneyLeak(bookingMapText, false)) {
+        rawNarrative = bookingMapText;
+      }
+    }
+    // Note: if matchedDay exists and has no narrative, rawNarrative stays '' — NEVER fall back to another day or copied item text!
+  } else {
+    // Legacy booking without authoritative itineraryDays record for this day
+    if (resolvedDayNumber !== null) {
+      const bookingMapText = firstNonEmpty(
+        booking?.dayOverviews?.[resolvedDayNumber],
+        booking?.dayDescriptions?.[resolvedDayNumber]
+      );
+      if (bookingMapText && !isJourneyLeak(bookingMapText, false)) {
+        rawNarrative = bookingMapText;
+      }
+    }
+    if (!rawNarrative && Array.isArray(params.legacyFallbackTexts)) {
+      for (const candidate of params.legacyFallbackTexts) {
+        const clean = firstNonEmpty(candidate);
+        if (clean && !isJourneyLeak(clean, false)) {
+          rawNarrative = clean;
+          break;
+        }
+      }
+    }
+  }
+
+  const dayKey =
+    resolvedItineraryDayId ||
+    (resolvedDayNumber !== null ? `day-${resolvedDayNumber}` : '') ||
+    resolvedDate ||
+    'UNSCHEDULED';
+
+  return {
+    dayKey,
+    itineraryDayId: resolvedItineraryDayId,
+    dayNumber: resolvedDayNumber,
+    daySequence: matchedDay?.daySequence ?? (resolvedDayNumber ?? undefined),
+    date: resolvedDate,
+    destinationName: resolvedDestinationName,
+    hubName: resolvedHubName,
+    dayTheme: resolvedTheme,
+    dayTitleLabel: buildVoucherDayTitleLabel({
+      dayNumber: resolvedDayNumber,
+      hubName: resolvedHubName,
+      destinationName: resolvedDestinationName,
+      dayTheme: resolvedTheme
+    }),
+    displayDateLabel: resolvedDate ? formatReadableDate(resolvedDate) : 'Date To Be Confirmed',
+    dayNarrativeOverview: rawNarrative ? formatRichContentForDisplay(rawNarrative) : ''
+  };
+}
+
+/**
+ * Builds the non-duplicated day-level ItineraryDayMetadata[] snapshot for a voucher
+ * containing exactly ONE authoritative entry per unique itineraryDayId referenced by `items`.
+ */
+export function buildVoucherItineraryDaysSnapshot(
+  items: HydratedBookingServiceItem[],
+  booking?: Booking | null
+): ItineraryDayMetadata[] {
+  const seenKeys = new Set<string>();
+  const result: ItineraryDayMetadata[] = [];
+
+  for (const item of items) {
+    const resolved = resolveAuthoritativeDayNarrative({
+      itineraryDayId: item.resolvedItineraryDayId || item.itineraryDayId,
+      dayId: item.resolvedDayId || item.dayId,
+      dayNumber: item.resolvedDayNumber ?? item.dayNumber ?? null,
+      date: item.resolvedServiceDate,
+      fallbackDestination: item.destination || item.destinationName,
+      fallbackHub: item.hub || item.city,
+      fallbackTheme: item.resolvedDayTheme || item.dayTheme,
+      booking,
+      legacyFallbackTexts: [item.dayNarrativeOverview, item.quotationNarrativeOverview]
+    });
+
+    if (!resolved.itineraryDayId && resolved.dayNumber === null) continue;
+    const key = resolved.itineraryDayId || `day-${resolved.dayNumber}`;
+    if (seenKeys.has(key)) continue;
+    seenKeys.add(key);
+
+    result.push({
+      itineraryDayId: key,
+      dayId: key,
+      dayNumber: resolved.dayNumber ?? result.length + 1,
+      daySequence: resolved.daySequence ?? resolved.dayNumber ?? result.length + 1,
+      ...(resolved.date ? { date: resolved.date } : {}),
+      ...(resolved.hubName ? { hubName: resolved.hubName } : {}),
+      ...(resolved.destinationName ? { destinationName: resolved.destinationName } : {}),
+      ...(resolved.dayTheme ? { theme: resolved.dayTheme } : {}),
+      ...(resolved.dayNarrativeOverview
+        ? {
+            narrativeOverview: resolved.dayNarrativeOverview,
+            overview: resolved.dayNarrativeOverview
+          }
+        : {})
+    });
+  }
+
+  result.sort((a, b) => {
+    const seqA = a.daySequence ?? a.dayNumber ?? Number.MAX_SAFE_INTEGER;
+    const seqB = b.daySequence ?? b.dayNumber ?? Number.MAX_SAFE_INTEGER;
+    if (seqA !== seqB) return seqA - seqB;
+    return (a.dayNumber ?? Number.MAX_SAFE_INTEGER) - (b.dayNumber ?? Number.MAX_SAFE_INTEGER);
+  });
+
+  return result;
+}
+
+/**
+ * Activity-level voucher content resolver: strictly returns ONLY the activity's own Description
+ * and parent itinerary day reference. Daywise Narrative & Overview is NEVER rendered per activity;
+ * it is resolved and rendered ONCE at the parent Itinerary Day level via `resolveAuthoritativeDayNarrative`
+ * and `groupBookingItemsByDay`.
+ */
+export function resolveVoucherActivityDisplayContent(
+  hydratedItem: HydratedBookingServiceItem | null,
+  voucherFallback?: {
+    serviceDescription?: string;
+    activityDescription?: string;
+    itineraryDayId?: string;
+    dayId?: string;
+    dayNumber?: number;
+    dayTheme?: string;
+  } | null
+): {
+  description: string;
+  itineraryDayId?: string;
+  dayNumber?: number;
+  dayTheme?: string;
+} {
+  if (hydratedItem) {
+    return {
+      description: hydratedItem.resolvedDescription || '',
+      itineraryDayId: hydratedItem.resolvedItineraryDayId || hydratedItem.resolvedDayId,
+      dayNumber: hydratedItem.resolvedDayNumber,
+      dayTheme: hydratedItem.resolvedDayTheme
+    };
+  }
+  return {
+    description: formatRichContentForDisplay(
+      firstNonEmpty(voucherFallback?.serviceDescription, voucherFallback?.activityDescription)
+    ),
+    itineraryDayId: firstNonEmpty(voucherFallback?.itineraryDayId, voucherFallback?.dayId) || undefined,
+    dayNumber:
+      typeof voucherFallback?.dayNumber === 'number' && voucherFallback.dayNumber >= 1
+        ? voucherFallback.dayNumber
+        : undefined,
+    dayTheme: firstNonEmpty(voucherFallback?.dayTheme) || undefined
+  };
+}
+
+/**
+ * Single Source of Truth helper retained for backwards compatibility.
+ * Resolves activity Description + authoritative day-level narrative via `resolveAuthoritativeDayNarrative`.
  *
  * Explicitly excluded from voucher mapping & rendering:
  *   - Operational Overview
@@ -1108,75 +1397,33 @@ export function resolveVoucherServiceDisplayContent(
     dayId?: string;
     dayNumber?: number;
     dayTheme?: string;
+    itineraryDaysSnapshot?: ItineraryDayMetadata[];
   } | null
 ): VoucherServiceDisplayContent {
-  if (hydratedItem) {
-    return {
-      description: hydratedItem.resolvedDescription || '',
-      dayNarrativeOverview: hydratedItem.resolvedDayNarrativeOverview || '',
-      itineraryDayId: hydratedItem.resolvedItineraryDayId || hydratedItem.resolvedDayId,
-      dayNumber: hydratedItem.resolvedDayNumber,
-      dayTheme: hydratedItem.resolvedDayTheme
-    };
-  }
-
-  const description = formatRichContentForDisplay(
-    firstNonEmpty(voucherFallback?.serviceDescription, voucherFallback?.activityDescription)
-  );
-
-  const itineraryDaysList: ItineraryDayMetadata[] = Array.isArray(booking?.itineraryDays)
-    ? booking!.itineraryDays
-    : [];
-  const explicitDayId = firstNonEmpty(voucherFallback?.itineraryDayId, voucherFallback?.dayId);
-  const matchedDayById = explicitDayId
-    ? itineraryDaysList.find(
-        d => d.itineraryDayId === explicitDayId || d.dayId === explicitDayId || d.id === explicitDayId
-      )
-    : undefined;
-  const resolvedDayNumber =
-    matchedDayById?.dayNumber ??
-    (typeof voucherFallback?.dayNumber === 'number' && voucherFallback.dayNumber >= 1
-      ? voucherFallback.dayNumber
-      : undefined);
-  const matchedDay =
-    matchedDayById ||
-    (resolvedDayNumber !== undefined
-      ? itineraryDaysList.find(d => d.dayNumber === resolvedDayNumber)
-      : undefined);
-
-  const rawJourneyTexts = new Set(
-    [booking?.itineraryOverview, booking?.bookingNarrative]
-      .filter((s): s is string => typeof s === 'string' && s.trim().length > 0)
-      .map(s => formatRichContentForDisplay(s))
-  );
-
-  const bookingDayText = firstNonEmpty(
-    matchedDay?.narrativeOverview,
-    matchedDay?.overview,
-    resolvedDayNumber !== undefined ? booking?.dayOverviews?.[resolvedDayNumber] : undefined,
-    resolvedDayNumber !== undefined ? booking?.dayDescriptions?.[resolvedDayNumber] : undefined
-  );
-  const fallbackDayText = firstNonEmpty(voucherFallback?.dayNarrativeOverview);
-  const formattedFallback = fallbackDayText ? formatRichContentForDisplay(fallbackDayText) : '';
-  const isFallbackJourneyLeak =
-    Boolean(formattedFallback) &&
-    rawJourneyTexts.has(formattedFallback) &&
-    (!bookingDayText || formatRichContentForDisplay(bookingDayText) !== formattedFallback);
-
-  const dayNarrativeOverview = formatRichContentForDisplay(
-    (!isFallbackJourneyLeak ? fallbackDayText : '') || bookingDayText
-  );
+  const activity = resolveVoucherActivityDisplayContent(hydratedItem, voucherFallback);
+  const dayDisplay = resolveAuthoritativeDayNarrative({
+    itineraryDayId: activity.itineraryDayId,
+    dayId: hydratedItem?.resolvedDayId || voucherFallback?.dayId,
+    dayNumber: activity.dayNumber ?? null,
+    date: hydratedItem?.resolvedServiceDate,
+    fallbackDestination: hydratedItem?.destination || hydratedItem?.destinationName,
+    fallbackHub: hydratedItem?.hub || hydratedItem?.city,
+    fallbackTheme: activity.dayTheme,
+    booking,
+    itineraryDaysSnapshot: voucherFallback?.itineraryDaysSnapshot,
+    legacyFallbackTexts: [
+      hydratedItem?.dayNarrativeOverview,
+      hydratedItem?.quotationNarrativeOverview,
+      voucherFallback?.dayNarrativeOverview
+    ]
+  });
 
   return {
-    description,
-    dayNarrativeOverview,
-    itineraryDayId: explicitDayId || matchedDay?.itineraryDayId,
-    dayNumber: resolvedDayNumber,
-    dayTheme: firstNonEmpty(
-      voucherFallback?.dayTheme,
-      matchedDay?.theme,
-      resolvedDayNumber !== undefined ? booking?.dayThemes?.[resolvedDayNumber] : undefined
-    ) || undefined
+    description: activity.description,
+    dayNarrativeOverview: dayDisplay.dayNarrativeOverview,
+    itineraryDayId: dayDisplay.itineraryDayId,
+    dayNumber: dayDisplay.dayNumber ?? undefined,
+    dayTheme: dayDisplay.dayTheme
   };
 }
 
@@ -1327,53 +1574,208 @@ export function formatReadableDate(isoDate?: string): string {
   });
 }
 
+/**
+ * Groups booking service items by their authoritative `itineraryDayId` FIRST (falling back to
+ * dayNumber, then ISO service date, then 'UNSCHEDULED' only when no stable itineraryDayId exists).
+ *
+ * Resolves `dayNarrativeOverview` ONCE at the parent Itinerary Day level so every day's narrative
+ * appears strictly once regardless of how many activities belong to that day, and repeated
+ * destinations across different itinerary days remain strictly separate parent sections.
+ */
 export function groupBookingItemsByDay(
   items: HydratedBookingServiceItem[],
-  travelStartDate?: string
+  travelStartDate?: string,
+  booking?: Booking | null,
+  itineraryDaysSnapshot?: ItineraryDayMetadata[]
 ): ChronologicalDayGroup[] {
   const sorted = sortBookingItemsChronologically(items);
-  const groupMap = new Map<string, HydratedBookingServiceItem[]>();
+  if (sorted.length === 0) return [];
 
-  for (const it of sorted) {
-    const rawDate = getEffectiveSortDate(it);
-    const key = rawDate && /^\d{4}-\d{2}-\d{2}/.test(rawDate) ? rawDate.slice(0, 10) : 'UNSCHEDULED';
-    const existing = groupMap.get(key) || [];
-    existing.push(it);
-    groupMap.set(key, existing);
+  const authoritativeDays: ItineraryDayMetadata[] =
+    Array.isArray(booking?.itineraryDays) && booking!.itineraryDays.length > 0
+      ? booking!.itineraryDays
+      : Array.isArray(itineraryDaysSnapshot)
+      ? itineraryDaysSnapshot
+      : [];
+
+  const daysById = new Map<string, ItineraryDayMetadata>();
+  const daysByNumber = new Map<number, ItineraryDayMetadata>();
+  const daysByDate = new Map<string, ItineraryDayMetadata[]>();
+  for (const d of authoritativeDays) {
+    if (d.itineraryDayId) daysById.set(d.itineraryDayId, d);
+    if (d.dayId) daysById.set(d.dayId, d);
+    if (d.id) daysById.set(d.id, d);
+    if (typeof d.dayNumber === 'number' && Number.isInteger(d.dayNumber) && d.dayNumber >= 1 && !daysByNumber.has(d.dayNumber)) {
+      daysByNumber.set(d.dayNumber, d);
+    }
+    if (d.date && /^\d{4}-\d{2}-\d{2}/.test(d.date)) {
+      const iso = d.date.slice(0, 10);
+      const list = daysByDate.get(iso) || [];
+      list.push(d);
+      daysByDate.set(iso, list);
+    }
   }
 
-  // Determine anchor start date strictly from booking.travelStartDate or earliest real dated service
-  const datedKeys = Array.from(groupMap.keys())
-    .filter(k => k !== 'UNSCHEDULED')
+  // Anchor date for computing dayNumber ONLY on legacy items that lack both itineraryDayId and dayNumber
+  const datedTokens = sorted
+    .map(it => getEffectiveSortDate(it))
+    .filter(d => /^\d{4}-\d{2}-\d{2}/.test(d))
+    .map(d => d.slice(0, 10))
     .sort();
-
   const anchorDateStr =
     travelStartDate && /^\d{4}-\d{2}-\d{2}/.test(travelStartDate)
       ? travelStartDate.slice(0, 10)
-      : datedKeys[0] || '';
-
+      : datedTokens[0] || '';
   const anchorMs = anchorDateStr ? Date.parse(`${anchorDateStr}T00:00:00Z`) : NaN;
 
-  const groups: ChronologicalDayGroup[] = [];
-  for (const key of [...datedKeys, ...(groupMap.has('UNSCHEDULED') ? ['UNSCHEDULED'] : [])]) {
-    const list = groupMap.get(key) || [];
-    let dayNumber: number | null = null;
-    if (key !== 'UNSCHEDULED' && !Number.isNaN(anchorMs)) {
-      const currentMs = Date.parse(`${key}T00:00:00Z`);
-      if (!Number.isNaN(currentMs)) {
-        const diffDays = Math.floor((currentMs - anchorMs) / (1000 * 60 * 60 * 24));
-        dayNumber = diffDays >= 0 ? diffDays + 1 : 1;
-      }
-    }
-    groups.push({
-      dayKey: key,
-      dayNumber,
-      displayDateLabel: key === 'UNSCHEDULED' ? 'Date To Be Confirmed' : formatReadableDate(key),
-      items: list
-    });
+  interface BucketAccumulator {
+    dayKey: string;
+    itineraryDayId?: string;
+    dayNumber: number | null;
+    daySequence?: number;
+    date?: string;
+    items: HydratedBookingServiceItem[];
   }
 
-  return groups;
+  const bucketMap = new Map<string, BucketAccumulator>();
+
+  for (const it of sorted) {
+    const rawDate = getEffectiveSortDate(it);
+    const isoDate = rawDate && /^\d{4}-\d{2}-\d{2}/.test(rawDate) ? rawDate.slice(0, 10) : '';
+    const explicitDayId = firstNonEmpty(it.itineraryDayId, it.dayId, it.resolvedItineraryDayId, it.resolvedDayId);
+    const matchedById = explicitDayId ? daysById.get(explicitDayId) : undefined;
+
+    const itemDayNum =
+      typeof it.resolvedDayNumber === 'number' && Number.isInteger(it.resolvedDayNumber) && it.resolvedDayNumber >= 1
+        ? it.resolvedDayNumber
+        : typeof it.dayNumber === 'number' && Number.isInteger(it.dayNumber) && it.dayNumber >= 1
+        ? it.dayNumber
+        : undefined;
+
+    let dayKey = 'UNSCHEDULED';
+    let resolvedItineraryDayId: string | undefined;
+    let resolvedDayNum: number | null = null;
+    let resolvedDaySeq: number | undefined;
+    let resolvedDate: string | undefined = isoDate || undefined;
+
+    if (matchedById) {
+      resolvedItineraryDayId = matchedById.itineraryDayId || matchedById.dayId || matchedById.id || explicitDayId;
+      dayKey = resolvedItineraryDayId;
+      resolvedDayNum = matchedById.dayNumber ?? itemDayNum ?? null;
+      resolvedDaySeq = matchedById.daySequence ?? (resolvedDayNum ?? undefined);
+      resolvedDate = matchedById.date ? matchedById.date.slice(0, 10) : resolvedDate;
+    } else if (explicitDayId) {
+      resolvedItineraryDayId = explicitDayId;
+      dayKey = explicitDayId;
+      resolvedDayNum = itemDayNum ?? null;
+      resolvedDaySeq = it.resolvedDaySequence ?? it.daySequence ?? (resolvedDayNum ?? undefined);
+    } else if (itemDayNum !== undefined && daysByNumber.has(itemDayNum)) {
+      const meta = daysByNumber.get(itemDayNum)!;
+      resolvedItineraryDayId = meta.itineraryDayId || meta.dayId || `day-${itemDayNum}`;
+      dayKey = resolvedItineraryDayId;
+      resolvedDayNum = meta.dayNumber;
+      resolvedDaySeq = meta.daySequence ?? meta.dayNumber;
+      resolvedDate = meta.date ? meta.date.slice(0, 10) : resolvedDate;
+    } else if (isoDate && daysByDate.get(isoDate)?.length === 1) {
+      const meta = daysByDate.get(isoDate)![0];
+      resolvedItineraryDayId = meta.itineraryDayId || meta.dayId || `day-${meta.dayNumber}`;
+      dayKey = resolvedItineraryDayId;
+      resolvedDayNum = meta.dayNumber;
+      resolvedDaySeq = meta.daySequence ?? meta.dayNumber;
+      resolvedDate = isoDate;
+    } else if (itemDayNum !== undefined) {
+      resolvedItineraryDayId = `day-${itemDayNum}`;
+      dayKey = resolvedItineraryDayId;
+      resolvedDayNum = itemDayNum;
+      resolvedDaySeq = it.resolvedDaySequence ?? it.daySequence ?? itemDayNum;
+    } else if (isoDate) {
+      dayKey = isoDate;
+      if (!Number.isNaN(anchorMs)) {
+        const currentMs = Date.parse(`${isoDate}T00:00:00Z`);
+        if (!Number.isNaN(currentMs)) {
+          const diffDays = Math.floor((currentMs - anchorMs) / (1000 * 60 * 60 * 24));
+          resolvedDayNum = diffDays >= 0 ? diffDays + 1 : 1;
+          resolvedDaySeq = resolvedDayNum;
+        }
+      }
+    }
+
+    let bucket = bucketMap.get(dayKey);
+    if (!bucket) {
+      bucket = {
+        dayKey,
+        itineraryDayId: resolvedItineraryDayId,
+        dayNumber: resolvedDayNum,
+        daySequence: resolvedDaySeq,
+        date: resolvedDate,
+        items: []
+      };
+      bucketMap.set(dayKey, bucket);
+    }
+    bucket.items.push(it);
+    if (!bucket.date && resolvedDate) bucket.date = resolvedDate;
+    if (bucket.dayNumber === null && resolvedDayNum !== null) bucket.dayNumber = resolvedDayNum;
+    if (bucket.daySequence === undefined && resolvedDaySeq !== undefined) bucket.daySequence = resolvedDaySeq;
+  }
+
+  const orderedBuckets = Array.from(bucketMap.values()).sort((a, b) => {
+    const aUnsched = a.dayKey === 'UNSCHEDULED';
+    const bUnsched = b.dayKey === 'UNSCHEDULED';
+    if (aUnsched !== bUnsched) return aUnsched ? 1 : -1;
+
+    const seqA = a.daySequence ?? a.dayNumber ?? Number.MAX_SAFE_INTEGER;
+    const seqB = b.daySequence ?? b.dayNumber ?? Number.MAX_SAFE_INTEGER;
+    if (seqA !== seqB) return seqA - seqB;
+
+    if (a.date && b.date && a.date !== b.date) return a.date.localeCompare(b.date);
+    if (a.date && !b.date) return -1;
+    if (!a.date && b.date) return 1;
+
+    return a.dayKey.localeCompare(b.dayKey);
+  });
+
+  return orderedBuckets.map(bucket => {
+    const firstItem = bucket.items[0];
+    const dayInfo = resolveAuthoritativeDayNarrative({
+      itineraryDayId: bucket.itineraryDayId,
+      dayNumber: bucket.dayNumber,
+      date: bucket.date,
+      fallbackDestination: firstItem?.destination || firstItem?.destinationName,
+      fallbackHub: firstItem?.hub || firstItem?.city,
+      fallbackTheme: firstItem?.resolvedDayTheme || firstItem?.dayTheme,
+      booking,
+      itineraryDaysSnapshot,
+      legacyFallbackTexts: bucket.items.flatMap(it => [it.dayNarrativeOverview, it.quotationNarrativeOverview])
+    });
+
+    // Preserve within-day item sequence (dayItemSequence first if present, else chronological order)
+    const orderedItems = [...bucket.items].sort((a, b) => {
+      const seqA = a.resolvedDayItemSequence ?? a.dayItemSequence;
+      const seqB = b.resolvedDayItemSequence ?? b.dayItemSequence;
+      if (typeof seqA === 'number' && typeof seqB === 'number' && seqA !== seqB) {
+        return seqA - seqB;
+      }
+      const timeA = parseTimeToMinutes(getEffectiveSortTime(a));
+      const timeB = parseTimeToMinutes(getEffectiveSortTime(b));
+      if (timeA !== timeB) return timeA - timeB;
+      return 0;
+    });
+
+    return {
+      dayKey: bucket.dayKey,
+      itineraryDayId: dayInfo.itineraryDayId,
+      dayNumber: dayInfo.dayNumber,
+      daySequence: dayInfo.daySequence,
+      date: dayInfo.date,
+      destinationName: dayInfo.destinationName,
+      hubName: dayInfo.hubName,
+      dayTheme: dayInfo.dayTheme,
+      dayTitleLabel: dayInfo.dayTitleLabel,
+      displayDateLabel: dayInfo.displayDateLabel,
+      dayNarrativeOverview: dayInfo.dayNarrativeOverview,
+      items: orderedItems
+    };
+  });
 }
 
 // ----------------------------------------------------------------------------
@@ -1904,7 +2306,9 @@ export function extractAuthoritativeItineraryDays(quote?: Partial<Quotation> | n
       ...(d.hubName ? { hubName: d.hubName } : {}),
       ...(d.destinationName ? { destinationName: d.destinationName } : {}),
       ...(d.theme ? { theme: d.theme } : {}),
-      ...(d.narrativeOverview ? { overview: d.narrativeOverview } : {})
+      ...(d.narrativeOverview
+        ? { narrativeOverview: d.narrativeOverview, overview: d.narrativeOverview }
+        : {})
     }));
 }
 
@@ -2358,10 +2762,9 @@ export function buildBookingItemFromQuoteItem(params: {
     masterHotel?.shortDescription
   );
 
-  // Authoritative Day-wise Narrative & Overview ONLY (NEVER Journey-level itineraryOverview)
+  // Authoritative Itinerary Day reference ONLY (Daywise Narrative & Overview lives ONCE on Booking.itineraryDays,
+  // associated via itineraryDayId — NEVER duplicated onto every individual Booking Service Item)
   const dayAssociation = resolveQuoteDayAssociation(item, quote);
-  const dayNarrativeOverview = extractQuoteDayNarrativeAndOverview(quote, dayAssociation, item);
-  const quotationNarrativeOverview = dayNarrativeOverview;
 
   // Exact Ticket Tier preservation (never default to Tier 1)
   const ticketTierId = pickNonEmptyString(
@@ -2626,8 +3029,6 @@ export function buildBookingItemFromQuoteItem(params: {
     ...(dayAssociation.reliable && dayAssociation.dayTheme
       ? { dayTheme: dayAssociation.dayTheme }
       : {}),
-    ...(dayNarrativeOverview ? { dayNarrativeOverview } : {}),
-    ...(quotationNarrativeOverview ? { quotationNarrativeOverview } : {}),
     ...(!dayAssociation.reliable
       ? {
           narrativeReviewRequired: true,
@@ -2689,13 +3090,55 @@ export function syncMissingServiceContentFromQuotation(
   let nextDayThemes = booking.dayThemes ? { ...booking.dayThemes } : undefined;
   let nextDayNotes = booking.dayNotes ? { ...booking.dayNotes } : undefined;
   let nextItineraryDays = Array.isArray(booking.itineraryDays) && booking.itineraryDays.length > 0
-    ? booking.itineraryDays
+    ? booking.itineraryDays.map(d => ({ ...d }))
     : undefined;
 
   if (!nextItineraryDays && quoteItineraryDays.length > 0) {
     nextItineraryDays = quoteItineraryDays;
     changed = true;
     backfilledFieldsCount++;
+  } else if (nextItineraryDays && quoteItineraryDays.length > 0) {
+    // Non-destructively merge missing itinerary day entries or missing day-level narrative/metadata
+    for (const qDay of quoteItineraryDays) {
+      const existing = nextItineraryDays.find(
+        d =>
+          (qDay.itineraryDayId && (d.itineraryDayId === qDay.itineraryDayId || d.dayId === qDay.itineraryDayId)) ||
+          d.dayNumber === qDay.dayNumber
+      );
+      if (!existing) {
+        nextItineraryDays.push({ ...qDay });
+        changed = true;
+        backfilledFieldsCount++;
+      } else {
+        if (!pickNonEmptyString(existing.narrativeOverview, existing.overview) && pickNonEmptyString(qDay.narrativeOverview, qDay.overview)) {
+          const authNarr = pickNonEmptyString(qDay.narrativeOverview, qDay.overview)!;
+          existing.narrativeOverview = authNarr;
+          existing.overview = authNarr;
+          changed = true;
+          backfilledFieldsCount++;
+        }
+        if (!pickNonEmptyString(existing.theme) && qDay.theme) {
+          existing.theme = qDay.theme;
+          changed = true;
+          backfilledFieldsCount++;
+        }
+        if (!pickNonEmptyString(existing.hubName) && qDay.hubName) {
+          existing.hubName = qDay.hubName;
+          changed = true;
+          backfilledFieldsCount++;
+        }
+        if (!pickNonEmptyString(existing.destinationName) && qDay.destinationName) {
+          existing.destinationName = qDay.destinationName;
+          changed = true;
+          backfilledFieldsCount++;
+        }
+        if (!pickNonEmptyString(existing.date) && qDay.date) {
+          existing.date = qDay.date;
+          changed = true;
+          backfilledFieldsCount++;
+        }
+      }
+    }
   }
 
   if (!pickNonEmptyString(nextItineraryOverview) && quoteOverview) {
@@ -2857,40 +3300,36 @@ export function syncMissingServiceContentFromQuotation(
       fillIfMissing('itineraryDayId', dayAssoc.itineraryDayId || dayAssoc.dayId);
       fillIfMissing('dayTheme', dayAssoc.dayTheme);
 
+      // Clean up erroneous legacy Journey-level narrative leaks on service items WITHOUT duplicating
+      // the parent day's narrative onto every activity (the day narrative lives once on booking.itineraryDays).
+      // Preserve any valid non-Journey historical fields intact without overwriting historical data.
       if (hasJourneyLeak) {
-        // Safely repair legacy item that mistakenly stored Journey Narrative instead of Day-wise Narrative
-        if (authoritativeDayNarrative) {
-          patched.dayNarrativeOverview = authoritativeDayNarrative;
-          patched.quotationNarrativeOverview = authoritativeDayNarrative;
-        } else {
+        if (existingDayNarrIsJourneyLeak) {
           delete patched.dayNarrativeOverview;
-          delete patched.quotationNarrativeOverview;
+          itemChanged = true;
+          backfilledFieldsCount++;
         }
+        if (existingQuoteNarrIsJourneyLeak) {
+          delete patched.quotationNarrativeOverview;
+          itemChanged = true;
+          backfilledFieldsCount++;
+        }
+      } else {
+        if (existingDayNarrIsJourneyLeak) {
+          delete patched.dayNarrativeOverview;
+          itemChanged = true;
+          backfilledFieldsCount++;
+        }
+        if (existingQuoteNarrIsJourneyLeak) {
+          delete patched.quotationNarrativeOverview;
+          itemChanged = true;
+          backfilledFieldsCount++;
+        }
+      }
+      if (patched.narrativeReviewRequired) {
         delete patched.narrativeReviewRequired;
         delete patched.narrativeReviewReason;
         itemChanged = true;
-        backfilledFieldsCount++;
-      } else {
-        // Only fill when missing — NEVER overwrite an existing non-Journey (or manually edited) day narrative
-        if (!existingDayNarr && !existingQuoteNarr && authoritativeDayNarrative) {
-          patched.dayNarrativeOverview = authoritativeDayNarrative;
-          patched.quotationNarrativeOverview = authoritativeDayNarrative;
-          itemChanged = true;
-          backfilledFieldsCount++;
-        } else if (!existingDayNarr && existingQuoteNarr && !existingQuoteNarrIsJourneyLeak) {
-          patched.dayNarrativeOverview = existingQuoteNarr;
-          itemChanged = true;
-          backfilledFieldsCount++;
-        } else if (existingQuoteNarrIsJourneyLeak && existingDayNarr && !existingDayNarrIsJourneyLeak) {
-          patched.quotationNarrativeOverview = existingDayNarr;
-          itemChanged = true;
-          backfilledFieldsCount++;
-        }
-        if (patched.narrativeReviewRequired) {
-          delete patched.narrativeReviewRequired;
-          delete patched.narrativeReviewReason;
-          itemChanged = true;
-        }
       }
     } else {
       // Unmappable legacy item: NEVER assign wrong day or Journey Narrative — flag for Admin review!

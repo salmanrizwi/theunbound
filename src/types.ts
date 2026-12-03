@@ -8249,6 +8249,8 @@ export interface BookingVoucher {
   dayNumber?: number;
   dayTheme?: string;
   dayNarrativeOverview?: string;
+  /** Authoritative day-level itinerary records (1 per unique itineraryDayId) so Daywise Narrative & Overview is stored & rendered once per day, never duplicated per activity */
+  itineraryDaysSnapshot?: ItineraryDayMetadata[];
   ticketDate?: string;
   ticketEntryTime?: string;
   pickupDate?: string;

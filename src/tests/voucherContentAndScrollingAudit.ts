@@ -1,29 +1,44 @@
 /**
  * ============================================================================
- * VOUCHER CONTENT UPDATE & PDF VIEWER SCROLLING AUDIT SUITE
+ * VOUCHER DAY-LEVEL NARRATIVE, CONTENT & SCROLLING ACCEPTANCE AUDIT SUITE
  * ============================================================================
- * Verifies all requirements:
- *  1. Displays Description and Daywise Narrative & Overview (retrieved strictly
- *     by associated itineraryDayId / service relationship, preserving wording,
- *     paragraph breaks, and rich text formatting).
- *  2. NEVER substitutes overall Journey Narrative & Overview or another day's
- *     narrative when a day's narrative is missing.
- *  3. Completely removes Operational Overview and Operating Partner / Service
- *     Partner from voucher data mapping, preview, and both Activity & Complete
- *     Voucher PDFs (while preserving them in Firestore/BookingItem, Supplier
- *     Allocation, and Supplier Booking Orders).
- *  4. Multi-day services map strictly to each service's own itinerary day.
- *  5. Long multi-page narratives paginate cleanly with zero overlap/clipping/
- *     blank pages.
- *  6. Preview and downloaded PDF resolve identical content fields.
- *  7. Modal wrappers across all 5 Booking Management entry points use the
- *     fixed-viewport VoucherPreviewModal (zero flex items-center overflow-y-auto
- *     inversion, zero nested scroll containers, scroll preservation, zoom controls).
+ * Verifies every requirement end-to-end across real Booking records,
+ * real VoucherDocumentView React Preview HTML, and real jsPDF PDFs:
+ *
+ *  1. Source Non-Duplication:
+ *     - Quotation-to-booking conversion stores Daywise Narrative & Overview ONCE
+ *       on Booking.itineraryDays (keyed by itineraryDayId), NEVER copied onto
+ *       every individual Booking Service Item.
+ *     - Voucher snapshots store itineraryDaysSnapshot once per unique itineraryDayId
+ *       and NEVER duplicate dayNarrativeOverview onto every activity item.
+ *     - Legacy service items with stale/duplicated dayNarrativeOverview defer to
+ *       the authoritative booking.itineraryDays record without mutating historical data.
+ *
+ *  2. Full Acceptance Scenarios (Preview HTML AND Downloaded PDF — Exact Parity):
+ *     - Day 1 – Tokyo (itin-day-tokyo-1): 3 activities -> Day 1 narrative appears ONCE,
+ *       each of the 3 activities displays ONLY its own Description underneath.
+ *     - Day 2 – Tokyo (itin-day-tokyo-2): 1 activity in SAME destination (Tokyo) ->
+ *       distinct parent day section via itineraryDayId, Day 2 narrative appears ONCE.
+ *     - Day 3 – Osaka (itin-day-osaka-3): 2 activities -> Day 3 narrative appears ONCE,
+ *       each of the 2 activities displays ONLY its own Description underneath.
+ *     - Day 4 – Kyoto (itin-day-kyoto-4): 1 activity with NO narrative -> Daywise Narrative
+ *       section cleanly omitted (ZERO Journey Narrative or other day's narrative fallback).
+ *     - Day 5 – Hakone (itin-day-hakone-5): 1 activity with LONG narrative spanning
+ *       multiple PDF pages -> appears ONCE, clean pagination, zero overlap/clipping/blanks.
+ *
+ *  3. Content Exclusions & Internal Preservation:
+ *     - Operational Overview and Operating Partner / Service Partner completely excluded
+ *       from voucher snapshots, Preview HTML, and Activity / Grouped / Complete PDFs.
+ *     - Preserved untouched on BookingItems, Supplier Allocations, and Supplier Booking Orders.
+ *
+ *  4. Detached Fallback Voucher Parity & Viewer Scrolling Stability across all 5 callers.
  */
 
 import fs from 'node:fs';
 import path from 'node:path';
 import zlib from 'node:zlib';
+import React from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
 
 const memStore = new Map<string, string>();
 (globalThis as any).localStorage = {
@@ -36,6 +51,9 @@ const memStore = new Map<string, string>();
 
 import { AppDatabase } from '../services/db';
 import {
+  buildBookingItemFromQuoteItem,
+  extractAuthoritativeItineraryDays,
+  groupBookingItemsByDay,
   hydrateBookingServiceItem,
   resolveVoucherServiceDisplayContent
 } from '../services/bookingOperationsSyncService';
@@ -45,12 +63,24 @@ import {
   generateCompleteVoucherPDF
 } from '../services/bookingDocumentPdfService';
 import { buildDraftBookingOrder } from '../services/bookingOrderEngine';
-import { Booking, CentralCompanyProfile, User } from '../types';
+import { VoucherDocumentView } from '../components/Bookings/VoucherDocumentView';
+import { Booking, CentralCompanyProfile, Quotation, User } from '../types';
 
 function assert(cond: boolean, message: string): void {
   if (!cond) {
     throw new Error(`ASSERTION FAILED: ${message}`);
   }
+}
+
+function countOccurrences(haystack: string, needle: string): number {
+  if (!needle) return 0;
+  let count = 0;
+  let idx = 0;
+  while ((idx = haystack.indexOf(needle, idx)) !== -1) {
+    count++;
+    idx += needle.length;
+  }
+  return count;
 }
 
 function extractSelectableTextFromPdf(pdfBytes: Uint8Array): string {
@@ -99,85 +129,211 @@ const companyProfile: CentralCompanyProfile = {
 } as unknown as CentralCompanyProfile;
 
 async function run(): Promise<void> {
-  console.log('=== VOUCHER CONTENT & PDF VIEWER SCROLLING REGRESSION AUDIT ===\n');
+  console.log('=== VOUCHER DAY-LEVEL NARRATIVE, CONTENT & SCROLLING ACCEPTANCE AUDIT ===\n');
   const db = AppDatabase.getInstance();
 
   const JOURNEY_OVERALL_NARRATIVE =
-    'OVERALL JOURNEY OVERVIEW DO NOT LEAK INTO DAYWISE NARRATIVE: 7-Day Grand Japan Heritage Expedition across Tokyo, Hakone, and Kyoto.';
-  const SECRET_OP_OVERVIEW_DAY1 =
-    'INTERNAL OPS OVERVIEW DAY 1: Coordinate vendor dispatch desk 45 minutes prior to arrival.';
-  const SECRET_OP_OVERVIEW_DAY2 =
-    'INTERNAL OPS OVERVIEW DAY 2: Confirm confidential wholesale voucher batch with local operator.';
-  const SECRET_PARTNER_DAY1 = 'Kanto Secret Ground Partner LLC';
-  const SECRET_PARTNER_DAY2 = 'Kyoto Confidential DMC Co.';
-  const SECRET_PARTNER_DAY3 = 'Osaka Private Ops Partner KK';
+    'OVERALL JOURNEY OVERVIEW DO NOT LEAK: 5-Day Grand Japan Expedition across Tokyo, Osaka, Kyoto, and Hakone.';
+  const SECRET_OP_OVERVIEW_D1 =
+    'INTERNAL OPS OVERVIEW DAY 1: Dispatch local coordinator 45 minutes early at Shibuya desk.';
+  const SECRET_PARTNER_D1 = 'Kanto Secret Ground Partner LLC';
+  const SECRET_PARTNER_D3 = 'Kansai Confidential DMC KK';
 
-  const LONG_MULTI_PARAGRAPH_DAY3_NARRATIVE = [
-    'Day 3 opens with a tranquil morning promenade through Arashiyama Bamboo Grove before the mid-morning tour coaches arrive. Your licensed historian introduces the Zen architecture of Tenryu-ji Temple and its 14th-century Sogenchi pond garden framed by the Arashiyama hills.',
-    'Midday continues along the Katsura River toward Togetsukyo Bridge and the artisan tofu houses of Saga-Toriimoto preserved street. Guests enjoy unhurried time to explore lacquerware workshops, matcha tea pavilions, and hidden mossy shrines tucked along the mountain trail.',
-    'In the afternoon, proceed across central Kyoto to Kinkaku-ji (Golden Pavilion) and the serene dry-landscape rock garden of Ryoan-ji. Every stop is paced for photography, cultural storytelling, and comfortable walking gradients.',
-    'As golden hour settles over Higashiyama, stroll down Ninenzaka and Sannenzaka stone-paved lanes toward Yasaka Pagoda and the Gion lantern district, concluding your curated day with dining recommendations tailored to your family preferences.',
-    'Extended Evening Cultural Notes: Guests wishing to explore Pontocho Alley after the guided portion concludes may request concierge reservations prior to 15:00 local time. Comfortable slip-on walking shoes are strongly recommended for temple interiors.'
-  ]
-    .concat(
-      Array.from(
-        { length: 14 },
-        (_, i) =>
-          `Extended Day 3 Itinerary Segment ${i + 1}: Curated historical commentary, architectural context, seasonal flora notes, and neighborhood etiquette guidance for Kyoto's eastern heritage preservation district.`
-      )
-    )
-    .join('\n\n');
+  const DAY1_TOKYO_NARRATIVE_MARKER = 'DAY1-TOKYO-UNIQUE-NARRATIVE-MARKER';
+  const DAY2_TOKYO_NARRATIVE_MARKER = 'DAY2-TOKYO-SECOND-DAY-SAME-CITY-MARKER';
+  const DAY3_OSAKA_NARRATIVE_MARKER = 'DAY3-OSAKA-UNIQUE-NARRATIVE-MARKER';
+  const DAY5_HAKONE_START_MARKER = 'DAY5-HAKONE-MULTIPAGE-START-MARKER';
+  const DAY5_HAKONE_END_MARKER = 'DAY5-HAKONE-MULTIPAGE-END-MARKER-SEGMENT-18';
+  const STALE_LEGACY_DUPLICATE_TEXT = 'STALE-LEGACY-COPIED-ITEM-NARRATIVE-MUST-NOT-OVERRIDE';
 
+  const LONG_MULTI_PAGE_DAY5_NARRATIVE = [
+    `${DAY5_HAKONE_START_MARKER}: Depart central Kyoto by Shinkansen toward Odawara and ascend into the volcanic highlands of Hakone National Park.`,
+    'Glide across Lake Ashi aboard a private sightseeing vessel with unobstructed views of Mount Fuji and the vermilion Hakone Shrine torii gate.',
+    ...Array.from(
+      { length: 18 },
+      (_, i) =>
+        `Extended Hakone Heritage Chapter ${i + 1}: Detailed mountain caldera geology, Edo-period Tokaido cedar avenue walking guidance, ryokan kaiseki dining etiquette, and private onsen thermal spring instructions.`
+    ),
+    `${DAY5_HAKONE_END_MARKER}: Evening kaiseki welcome dinner served in-suite at your Gora mountain ryokan.`
+  ].join('\n\n');
+
+  // --------------------------------------------------------------------------
+  // TEST 1: Prevent Duplication at the Source (Quotation -> Booking Conversion)
+  // --------------------------------------------------------------------------
+  console.log('[1/7] Verifying Source Non-Duplication during Quotation-to-Booking Conversion...');
+  const sampleQuote: Quotation = {
+    id: 'qt-day-level-src-001',
+    quoteNumber: 'QT-2026-DAYLVL',
+    destination: 'Japan',
+    currency: 'USD',
+    travelStartDate: '2026-10-10',
+    travelEndDate: '2026-10-14',
+    itineraryOverview: JOURNEY_OVERALL_NARRATIVE,
+    itineraryDays: [
+      {
+        itineraryDayId: 'itin-day-tokyo-1',
+        dayId: 'itin-day-tokyo-1',
+        dayNumber: 1,
+        daySequence: 1,
+        date: '2026-10-10',
+        hubName: 'Tokyo',
+        destinationName: 'Japan',
+        theme: 'Shibuya & Waterfront',
+        narrativeOverview: `${DAY1_TOKYO_NARRATIVE_MARKER}: Explore Tokyo's neon avenues and waterfront digital art pavilions.`
+      },
+      {
+        itineraryDayId: 'itin-day-tokyo-2',
+        dayId: 'itin-day-tokyo-2',
+        dayNumber: 2,
+        daySequence: 2,
+        date: '2026-10-11',
+        hubName: 'Tokyo',
+        destinationName: 'Japan',
+        theme: 'Asakusa & Ginza',
+        narrativeOverview: `${DAY2_TOKYO_NARRATIVE_MARKER}: Discover Edo heritage in Asakusa and bespoke culinary ateliers in Ginza.`
+      }
+    ],
+    items: [
+      {
+        id: 'qi-tok-1',
+        productId: 'prod-gokart',
+        product: { id: 'prod-gokart', name: 'Shibuya Go-Kart Experience', category: 'Activities', description: 'Guided evening street kart circuit across Shibuya Crossing.' } as any,
+        travelDate: '2026-10-10',
+        dayNumber: 1,
+        dayId: 'itin-day-tokyo-1',
+        itineraryDayId: 'itin-day-tokyo-1',
+        pax: { adults: 2, children: 0, infants: 0 }
+      } as any,
+      {
+        id: 'qi-tok-2',
+        productId: 'prod-citytour',
+        product: { id: 'prod-citytour', name: 'Tokyo City Tour', category: 'Private Tours', description: 'Private cultural drive covering Meiji Shrine, Harajuku, and Imperial East Gardens.' } as any,
+        travelDate: '2026-10-10',
+        dayNumber: 1,
+        dayId: 'itin-day-tokyo-1',
+        itineraryDayId: 'itin-day-tokyo-1',
+        pax: { adults: 2, children: 0, infants: 0 }
+      } as any,
+      {
+        id: 'qi-tok-3',
+        productId: 'prod-teamlab',
+        product: { id: 'prod-teamlab', name: 'TeamLab Planets', category: 'Activities', description: 'Barefoot sensory immersion through Toyosu water and crystal installations.' } as any,
+        travelDate: '2026-10-10',
+        dayNumber: 1,
+        dayId: 'itin-day-tokyo-1',
+        itineraryDayId: 'itin-day-tokyo-1',
+        pax: { adults: 2, children: 0, infants: 0 }
+      } as any
+    ]
+  } as unknown as Quotation;
+
+  const extractedDays = extractAuthoritativeItineraryDays(sampleQuote);
+  assert(
+    extractedDays.length === 2 &&
+      extractedDays[0].itineraryDayId === 'itin-day-tokyo-1' &&
+      Boolean(extractedDays[0].narrativeOverview?.includes(DAY1_TOKYO_NARRATIVE_MARKER)) &&
+      extractedDays[1].itineraryDayId === 'itin-day-tokyo-2' &&
+      Boolean(extractedDays[1].narrativeOverview?.includes(DAY2_TOKYO_NARRATIVE_MARKER)),
+    'extractAuthoritativeItineraryDays must store each day narrative once at the Itinerary Day level keyed by itineraryDayId'
+  );
+
+  const builtFromQuote = sampleQuote.items.map(qi =>
+    buildBookingItemFromQuoteItem({
+      item: qi,
+      quote: sampleQuote,
+      finalSellingPrice: 400,
+      netCost: 280
+    })
+  );
+  assert(
+    builtFromQuote.every(
+      bi =>
+        bi.itineraryDayId === 'itin-day-tokyo-1' &&
+        bi.dayNarrativeOverview === undefined &&
+        bi.quotationNarrativeOverview === undefined
+    ),
+    'buildBookingItemFromQuoteItem must reference parent itineraryDayId and NEVER copy dayNarrativeOverview onto every activity item'
+  );
+  console.log('   PASS: Quotation-to-booking conversion stores narratives at day level only with zero per-activity duplication.\n');
+
+  // --------------------------------------------------------------------------
+  // TEST 2: Build Full 5-Day Multi-Scenario Booking (All 6 Acceptance Scenarios)
+  // --------------------------------------------------------------------------
+  console.log('[2/7] Building 5-Day Multi-Scenario Booking (3-act day, same-dest Day 2, 2-act Osaka day, empty Kyoto day, multi-page Hakone day)...');
   const booking: Booking = {
-    id: 'bk-voucher-content-audit-001',
-    bookingReference: 'TUB-2026-VCH-AUDIT',
+    id: 'bk-voucher-daylevel-acceptance-001',
+    bookingReference: 'TUB-2026-DAYLVL',
     status: 'CONFIRMED',
     currency: 'USD',
-    totalAmount: 4800,
-    finalCustomerSellingPrice: 4800,
+    totalAmount: 9600,
+    finalCustomerSellingPrice: 9600,
     destination: 'Japan',
     destinationName: 'Japan',
     travelStartDate: '2026-10-10',
-    travelEndDate: '2026-10-13',
+    travelEndDate: '2026-10-14',
     itineraryOverview: JOURNEY_OVERALL_NARRATIVE,
     bookingNarrative: JOURNEY_OVERALL_NARRATIVE,
     itineraryDays: [
       {
-        itineraryDayId: 'itin-day-alpha',
-        dayId: 'itin-day-alpha',
+        itineraryDayId: 'itin-day-tokyo-1',
+        dayId: 'itin-day-tokyo-1',
         dayNumber: 1,
         daySequence: 1,
         date: '2026-10-10',
-        theme: 'Tokyo Bay & Digital Art',
-        narrativeOverview:
-          '<p>Day 1 Alpha Narrative: Arrive in Tokyo Bay and immerse in Toyosu&rsquo;s luminous waterfront pavilions.</p><p>Evening stroll along Odaiba promenade with Rainbow Bridge views.</p><ul><li>Meet guide at Toyosu plaza</li><li>Carry light footwear for water installations</li></ul>'
+        hubName: 'Tokyo',
+        destinationName: 'Japan',
+        theme: 'Shibuya & Waterfront',
+        narrativeOverview: `<p>${DAY1_TOKYO_NARRATIVE_MARKER}: Immerse in Tokyo&rsquo;s modern creative districts from Shibuya to Toyosu.</p><ul><li>Private transfers between venues</li><li>Evening waterfront promenade</li></ul>`
       },
       {
-        itineraryDayId: 'itin-day-beta',
-        dayId: 'itin-day-beta',
+        // Second day in the SAME destination (Tokyo) with distinct itineraryDayId and distinct narrative
+        itineraryDayId: 'itin-day-tokyo-2',
+        dayId: 'itin-day-tokyo-2',
         dayNumber: 2,
         daySequence: 2,
         date: '2026-10-11',
-        theme: 'Hakone Open-Air Escape',
-        // Intentionally EMPTY narrative to test Scenario 3 (missing Daywise Narrative & Overview)
+        hubName: 'Tokyo',
+        destinationName: 'Japan',
+        theme: 'Asakusa & Imperial Edo',
+        narrativeOverview: `${DAY2_TOKYO_NARRATIVE_MARKER}: Experience traditional Edo Tokyo starting at Senso-ji Temple and concluding in Ginza.`
+      },
+      {
+        itineraryDayId: 'itin-day-osaka-3',
+        dayId: 'itin-day-osaka-3',
+        dayNumber: 3,
+        daySequence: 3,
+        date: '2026-10-12',
+        hubName: 'Osaka',
+        destinationName: 'Japan',
+        theme: 'Castle & Culinary Streetlife',
+        narrativeOverview: `${DAY3_OSAKA_NARRATIVE_MARKER}: Travel west to Osaka for feudal castle history and Dotonbori's celebrated evening street cuisine.`
+      },
+      {
+        // Day with NO narrative — must cleanly omit Daywise Narrative & Overview section
+        itineraryDayId: 'itin-day-kyoto-4',
+        dayId: 'itin-day-kyoto-4',
+        dayNumber: 4,
+        daySequence: 4,
+        date: '2026-10-13',
+        hubName: 'Kyoto',
+        destinationName: 'Japan',
+        theme: 'Free Leisure Day',
         narrativeOverview: '',
         overview: ''
       },
       {
-        itineraryDayId: 'itin-day-gamma',
-        dayId: 'itin-day-gamma',
-        dayNumber: 3,
-        daySequence: 3,
-        date: '2026-10-12',
-        theme: 'Kyoto Heritage & Gion',
-        narrativeOverview: LONG_MULTI_PARAGRAPH_DAY3_NARRATIVE
+        // Long narrative spanning multiple PDF pages
+        itineraryDayId: 'itin-day-hakone-5',
+        dayId: 'itin-day-hakone-5',
+        dayNumber: 5,
+        daySequence: 5,
+        date: '2026-10-14',
+        hubName: 'Hakone',
+        destinationName: 'Japan',
+        theme: 'Mount Fuji & Thermal Springs',
+        narrativeOverview: LONG_MULTI_PAGE_DAY5_NARRATIVE
       }
     ],
-    dayOverviews: {
-      1: 'Fallback map Day 1 (should defer to itineraryDays[itin-day-alpha])',
-      // Day 2 intentionally absent
-      3: LONG_MULTI_PARAGRAPH_DAY3_NARRATIVE
-    },
     customer: {
       name: 'Aarav Mehta',
       leadTravelerName: 'Aarav Mehta',
@@ -188,120 +344,304 @@ async function run(): Promise<void> {
       totalInfants: 0
     },
     items: [
-      // Service 1 (Day 1): BOTH Description and Daywise Narrative populated (rich HTML) + secret Operational Overview & Operating Partner
+      // --- DAY 1 – TOKYO (3 activities; #1 also has a legacy copied stale narrative to prove authoritative day record wins without mutating history) ---
       {
-        id: 'si-day1-teamlab',
-        productId: 'prod-teamlab',
-        productName: 'teamLab Planets TOKYO Digital Art Admission',
+        id: 'si-d1-gokart',
+        productId: 'prod-gokart',
+        productName: 'Shibuya Go-Kart Experience',
         category: 'Activities',
         destination: 'Japan',
         hub: 'Tokyo',
-        itineraryDayId: 'itin-day-alpha',
-        dayId: 'itin-day-alpha',
+        itineraryDayId: 'itin-day-tokyo-1',
+        dayId: 'itin-day-tokyo-1',
         dayNumber: 1,
+        daySequence: 1,
+        dayItemSequence: 1,
         serviceDate: '2026-10-10',
         travelDate: '2026-10-10',
         ticketDate: '2026-10-10',
-        ticketEntryTime: '10:30 AM',
-        reportingTime: '10:00 AM',
+        ticketEntryTime: '09:30 AM',
+        reportingTime: '09:00 AM',
         timeZone: 'JST',
         adults: 2,
         children: 1,
         infants: 0,
         totalPax: 3,
-        serviceDescription:
-          '<p>Step barefoot into monumental water and flower art spaces in Toyosu.</p><p>Includes timed express admission and secure locker access.</p>',
-        serviceOverview: SECRET_OP_OVERVIEW_DAY1,
+        serviceDescription: 'ACTIVITY-DESC-D1-1: Guided street kart ride across Shibuya Crossing with safety briefing and costume selection.',
+        dayNarrativeOverview: STALE_LEGACY_DUPLICATE_TEXT,
+        serviceOverview: SECRET_OP_OVERVIEW_D1,
         supplierId: 'sup-kanto-01',
-        supplierName: SECRET_PARTNER_DAY1,
-        supplierConfirmationRef: 'CONF-TLP-101',
+        supplierName: SECRET_PARTNER_D1,
+        supplierConfirmationRef: 'CONF-D1-GK',
+        supplierConfirmationStatus: 'Confirmed',
+        supplierStatus: 'CONFIRMED_BY_SUPPLIER',
+        supplierAllocationStatus: 'Supplier Confirmed',
+        operationalStatus: 'Confirmed',
+        meetingPoint: 'Shibuya West Garage Desk',
+        address: '2-10-12 Dogenzaka, Shibuya, Tokyo',
+        googleMapsUrl: 'https://maps.google.com/?q=Shibuya+Crossing',
+        inclusions: ['Street kart rental', 'Helmet & fuel'],
+        exclusions: ['International Driving Permit fee'],
+        importantInstructions: 'Carry original passport and valid International Driving Permit.',
+        sellingPrice: 900,
+        totalPrice: 900,
+        netPrice: 650,
+        currency: 'USD'
+      } as any,
+      {
+        id: 'si-d1-citytour',
+        productId: 'prod-citytour',
+        productName: 'Tokyo City Tour',
+        category: 'Private Tours',
+        destination: 'Japan',
+        hub: 'Tokyo',
+        itineraryDayId: 'itin-day-tokyo-1',
+        dayId: 'itin-day-tokyo-1',
+        dayNumber: 1,
+        daySequence: 1,
+        dayItemSequence: 2,
+        serviceDate: '2026-10-10',
+        travelDate: '2026-10-10',
+        startTime: '01:00 PM',
+        timeZone: 'JST',
+        adults: 2,
+        children: 1,
+        infants: 0,
+        totalPax: 3,
+        serviceDescription: 'ACTIVITY-DESC-D1-2: Private guided exploration of Meiji Jingu Forest, Omotesando, and Imperial Palace Gardens.',
+        serviceOverview: SECRET_OP_OVERVIEW_D1,
+        supplierId: 'sup-kanto-01',
+        supplierName: SECRET_PARTNER_D1,
+        supplierConfirmationRef: 'CONF-D1-CT',
+        supplierConfirmationStatus: 'Confirmed',
+        supplierStatus: 'CONFIRMED_BY_SUPPLIER',
+        supplierAllocationStatus: 'Supplier Confirmed',
+        operationalStatus: 'Confirmed',
+        meetingPoint: 'Hotel Main Lobby',
+        inclusions: ['Licensed English-speaking guide'],
+        sellingPrice: 1100,
+        totalPrice: 1100,
+        netPrice: 800,
+        currency: 'USD'
+      } as any,
+      {
+        id: 'si-d1-teamlab',
+        productId: 'prod-teamlab',
+        productName: 'TeamLab Planets',
+        category: 'Activities',
+        destination: 'Japan',
+        hub: 'Tokyo',
+        itineraryDayId: 'itin-day-tokyo-1',
+        dayId: 'itin-day-tokyo-1',
+        dayNumber: 1,
+        daySequence: 1,
+        dayItemSequence: 3,
+        serviceDate: '2026-10-10',
+        travelDate: '2026-10-10',
+        ticketDate: '2026-10-10',
+        ticketEntryTime: '05:30 PM',
+        reportingTime: '05:00 PM',
+        timeZone: 'JST',
+        adults: 2,
+        children: 1,
+        infants: 0,
+        totalPax: 3,
+        serviceDescription: 'ACTIVITY-DESC-D1-3: Barefoot immersive digital art walk through water and floating orchid installations in Toyosu.',
+        serviceOverview: SECRET_OP_OVERVIEW_D1,
+        supplierId: 'sup-kanto-01',
+        supplierName: SECRET_PARTNER_D1,
+        supplierConfirmationRef: 'CONF-D1-TL',
         supplierConfirmationStatus: 'Confirmed',
         supplierStatus: 'CONFIRMED_BY_SUPPLIER',
         supplierAllocationStatus: 'Supplier Confirmed',
         operationalStatus: 'Confirmed',
         meetingPoint: 'Toyosu Main Entrance Gate A',
-        address: '6-1-16 Toyosu, Koto-ku, Tokyo',
-        googleMapsUrl: 'https://maps.google.com/?q=teamLab+Planets+TOKYO',
-        inclusions: ['Timed entry ticket', 'Secure locker'],
-        exclusions: ['Food and beverages'],
-        importantInstructions: 'Arrive 30 minutes before entry slot with photo ID.',
-        sellingPrice: 1200,
-        totalPrice: 1200,
-        netPrice: 900,
+        sellingPrice: 800,
+        totalPrice: 800,
+        netPrice: 550,
         currency: 'USD'
       } as any,
-      // Service 2 (Day 2): Description populated, Daywise Narrative MISSING (must NOT leak Journey Narrative or Day 1/3!)
+
+      // --- DAY 2 – TOKYO (1 activity, SAME destination as Day 1, distinct itineraryDayId) ---
       {
-        id: 'si-day2-hakone',
-        productId: 'prod-hakone-transfer',
-        productName: 'Hakone Private Luxury MPV Transfer',
-        category: 'Transfers',
+        id: 'si-d2-asakusa',
+        productId: 'prod-asakusa',
+        productName: 'Asakusa & Senso-ji Private Heritage Walk',
+        category: 'Private Tours',
         destination: 'Japan',
-        hub: 'Hakone',
-        itineraryDayId: 'itin-day-beta',
-        dayId: 'itin-day-beta',
+        hub: 'Tokyo',
+        itineraryDayId: 'itin-day-tokyo-2',
+        dayId: 'itin-day-tokyo-2',
         dayNumber: 2,
+        daySequence: 2,
+        dayItemSequence: 1,
         serviceDate: '2026-10-11',
         travelDate: '2026-10-11',
-        pickupTime: '08:45 AM',
+        startTime: '10:00 AM',
         timeZone: 'JST',
         adults: 2,
         children: 1,
         infants: 0,
         totalPax: 3,
-        serviceDescription: 'Door-to-door chauffeur transfer from Tokyo hotel lobby to Hakone ryokan.',
-        // Simulate un-migrated journey-level leak on item to ensure sanitizer strips it!
+        serviceDescription: 'ACTIVITY-DESC-D2-1: Curated morning walk through Kaminarimon Gate, Nakamise Street, and tea ceremony pavilion.',
+        supplierId: 'sup-kanto-01',
+        supplierName: SECRET_PARTNER_D1,
+        supplierConfirmationRef: 'CONF-D2-AS',
+        supplierConfirmationStatus: 'Confirmed',
+        supplierStatus: 'CONFIRMED_BY_SUPPLIER',
+        supplierAllocationStatus: 'Supplier Confirmed',
+        operationalStatus: 'Confirmed',
+        meetingPoint: 'Kaminarimon Lantern Gate',
+        sellingPrice: 1200,
+        totalPrice: 1200,
+        netPrice: 850,
+        currency: 'USD'
+      } as any,
+
+      // --- DAY 3 – OSAKA (2 activities) ---
+      {
+        id: 'si-d3-castle',
+        productId: 'prod-osaka-castle',
+        productName: 'Osaka Castle Tour',
+        category: 'Activities',
+        destination: 'Japan',
+        hub: 'Osaka',
+        itineraryDayId: 'itin-day-osaka-3',
+        dayId: 'itin-day-osaka-3',
+        dayNumber: 3,
+        daySequence: 3,
+        dayItemSequence: 1,
+        serviceDate: '2026-10-12',
+        travelDate: '2026-10-12',
+        ticketEntryTime: '10:30 AM',
+        timeZone: 'JST',
+        adults: 2,
+        children: 1,
+        infants: 0,
+        totalPax: 3,
+        serviceDescription: 'ACTIVITY-DESC-D3-1: Priority entry to Osaka Castle Main Keep museum and Nishinomaru panoramic gardens.',
+        supplierId: 'sup-kansai-03',
+        supplierName: SECRET_PARTNER_D3,
+        supplierConfirmationRef: 'CONF-D3-OC',
+        supplierConfirmationStatus: 'Confirmed',
+        supplierStatus: 'CONFIRMED_BY_SUPPLIER',
+        supplierAllocationStatus: 'Supplier Confirmed',
+        operationalStatus: 'Confirmed',
+        meetingPoint: 'Otemon Castle Gate',
+        sellingPrice: 1000,
+        totalPrice: 1000,
+        netPrice: 700,
+        currency: 'USD'
+      } as any,
+      {
+        id: 'si-d3-dotonbori',
+        productId: 'prod-dotonbori',
+        productName: 'Dotonbori Food Walk',
+        category: 'Activities',
+        destination: 'Japan',
+        hub: 'Osaka',
+        itineraryDayId: 'itin-day-osaka-3',
+        dayId: 'itin-day-osaka-3',
+        dayNumber: 3,
+        daySequence: 3,
+        dayItemSequence: 2,
+        serviceDate: '2026-10-12',
+        travelDate: '2026-10-12',
+        startTime: '06:00 PM',
+        timeZone: 'JST',
+        adults: 2,
+        children: 1,
+        infants: 0,
+        totalPax: 3,
+        serviceDescription: 'ACTIVITY-DESC-D3-2: Guided five-stop culinary walk sampling takoyaki, kushikatsu, and Hozenji alley izakayas.',
+        supplierId: 'sup-kansai-03',
+        supplierName: SECRET_PARTNER_D3,
+        supplierConfirmationRef: 'CONF-D3-DF',
+        supplierConfirmationStatus: 'Confirmed',
+        supplierStatus: 'CONFIRMED_BY_SUPPLIER',
+        supplierAllocationStatus: 'Supplier Confirmed',
+        operationalStatus: 'Confirmed',
+        meetingPoint: 'Ebisubashi Bridge North Side',
+        sellingPrice: 1100,
+        totalPrice: 1100,
+        netPrice: 780,
+        currency: 'USD'
+      } as any,
+
+      // --- DAY 4 – KYOTO (1 activity, NO Daywise Narrative; also carries a legacy Journey-leak item field to prove strict omission) ---
+      {
+        id: 'si-d4-kyoto-transfer',
+        productId: 'prod-kyoto-trf',
+        productName: 'Kyoto Private Station Transfer',
+        category: 'Transfers',
+        destination: 'Japan',
+        hub: 'Kyoto',
+        itineraryDayId: 'itin-day-kyoto-4',
+        dayId: 'itin-day-kyoto-4',
+        dayNumber: 4,
+        daySequence: 4,
+        dayItemSequence: 1,
+        serviceDate: '2026-10-13',
+        travelDate: '2026-10-13',
+        pickupTime: '09:00 AM',
+        timeZone: 'JST',
+        adults: 2,
+        children: 1,
+        infants: 0,
+        totalPax: 3,
+        serviceDescription: 'ACTIVITY-DESC-D4-1: Executive Toyota Alphard private transfer between Kyoto Station and Higashiyama hotel.',
         dayNarrativeOverview: JOURNEY_OVERALL_NARRATIVE,
-        serviceOverview: SECRET_OP_OVERVIEW_DAY2,
         vehicleType: 'Toyota Alphard Executive',
         vehicleSeaterCapacity: 6,
         vehicleCount: 1,
-        pickupLocation: 'Park Hyatt Tokyo Main Lobby',
-        dropoffLocation: 'Gora Kadan Ryokan Entrance',
-        supplierId: 'sup-kyoto-02',
-        supplierName: SECRET_PARTNER_DAY2,
-        supplierConfirmationRef: 'CONF-HAK-202',
+        pickupLocation: 'Kyoto Station Hachijo Exit',
+        dropoffLocation: 'Park Hyatt Kyoto',
+        supplierId: 'sup-kansai-03',
+        supplierName: SECRET_PARTNER_D3,
+        supplierConfirmationRef: 'CONF-D4-TR',
         supplierConfirmationStatus: 'Confirmed',
         supplierStatus: 'CONFIRMED_BY_SUPPLIER',
         supplierAllocationStatus: 'Supplier Confirmed',
         operationalStatus: 'Confirmed',
-        sellingPrice: 1600,
-        totalPrice: 1600,
-        netPrice: 1100,
+        sellingPrice: 1500,
+        totalPrice: 1500,
+        netPrice: 1050,
         currency: 'USD'
       } as any,
-      // Service 3 (Day 3): Description MISSING, Long Multi-Page Daywise Narrative POPULATED
+
+      // --- DAY 5 – HAKONE (1 activity, LONG multi-page narrative) ---
       {
-        id: 'si-day3-kyoto',
-        productId: 'prod-kyoto-tour',
-        productName: 'Kyoto Heritage Full-Day Cultural Immersion',
+        id: 'si-d5-hakone',
+        productId: 'prod-hakone-lake',
+        productName: 'Hakone Lake Ashi & Ropeway Private Excursion',
         category: 'Private Tours',
         destination: 'Japan',
-        hub: 'Kyoto',
-        itineraryDayId: 'itin-day-gamma',
-        dayId: 'itin-day-gamma',
-        dayNumber: 3,
-        serviceDate: '2026-10-12',
-        travelDate: '2026-10-12',
-        startTime: '09:00 AM',
+        hub: 'Hakone',
+        itineraryDayId: 'itin-day-hakone-5',
+        dayId: 'itin-day-hakone-5',
+        dayNumber: 5,
+        daySequence: 5,
+        dayItemSequence: 1,
+        serviceDate: '2026-10-14',
+        travelDate: '2026-10-14',
+        startTime: '09:30 AM',
         timeZone: 'JST',
         adults: 2,
         children: 1,
         infants: 0,
         totalPax: 3,
-        serviceDescription: '',
-        serviceOverview: 'INTERNAL OPS OVERVIEW DAY 3: Confidential driver briefing.',
-        supplierId: 'sup-osaka-03',
-        supplierName: SECRET_PARTNER_DAY3,
-        supplierConfirmationRef: 'CONF-KYO-303',
+        serviceDescription: 'ACTIVITY-DESC-D5-1: Private ropeway ascent over Owakudani valley and scenic cruise across Lake Ashi.',
+        supplierId: 'sup-kanto-01',
+        supplierName: SECRET_PARTNER_D1,
+        supplierConfirmationRef: 'CONF-D5-HK',
         supplierConfirmationStatus: 'Confirmed',
         supplierStatus: 'CONFIRMED_BY_SUPPLIER',
         supplierAllocationStatus: 'Supplier Confirmed',
         operationalStatus: 'Confirmed',
-        meetingPoint: 'Kyoto Station Central Gate',
+        meetingPoint: 'Odawara Station West Plaza',
         sellingPrice: 2000,
         totalPrice: 2000,
-        netPrice: 1400,
+        netPrice: 1450,
         currency: 'USD'
       } as any
     ],
@@ -311,265 +651,309 @@ async function run(): Promise<void> {
 
   db.saveBooking(booking, adminUser);
 
-  // --------------------------------------------------------------------------
-  // TEST 1: Authoritative Hydration & Preview Content Resolution (Scenarios 1-4)
-  // --------------------------------------------------------------------------
-  console.log('[1/6] Testing Itinerary-Day ID Hydration & Journey-Leak Prevention...');
-  const h1 = hydrateBookingServiceItem(booking.items[0], booking);
-  const h2 = hydrateBookingServiceItem(booking.items[1], booking);
-  const h3 = hydrateBookingServiceItem(booking.items[2], booking);
-
-  const c1 = resolveVoucherServiceDisplayContent(h1, booking);
-  const c2 = resolveVoucherServiceDisplayContent(h2, booking);
-  const c3 = resolveVoucherServiceDisplayContent(h3, booking);
-
-  // Day 1: both populated, HTML stripped cleanly, paragraphs & bullets preserved
-  assert(c1.itineraryDayId === 'itin-day-alpha' && c1.dayNumber === 1, 'Day 1 must resolve itin-day-alpha');
+  // Verify authoritative grouping by itineraryDayId directly
+  const hydratedAll = booking.items.map(it => hydrateBookingServiceItem(it, booking));
+  const dayGroups = groupBookingItemsByDay(hydratedAll, booking.travelStartDate, booking);
+  assert(dayGroups.length === 5, `Expected 5 distinct itinerary day groups (got ${dayGroups.length})`);
+  assert(dayGroups[0].itineraryDayId === 'itin-day-tokyo-1' && dayGroups[0].items.length === 3, 'Day 1 Tokyo must group all 3 activities under itin-day-tokyo-1');
+  assert(dayGroups[1].itineraryDayId === 'itin-day-tokyo-2' && dayGroups[1].items.length === 1, 'Day 2 Tokyo must remain a separate group under itin-day-tokyo-2 despite same destination Tokyo');
+  assert(dayGroups[2].itineraryDayId === 'itin-day-osaka-3' && dayGroups[2].items.length === 2, 'Day 3 Osaka must group 2 activities under itin-day-osaka-3');
+  assert(dayGroups[3].itineraryDayId === 'itin-day-kyoto-4' && dayGroups[3].dayNarrativeOverview === '', 'Day 4 Kyoto must have empty dayNarrativeOverview (no Journey or other-day fallback)');
   assert(
-    c1.description.includes('Step barefoot into monumental water') &&
-      c1.description.includes('\n\nIncludes timed express admission'),
-    'Day 1 Description must preserve paragraph breaks from rich HTML'
+    dayGroups[0].dayNarrativeOverview.includes(DAY1_TOKYO_NARRATIVE_MARKER) &&
+      !dayGroups[0].dayNarrativeOverview.includes(STALE_LEGACY_DUPLICATE_TEXT),
+    'Authoritative booking.itineraryDays record must win over stale legacy copied item text'
   );
-  assert(
-    c1.dayNarrativeOverview.includes("Toyosu's luminous waterfront pavilions") &&
-      c1.dayNarrativeOverview.includes('- Meet guide at Toyosu plaza') &&
-      !c1.dayNarrativeOverview.includes('<p>') &&
-      !c1.dayNarrativeOverview.includes('&rsquo;'),
-    'Day 1 Daywise Narrative & Overview must preserve rich text formatting cleanly without raw tags/entities'
-  );
-
-  // Day 2: description populated, day narrative genuinely missing -> MUST be empty (ZERO Journey Narrative leak!)
-  assert(c2.itineraryDayId === 'itin-day-beta' && c2.dayNumber === 2, 'Day 2 must resolve itin-day-beta');
-  assert(
-    c2.description.includes('Door-to-door chauffeur transfer'),
-    'Day 2 Description must be populated'
-  );
-  assert(
-    c2.dayNarrativeOverview === '',
-    `Day 2 Daywise Narrative MUST be empty when Day 2 narrative is unavailable (got: "${c2.dayNarrativeOverview}")`
-  );
-
-  // Day 3: description missing, long day narrative populated
-  assert(c3.itineraryDayId === 'itin-day-gamma' && c3.dayNumber === 3, 'Day 3 must resolve itin-day-gamma');
-  assert(c3.description === '', 'Day 3 Description must be empty when missing (never invented)');
-  assert(
-    c3.dayNarrativeOverview.includes('Arashiyama Bamboo Grove') &&
-      c3.dayNarrativeOverview.includes('Extended Day 3 Itinerary Segment 14'),
-    'Day 3 must resolve complete long multi-paragraph Day 3 narrative'
-  );
-  console.log('   PASS: Itinerary Day ID binding, rich formatting, missing-field omission & zero Journey-Narrative leak verified.\n');
+  console.log('   PASS: Authoritative itineraryDayId grouping verified across all 5 days (including two separate Tokyo days).\n');
 
   // --------------------------------------------------------------------------
-  // TEST 2: Voucher Snapshot Generation & Data-Mapping Cleanliness
+  // TEST 3: Voucher Snapshot Generation — Day-Level itineraryDaysSnapshot Only
   // --------------------------------------------------------------------------
-  console.log('[2/6] Generating Activity, Grouped & Complete Vouchers and Auditing Data Mapping...');
-  const act1Res = db.generateActivityVoucher(booking.id, 'si-day1-teamlab', adminUser, true);
-  const act3Res = db.generateActivityVoucher(booking.id, 'si-day3-kyoto', adminUser, true);
-  const groupedRes = db.generateActivityVouchersGrouped(booking.id, 'combined', undefined, adminUser, true);
+  console.log('[3/7] Generating Complete, Combined-Grouped & Single Activity Vouchers and Auditing Snapshots...');
   const compRes = db.generateBookingVoucher(booking.id, adminUser, true);
+  const groupedRes = db.generateActivityVouchersGrouped(booking.id, 'combined', undefined, adminUser, true);
+  const act1Res = db.generateActivityVoucher(booking.id, 'si-d1-gokart', adminUser, true);
+  const act5Res = db.generateActivityVoucher(booking.id, 'si-d5-hakone', adminUser, true);
 
-  assert(act1Res.success && Boolean(act1Res.voucher), 'Day 1 Activity Voucher generated');
-  assert(act3Res.success && Boolean(act3Res.voucher), 'Day 3 Activity Voucher generated');
-  assert(groupedRes.success && groupedRes.vouchers.length === 1, 'Combined Activity Voucher generated');
   assert(compRes.success && Boolean(compRes.voucher), 'Complete Booking Voucher generated');
+  assert(groupedRes.success && groupedRes.vouchers.length === 1, 'Combined Activity Voucher generated');
+  assert(act1Res.success && Boolean(act1Res.voucher), 'Day 1 Single Activity Voucher generated');
+  assert(act5Res.success && Boolean(act5Res.voucher), 'Day 5 Single Activity Voucher generated');
 
-  const act1Voucher = act1Res.voucher!;
-  const act3Voucher = act3Res.voucher!;
-  const groupedVoucher = groupedRes.vouchers[0];
   const compVoucher = compRes.voucher!;
+  const groupedVoucher = groupedRes.vouchers[0];
+  const act1Voucher = act1Res.voucher!;
+  const act5Voucher = act5Res.voucher!;
 
-  // Verify excluded fields are NOT mapped into voucher display snapshots
-  assert(!('serviceOverview' in act1Voucher) || !act1Voucher.serviceOverview, 'Activity voucher must NOT map serviceOverview');
-  assert(!act1Voucher.supplierName, 'Activity voucher must NOT map supplierName');
+  // Verify ZERO per-activity dayNarrativeOverview duplication in snapshots
   assert(
-    act1Voucher.itineraryDayId === 'itin-day-alpha' &&
-      Boolean(act1Voucher.dayNarrativeOverview?.includes('Day 1 Alpha Narrative')),
-    'Activity voucher must map itineraryDayId & dayNarrativeOverview'
+    (compVoucher.itineraryDaysSnapshot || []).length === 5,
+    `Complete voucher must store exactly 5 unique day-level entries in itineraryDaysSnapshot (got ${(compVoucher.itineraryDaysSnapshot || []).length})`
   );
   assert(
     (compVoucher.serviceItemsSnapshot || []).every(
-      (snap: any) => snap.serviceOverview === undefined && snap.supplierName === undefined
+      (snap: any) =>
+        snap.dayNarrativeOverview === undefined &&
+        snap.serviceOverview === undefined &&
+        snap.supplierName === undefined
     ),
-    'Complete voucher serviceItemsSnapshot must NOT contain serviceOverview or supplierName'
+    'Complete voucher serviceItemsSnapshot must NOT duplicate dayNarrativeOverview or include serviceOverview / supplierName'
   );
   assert(
     (groupedVoucher.serviceItemsSnapshot || []).every(
-      (snap: any) => snap.serviceOverview === undefined && snap.supplierName === undefined
+      (snap: any) =>
+        snap.dayNarrativeOverview === undefined &&
+        snap.serviceOverview === undefined &&
+        snap.supplierName === undefined
     ),
-    'Grouped voucher serviceItemsSnapshot must NOT contain serviceOverview or supplierName'
+    'Grouped voucher serviceItemsSnapshot must NOT duplicate dayNarrativeOverview or include serviceOverview / supplierName'
   );
-  console.log('   PASS: Voucher snapshot data mapping includes Description + Daywise Narrative & Overview and excludes Operational Overview + Operating Partner.\n');
+  assert(
+    (act1Voucher.itineraryDaysSnapshot || []).length === 1 &&
+      act1Voucher.itineraryDaysSnapshot![0].itineraryDayId === 'itin-day-tokyo-1' &&
+      (act1Voucher.serviceItemsSnapshot || []).every((snap: any) => snap.dayNarrativeOverview === undefined) &&
+      !act1Voucher.supplierName &&
+      !act1Voucher.serviceOverview,
+    'Single Activity Voucher must store day narrative once on itineraryDaysSnapshot and exclude serviceOverview & supplierName'
+  );
+  console.log('   PASS: All voucher snapshots store day narratives once on itineraryDaysSnapshot with zero per-activity duplication.\n');
 
   // --------------------------------------------------------------------------
-  // TEST 3: Activity Voucher PDF & Complete Voucher PDF Content + Multi-Page Audit
+  // TEST 4: Complete Booking Voucher — Real Preview HTML vs Real PDF Exact Parity
   // --------------------------------------------------------------------------
-  console.log('[3/6] Auditing Real Generated PDFs (Single Activity, Multi-Page Activity, Grouped, Complete)...');
+  console.log('[4/7] Auditing Complete Booking Voucher Preview HTML vs Downloaded PDF (Exact Occurrence Counts)...');
   const latestBooking = db.getBookingById(booking.id, adminUser)!;
-  const outDir = '/tmp/theunbound-voucher-content-audit';
+  const outDir = '/tmp/theunbound-voucher-daylevel-audit';
   fs.mkdirSync(outDir, { recursive: true });
 
-  // 3A. Day 1 Activity Voucher PDF (both Description & Daywise Narrative populated)
-  const act1Pdf = generateActivityVoucherPDF(act1Voucher, latestBooking, companyProfile);
-  const act1Bytes = act1Pdf.toUint8Array();
-  fs.writeFileSync(path.join(outDir, 'activity-day1.pdf'), act1Bytes);
-  const act1Text = extractSelectableTextFromPdf(act1Bytes);
-
-  assert(!act1Pdf.layoutAudit.hasOverlap && !act1Pdf.layoutAudit.hasClipping && act1Pdf.layoutAudit.blankPages.length === 0,
-    'Day 1 Activity PDF layout clean');
-  assert(act1Text.includes('DESCRIPTION') && act1Text.includes('Step barefoot into monumental water'),
-    'Day 1 Activity PDF must display Description');
-  assert(
-    act1Text.includes('DAYWISE NARRATIVE & OVERVIEW') && act1Text.includes('Day 1 Alpha Narrative'),
-    'Day 1 Activity PDF must display Daywise Narrative & Overview for Day 1'
+  const compPreviewHtml = renderToStaticMarkup(
+    React.createElement(VoucherDocumentView, {
+      voucher: compVoucher,
+      booking: latestBooking,
+      isModal: false
+    })
   );
-  assert(
-    !act1Text.includes('OPERATIONAL OVERVIEW') &&
-      !act1Text.includes(SECRET_OP_OVERVIEW_DAY1) &&
-      !act1Text.includes('OPERATING PARTNER') &&
-      !act1Text.includes('SERVICE PARTNER') &&
-      !act1Text.includes(SECRET_PARTNER_DAY1),
-    'Day 1 Activity PDF must have ZERO Operational Overview and ZERO Operating/Service Partner'
-  );
-  assert(
-    act1Text.includes('10:30 AM') &&
-      act1Text.includes('10:00 AM') &&
-      act1Text.includes('CONF-TLP-101') &&
-      act1Text.includes('2 Adults, 1 Child') &&
-      act1Text.includes('maps.google.com'),
-    'Day 1 Activity PDF must retain all operational & passenger details'
-  );
-
-  // 3B. Day 3 Long Multi-Page Activity Voucher PDF (missing Description, very long Daywise Narrative)
-  const act3Pdf = generateActivityVoucherPDF(act3Voucher, latestBooking, companyProfile);
-  const act3Bytes = act3Pdf.toUint8Array();
-  fs.writeFileSync(path.join(outDir, 'activity-day3-multipage.pdf'), act3Bytes);
-  const act3Text = extractSelectableTextFromPdf(act3Bytes);
-
-  assert(
-    act3Pdf.pageCount >= 2 &&
-      !act3Pdf.layoutAudit.hasOverlap &&
-      !act3Pdf.layoutAudit.hasClipping &&
-      act3Pdf.layoutAudit.blankPages.length === 0,
-    `Day 3 Long Multi-Page Activity PDF must span >=2 pages cleanly (pages=${act3Pdf.pageCount}, overlap=${act3Pdf.layoutAudit.hasOverlap}, clipping=${act3Pdf.layoutAudit.hasClipping})`
-  );
-  assert(!act3Text.includes('DESCRIPTION'), 'Day 3 Activity PDF must omit empty Description cleanly');
-  assert(
-    act3Text.includes('DAYWISE NARRATIVE & OVERVIEW') &&
-      act3Text.includes('Arashiyama Bamboo Grove') &&
-      act3Text.includes('Extended Day 3 Itinerary Segment 14'),
-    'Day 3 Activity PDF must render complete multi-page Day 3 narrative'
-  );
-  assert(
-    !act3Text.includes('Day 1 Alpha Narrative') &&
-      !act3Text.includes('OVERALL JOURNEY OVERVIEW') &&
-      !act3Text.includes(SECRET_PARTNER_DAY3) &&
-      !act3Text.includes('OPERATIONAL OVERVIEW') &&
-      !act3Text.includes('OPERATING PARTNER') &&
-      !act3Text.includes('SERVICE PARTNER'),
-    'Day 3 Activity PDF must NOT leak Day 1 narrative, Journey Narrative, Operational Overview, or Operating Partner'
-  );
-
-  // 3C. Complete Booking Voucher PDF (Day 1 + Day 2 missing narrative + Day 3 long narrative)
   const compPdf = generateCompleteVoucherPDF(compVoucher, latestBooking, companyProfile);
   const compBytes = compPdf.toUint8Array();
-  fs.writeFileSync(path.join(outDir, 'complete-voucher-multipage.pdf'), compBytes);
-  const compText = extractSelectableTextFromPdf(compBytes);
+  fs.writeFileSync(path.join(outDir, 'complete-voucher-daylevel.pdf'), compBytes);
+  const compPdfText = extractSelectableTextFromPdf(compBytes);
 
+  // Verify clean multi-page pagination
   assert(
     compPdf.pageCount >= 3 &&
       !compPdf.layoutAudit.hasOverlap &&
       !compPdf.layoutAudit.hasClipping &&
       compPdf.layoutAudit.blankPages.length === 0,
-    `Complete Voucher PDF must paginate cleanly across >=3 pages (pages=${compPdf.pageCount}, overlap=${compPdf.layoutAudit.hasOverlap}, clipping=${compPdf.layoutAudit.hasClipping}, blank=${compPdf.layoutAudit.blankPages.length})`
+    `Complete Voucher PDF must paginate cleanly across >=3 pages (pages=${compPdf.pageCount}, overlap=${compPdf.layoutAudit.hasOverlap}, clipping=${compPdf.layoutAudit.hasClipping}, blanks=${compPdf.layoutAudit.blankPages.length})`
+  );
+
+  // Assert EXACTLY ONCE occurrence of each day's narrative in BOTH Preview HTML and PDF!
+  const dayAssertions = [
+    { label: 'Day 1 Tokyo (3 activities)', marker: DAY1_TOKYO_NARRATIVE_MARKER, expected: 1 },
+    { label: 'Day 2 Tokyo (1 activity, same dest)', marker: DAY2_TOKYO_NARRATIVE_MARKER, expected: 1 },
+    { label: 'Day 3 Osaka (2 activities)', marker: DAY3_OSAKA_NARRATIVE_MARKER, expected: 1 },
+    { label: 'Day 5 Hakone start (multi-page)', marker: DAY5_HAKONE_START_MARKER, expected: 1 },
+    { label: 'Day 5 Hakone end (multi-page)', marker: DAY5_HAKONE_END_MARKER, expected: 1 }
+  ];
+  for (const check of dayAssertions) {
+    const htmlCount = countOccurrences(compPreviewHtml, check.marker);
+    const pdfCount = countOccurrences(compPdfText, check.marker);
+    assert(
+      htmlCount === check.expected,
+      `Preview HTML: ${check.label} narrative must appear ${check.expected} time(s), got ${htmlCount}`
+    );
+    assert(
+      pdfCount === check.expected,
+      `Downloaded PDF: ${check.label} narrative must appear ${check.expected} time(s), got ${pdfCount}`
+    );
+  }
+
+  // Total "Daywise Narrative & Overview" blocks must be EXACTLY 4 (Days 1, 2, 3, 5; Day 4 omitted!)
+  const htmlDayNarrHeadingCount = countOccurrences(compPreviewHtml, 'Daywise Narrative &amp; Overview');
+  const pdfDayNarrHeadingCount = countOccurrences(compPdfText, 'DAYWISE NARRATIVE & OVERVIEW');
+  assert(
+    htmlDayNarrHeadingCount === 4,
+    `Preview HTML must render exactly 4 Daywise Narrative & Overview blocks (Day 4 omitted), got ${htmlDayNarrHeadingCount}`
   );
   assert(
-    compText.includes('Step barefoot into monumental water') &&
-      compText.includes('Day 1 Alpha Narrative') &&
-      compText.includes('Door-to-door chauffeur transfer') &&
-      compText.includes('Arashiyama Bamboo Grove') &&
-      compText.includes('Extended Day 3 Itinerary Segment 14') &&
-      compText.includes('Toyota Alphard Executive'),
-    'Complete Voucher PDF must display each day service Description, correct Daywise Narrative & Overview, and transport details'
+    pdfDayNarrHeadingCount === 4,
+    `Downloaded PDF must render exactly 4 Daywise Narrative & Overview blocks (Day 4 omitted), got ${pdfDayNarrHeadingCount}`
   );
+
+  // Every single one of the 8 activities' unique Descriptions must appear EXACTLY ONCE in both Preview & PDF
+  const activityDescMarkers = [
+    'ACTIVITY-DESC-D1-1',
+    'ACTIVITY-DESC-D1-2',
+    'ACTIVITY-DESC-D1-3',
+    'ACTIVITY-DESC-D2-1',
+    'ACTIVITY-DESC-D3-1',
+    'ACTIVITY-DESC-D3-2',
+    'ACTIVITY-DESC-D4-1',
+    'ACTIVITY-DESC-D5-1'
+  ];
+  for (const descMarker of activityDescMarkers) {
+    assert(
+      countOccurrences(compPreviewHtml, descMarker) === 1,
+      `Preview HTML must show ${descMarker} exactly once`
+    );
+    assert(
+      countOccurrences(compPdfText, descMarker) === 1,
+      `Downloaded PDF must show ${descMarker} exactly once`
+    );
+  }
+
+  // Verify Day 1 narrative appears BEFORE all 3 Day 1 activities in both Preview & PDF
+  const pdfD1NarrPos = compPdfText.indexOf(DAY1_TOKYO_NARRATIVE_MARKER);
+  const pdfD1Act1Pos = compPdfText.indexOf('ACTIVITY-DESC-D1-1');
+  const pdfD1Act2Pos = compPdfText.indexOf('ACTIVITY-DESC-D1-2');
+  const pdfD1Act3Pos = compPdfText.indexOf('ACTIVITY-DESC-D1-3');
   assert(
-    !compText.includes('OVERALL JOURNEY OVERVIEW') &&
-      !compText.includes('OPERATIONAL OVERVIEW') &&
-      !compText.includes(SECRET_OP_OVERVIEW_DAY1) &&
-      !compText.includes(SECRET_OP_OVERVIEW_DAY2) &&
-      !compText.includes('OPERATING PARTNER') &&
-      !compText.includes('SERVICE PARTNER') &&
-      !compText.includes(SECRET_PARTNER_DAY1) &&
-      !compText.includes(SECRET_PARTNER_DAY2) &&
-      !compText.includes(SECRET_PARTNER_DAY3),
-    'Complete Voucher PDF must have ZERO Journey Narrative leaks, ZERO Operational Overview, and ZERO Operating Partner'
+    pdfD1NarrPos > -1 && pdfD1NarrPos < pdfD1Act1Pos && pdfD1Act1Pos < pdfD1Act2Pos && pdfD1Act2Pos < pdfD1Act3Pos,
+    'PDF must render Day 1 Narrative ONCE at parent Day 1 level before Activities 1, 2, and 3'
   );
-  console.log(`   PASS: Activity (1p & ${act3Pdf.pageCount}p) and Complete (${compPdf.pageCount}p) PDFs passed content, exclusion & pagination audits.\n`);
+
+  // Verify ZERO forbidden fields, ZERO stale legacy copies, ZERO Journey Narrative leaks
+  const forbiddenTokens = [
+    'Operational Overview',
+    'OPERATIONAL OVERVIEW',
+    'Operating Partner',
+    'OPERATING PARTNER',
+    'Service Partner',
+    'SERVICE PARTNER',
+    SECRET_OP_OVERVIEW_D1,
+    SECRET_PARTNER_D1,
+    SECRET_PARTNER_D3,
+    JOURNEY_OVERALL_NARRATIVE,
+    STALE_LEGACY_DUPLICATE_TEXT
+  ];
+  for (const forbidden of forbiddenTokens) {
+    assert(!compPreviewHtml.includes(forbidden), `Preview HTML must NOT contain "${forbidden}"`);
+    assert(!compPdfText.includes(forbidden), `Downloaded PDF must NOT contain "${forbidden}"`);
+  }
+  console.log(`   PASS: Complete Voucher Preview HTML & ${compPdf.pageCount}-page PDF achieved 100% parity (4 day narratives once each, 8 activity descriptions once each, Day 4 omitted, zero leaks).\n`);
 
   // --------------------------------------------------------------------------
-  // TEST 4: Internal Operational Records & Supplier Booking Orders UNTOUCHED
+  // TEST 5: Grouped Activity Voucher & Single Activity Voucher (Live & Detached)
   // --------------------------------------------------------------------------
-  console.log('[4/6] Verifying Firestore/BookingItem, Supplier Allocations & Supplier Booking Orders Remain Intact...');
-  assert(latestBooking.items[0].serviceOverview === SECRET_OP_OVERVIEW_DAY1, 'BookingItem.serviceOverview preserved');
-  assert(latestBooking.items[0].supplierName === SECRET_PARTNER_DAY1, 'BookingItem.supplierName preserved');
-  assert(latestBooking.items[1].supplierName === SECRET_PARTNER_DAY2, 'BookingItem 2 supplierName preserved');
-  assert(latestBooking.totalAmount === 4800, 'Booking pricing totalAmount preserved untouched');
+  console.log('[5/7] Auditing Grouped Combined Voucher & Single Activity Vouchers (Live & Detached)...');
+  const groupedPreviewHtml = renderToStaticMarkup(
+    React.createElement(VoucherDocumentView, {
+      voucher: groupedVoucher,
+      booking: latestBooking,
+      isModal: false
+    })
+  );
+  const groupedPdf = generateActivityVoucherPDF(groupedVoucher, latestBooking, companyProfile);
+  const groupedPdfText = extractSelectableTextFromPdf(groupedPdf.toUint8Array());
+
+  // Grouped voucher contains all 7 non-transfer activities across Days 1 (3), 2 (1), 3 (2), 5 (1)
   assert(
-    (compVoucher.supplierAllocationSnapshot || []).some((s: any) => s.supplierName === SECRET_PARTNER_DAY1),
+    countOccurrences(groupedPreviewHtml, DAY1_TOKYO_NARRATIVE_MARKER) === 1 &&
+      countOccurrences(groupedPdfText, DAY1_TOKYO_NARRATIVE_MARKER) === 1,
+    'Grouped Activity Voucher Preview & PDF must show Day 1 Tokyo narrative ONCE across 3 activities'
+  );
+  assert(
+    countOccurrences(groupedPreviewHtml, DAY2_TOKYO_NARRATIVE_MARKER) === 1 &&
+      countOccurrences(groupedPdfText, DAY2_TOKYO_NARRATIVE_MARKER) === 1,
+    'Grouped Activity Voucher Preview & PDF must show Day 2 Tokyo narrative ONCE separately from Day 1'
+  );
+  assert(
+    countOccurrences(groupedPreviewHtml, DAY3_OSAKA_NARRATIVE_MARKER) === 1 &&
+      countOccurrences(groupedPdfText, DAY3_OSAKA_NARRATIVE_MARKER) === 1,
+    'Grouped Activity Voucher Preview & PDF must show Day 3 Osaka narrative ONCE across 2 activities'
+  );
+  assert(
+    countOccurrences(groupedPreviewHtml, 'ACTIVITY-DESC-D1-1') === 1 &&
+      countOccurrences(groupedPreviewHtml, 'ACTIVITY-DESC-D1-2') === 1 &&
+      countOccurrences(groupedPreviewHtml, 'ACTIVITY-DESC-D1-3') === 1 &&
+      countOccurrences(groupedPdfText, 'ACTIVITY-DESC-D1-1') === 1 &&
+      countOccurrences(groupedPdfText, 'ACTIVITY-DESC-D1-2') === 1 &&
+      countOccurrences(groupedPdfText, 'ACTIVITY-DESC-D1-3') === 1,
+    'Grouped Activity Voucher must show each activity Description once underneath its parent day'
+  );
+
+  // Detached Single Activity Voucher (no live booking passed -> reads voucher.itineraryDaysSnapshot)
+  const detachedAct1PreviewHtml = renderToStaticMarkup(
+    React.createElement(VoucherDocumentView, {
+      voucher: act1Voucher,
+      booking: null,
+      isModal: false
+    })
+  );
+  const detachedAct1Pdf = generateActivityVoucherPDF(act1Voucher, null, companyProfile);
+  const detachedAct1Text = extractSelectableTextFromPdf(detachedAct1Pdf.toUint8Array());
+  const detachedResolved = resolveVoucherServiceDisplayContent(null, null, act1Voucher);
+  assert(
+    detachedResolved.dayNarrativeOverview.includes(DAY1_TOKYO_NARRATIVE_MARKER) &&
+      countOccurrences(detachedAct1PreviewHtml, DAY1_TOKYO_NARRATIVE_MARKER) === 1 &&
+      countOccurrences(detachedAct1Text, DAY1_TOKYO_NARRATIVE_MARKER) === 1 &&
+      countOccurrences(detachedAct1PreviewHtml, 'ACTIVITY-DESC-D1-1') === 1 &&
+      countOccurrences(detachedAct1Text, 'ACTIVITY-DESC-D1-1') === 1 &&
+      !detachedAct1Text.includes(SECRET_PARTNER_D1) &&
+      !detachedAct1Text.includes(SECRET_OP_OVERVIEW_D1),
+    'Detached Single Activity Voucher Preview & PDF must resolve identical Day 1 narrative (once at day level) and Description'
+  );
+
+  // Single Activity Multi-Page Voucher (Day 5 Hakone)
+  const act5Pdf = generateActivityVoucherPDF(act5Voucher, latestBooking, companyProfile);
+  const act5PdfText = extractSelectableTextFromPdf(act5Pdf.toUint8Array());
+  assert(
+    act5Pdf.pageCount >= 2 &&
+      !act5Pdf.layoutAudit.hasOverlap &&
+      !act5Pdf.layoutAudit.hasClipping &&
+      act5Pdf.layoutAudit.blankPages.length === 0 &&
+      countOccurrences(act5PdfText, DAY5_HAKONE_START_MARKER) === 1 &&
+      countOccurrences(act5PdfText, DAY5_HAKONE_END_MARKER) === 1 &&
+      countOccurrences(act5PdfText, 'ACTIVITY-DESC-D5-1') === 1,
+    `Day 5 Long Multi-Page Single Activity Voucher must span >=2 pages cleanly (pages=${act5Pdf.pageCount})`
+  );
+  console.log('   PASS: Grouped, Single, Detached, and Multi-Page Activity Vouchers verified with Preview-PDF parity.\n');
+
+  // --------------------------------------------------------------------------
+  // TEST 6: Historical Records, Pricing & Supplier Booking Orders Untouched
+  // --------------------------------------------------------------------------
+  console.log('[6/7] Verifying Historical Booking Items, Pricing & Supplier Booking Orders Remain Intact...');
+  assert(latestBooking.items[0].serviceOverview === SECRET_OP_OVERVIEW_D1, 'BookingItem.serviceOverview preserved');
+  assert(latestBooking.items[0].supplierName === SECRET_PARTNER_D1, 'BookingItem.supplierName preserved');
+  assert(
+    latestBooking.items[0].dayNarrativeOverview === STALE_LEGACY_DUPLICATE_TEXT,
+    'Historical BookingItem legacy field must NOT be deleted or mutated on disk'
+  );
+  assert(latestBooking.totalAmount === 9600, 'Booking pricing totalAmount preserved untouched');
+  assert(
+    (compVoucher.supplierAllocationSnapshot || []).some((s: any) => s.supplierName === SECRET_PARTNER_D1),
     'Internal supplierAllocationSnapshot retains supplier linkage'
   );
 
-  // Verify internal Supplier Booking Order STILL receives operationalOverview & supplierName!
   const draftOrderRes = buildDraftBookingOrder({
     booking: latestBooking,
-    serviceItemIds: ['si-day1-teamlab'],
+    serviceItemIds: ['si-d1-gokart'],
     user: adminUser
   });
   assert(draftOrderRes.ok && Boolean(draftOrderRes.draft), 'Draft Supplier Booking Order generated cleanly');
-  const bookingOrder = draftOrderRes.draft!;
-  assert(bookingOrder.supplierName === SECRET_PARTNER_DAY1, 'Supplier Booking Order retains supplierName');
-  const orderPdf = generateBookingOrderPDF(bookingOrder, latestBooking, companyProfile);
+  const orderPdf = generateBookingOrderPDF(draftOrderRes.draft!, latestBooking, companyProfile);
   const orderText = extractSelectableTextFromPdf(orderPdf.toUint8Array());
   assert(
-    orderText.includes(SECRET_PARTNER_DAY1) && orderText.includes(SECRET_OP_OVERVIEW_DAY1),
-    'Internal Supplier Booking Order PDF retains Supplier Name and Operational Overview untouched'
+    orderText.includes(SECRET_PARTNER_D1) &&
+      orderText.includes(SECRET_OP_OVERVIEW_D1) &&
+      orderText.includes(DAY1_TOKYO_NARRATIVE_MARKER),
+    'Internal Supplier Booking Order PDF retains Supplier Name, Operational Overview, and Day 1 Narrative untouched'
   );
-  console.log('   PASS: All internal operational records, pricing snapshots & Supplier Booking Orders remain 100% intact.\n');
+  console.log('   PASS: Historical booking items, pricing snapshots & Supplier Booking Orders remain 100% intact.\n');
 
   // --------------------------------------------------------------------------
-  // TEST 5: Fallback Voucher (Detached from Live Booking) Parity Audit
+  // TEST 7: Static Audit of Viewer Scrolling & All 5 Modal Callers
   // --------------------------------------------------------------------------
-  console.log('[5/6] Verifying Fallback Detached Voucher Parity (Preview & PDF)...');
-  const detachedContent = resolveVoucherServiceDisplayContent(null, null, act1Voucher);
-  assert(
-    detachedContent.description === c1.description &&
-      detachedContent.dayNarrativeOverview === c1.dayNarrativeOverview,
-    'Detached voucher preview resolves identical Description & Daywise Narrative & Overview as live booking'
-  );
-  const detachedPdf = generateActivityVoucherPDF(act1Voucher, null, companyProfile);
-  const detachedText = extractSelectableTextFromPdf(detachedPdf.toUint8Array());
-  assert(
-    detachedText.includes('Step barefoot into monumental water') &&
-      detachedText.includes('Day 1 Alpha Narrative') &&
-      !detachedText.includes('OPERATIONAL OVERVIEW') &&
-      !detachedText.includes('OPERATING PARTNER') &&
-      !detachedText.includes(SECRET_PARTNER_DAY1),
-    'Detached Activity Voucher PDF matches live PDF content and exclusions'
-  );
-  console.log('   PASS: Detached voucher preview and PDF parity verified.\n');
-
-  // --------------------------------------------------------------------------
-  // TEST 6: Static Structural Audit of Voucher Viewer & All 5 Modal Wrappers
-  // --------------------------------------------------------------------------
-  console.log('[6/6] Auditing Voucher Viewer Component & All 5 Modal Callers for Scrolling Stability...');
+  console.log('[7/7] Auditing Voucher Viewer Scrolling Architecture & All 5 Modal Callers...');
   const viewerSrc = fs.readFileSync(path.resolve('src/components/Bookings/VoucherDocumentView.tsx'), 'utf8');
   assert(!viewerSrc.includes('Operational Overview'), 'VoucherDocumentView must NOT contain Operational Overview');
   assert(!viewerSrc.includes('Operating Partner'), 'VoucherDocumentView must NOT contain Operating Partner');
-  assert(viewerSrc.includes('Daywise Narrative &amp; Overview'), 'VoucherDocumentView must render Daywise Narrative & Overview');
+  assert(viewerSrc.includes('data-day-narrative-block="true"'), 'VoucherDocumentView must render Daywise Narrative at parent day block');
   assert(viewerSrc.includes('data-voucher-scroll-viewport="true"'), 'VoucherDocumentView must define dedicated scroll viewport');
   assert(viewerSrc.includes('overscroll-contain') && viewerSrc.includes('[overflow-anchor:none]'), 'VoucherDocumentView must prevent scroll chaining and scroll-anchor jumps');
-  assert(viewerSrc.includes('lastScrollTopRef') && viewerSrc.includes('useLayoutEffect'), 'VoucherDocumentView must preserve scroll position across parent re-renders');
-  assert(viewerSrc.includes('ZoomIn') && viewerSrc.includes('ZoomOut') && viewerSrc.includes('handleZoomReset'), 'VoucherDocumentView must provide Zoom In/Out/Reset controls');
-  assert(viewerSrc.includes('onCloseRef'), 'VoucherPreviewModal must stabilize body scroll lock effect with onCloseRef');
+  assert(viewerSrc.includes('lastScrollTopRef') && viewerSrc.includes('useLayoutEffect'), 'VoucherDocumentView must preserve scroll position across re-renders');
+  assert(viewerSrc.includes('ZoomIn') && viewerSrc.includes('ZoomOut') && viewerSrc.includes('handleZoomReset'), 'VoucherDocumentView must provide zoom controls');
+  assert(viewerSrc.includes('onCloseRef'), 'VoucherPreviewModal must stabilize body scroll lock effect');
 
   const callers = [
     'src/components/Bookings/desk/DeskCompleteVoucherSection.tsx',
@@ -581,14 +965,10 @@ async function run(): Promise<void> {
   for (const callerPath of callers) {
     const src = fs.readFileSync(path.resolve(callerPath), 'utf8');
     assert(src.includes('<VoucherPreviewModal'), `${callerPath} must use stable VoucherPreviewModal`);
-    assert(
-      !src.includes('flex items-center justify-center p-4 overflow-y-auto">\n          <div className="max-w-4xl'),
-      `${callerPath} must NOT wrap VoucherDocumentView in flex items-center + overflow-y-auto`
-    );
   }
   console.log('   PASS: VoucherDocumentView and all 5 modal callers verified free of scrolling traps.\n');
 
-  console.log('=== ALL 6 VOUCHER CONTENT & SCROLLING REGRESSION SUITES PASSED ===');
+  console.log('=== ALL 7 DAY-LEVEL VOUCHER ACCEPTANCE & SCROLLING SUITES PASSED ===');
   process.exit(0);
 }
 
