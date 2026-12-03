@@ -2,7 +2,7 @@ import React, { useState, useMemo } from 'react';
 import { Booking, BookingVoucher, User } from '../../../types';
 import { AppDatabase } from '../../../services/db';
 import { isInternalStaff } from '../../../services/permissionEngine';
-import { VoucherDocumentView } from '../VoucherDocumentView';
+import { VoucherPreviewModal } from '../VoucherDocumentView';
 import { 
   FileText, 
   Plus, 
@@ -446,12 +446,19 @@ TheUnbound Operations Team`
                       )}
                     </div>
                   )}
-                  {isInternal && voucher.supplierName && (
-                    <div className="flex items-center gap-2 text-slate-500 pt-1 border-t border-slate-200/60 text-[11px]">
-                      <Building2 className="w-3.5 h-3.5 text-slate-400 shrink-0" />
-                      <span className="truncate">Supplier: <strong>{voucher.supplierName}</strong></span>
-                    </div>
-                  )}
+                  {(() => {
+                    const internalSupplierName =
+                      (voucher.serviceItemId
+                        ? (booking.items || []).find(it => it.id === voucher.serviceItemId)?.supplierName
+                        : undefined) || voucher.supplierName;
+                    if (!isInternal || !internalSupplierName) return null;
+                    return (
+                      <div className="flex items-center gap-2 text-slate-500 pt-1 border-t border-slate-200/60 text-[11px]">
+                        <Building2 className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                        <span className="truncate">Supplier: <strong>{internalSupplierName}</strong></span>
+                      </div>
+                    );
+                  })()}
                 </div>
 
                 {/* Outdated Notice */}
@@ -864,20 +871,16 @@ TheUnbound Operations Team`
 
       {/* MODAL 3: Voucher Preview */}
       {selectedVoucherForPreview && (
-        <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4 overflow-y-auto">
-          <div className="max-w-4xl w-full my-8">
-            <VoucherDocumentView
-              voucher={selectedVoucherForPreview}
-              booking={booking}
-              isOutdated={selectedVoucherForPreview.isOutdated}
-              onClose={() => setSelectedVoucherForPreview(null)}
-              onRegenerate={() => {
-                handleReissue(selectedVoucherForPreview.id);
-                setSelectedVoucherForPreview(null);
-              }}
-            />
-          </div>
-        </div>
+        <VoucherPreviewModal
+          voucher={selectedVoucherForPreview}
+          booking={booking}
+          isOutdated={selectedVoucherForPreview.isOutdated}
+          onClose={() => setSelectedVoucherForPreview(null)}
+          onRegenerate={() => {
+            handleReissue(selectedVoucherForPreview.id);
+            setSelectedVoucherForPreview(null);
+          }}
+        />
       )}
 
       {/* MODAL 4: Version History */}

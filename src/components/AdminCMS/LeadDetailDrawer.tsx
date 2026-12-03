@@ -18,7 +18,7 @@ import { useAuth } from '../../context/AuthContext';
 import { useDisplayCurrency } from '../../context/DisplayCurrencyContext';
 import { canUserViewInternalCostBreakdown } from '../../services/permissionEngine';
 import { resolveUserAccountManager } from '../../services/accountManagerService';
-import { VoucherDocumentView } from '../Bookings/VoucherDocumentView';
+import { VoucherPreviewModal } from '../Bookings/VoucherDocumentView';
 import { ProformaInvoiceModal } from './leads/ProformaInvoiceModal';
 import { ProformaPreflightError } from '../../services/proformaInvoicePreflight';
 import { generateAndPersistProformaInvoice } from '../../services/proformaInvoiceService';
@@ -1453,14 +1453,10 @@ export const LeadDetailDrawer: React.FC<LeadDetailDrawerProps> = ({
 
       {/* Voucher Document Preview Modal */}
       {previewVoucher && (
-        <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4 overflow-y-auto">
-          <div className="relative w-full max-w-4xl max-h-[90vh] overflow-y-auto">
-            <VoucherDocumentView
-              voucher={previewVoucher}
-              onClose={() => setPreviewVoucher(null)}
-            />
-          </div>
-        </div>
+        <VoucherPreviewModal
+          voucher={previewVoucher}
+          onClose={() => setPreviewVoucher(null)}
+        />
       )}
 
       {/* Commercial Proforma Invoice Preview Modal */}

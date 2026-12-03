@@ -17,6 +17,7 @@ import {
   hydrateBookingServiceItem,
   HydratedBookingServiceItem,
   resolveAuthoritativeProformaAmount,
+  resolveVoucherServiceDisplayContent,
   sanitizeVerifiedGoogleMapsUrl,
   sortBookingItemsChronologically
 } from './bookingOperationsSyncService';
@@ -340,25 +341,75 @@ class PdfLayoutEngine {
 
     this.pdf.setFont('helvetica', 'normal');
     this.pdf.setFontSize(8.8);
-    const wrapped: string[] = this.pdf.splitTextToSize(clean, CONTENT_W - 8);
-    const lineH = 4.3;
 
-    // Paginate cleanly line-by-line if paragraph is very long
+    // Preserve explicit paragraph breaks (\n\n) and line breaks (\n) cleanly across pages
+    const rawLines = clean.split('\n');
+    const wrapped: string[] = [];
+    let prevWasBlank = true;
+    for (const rawLine of rawLines) {
+      const trimmedRight = rawLine.replace(/[ \t]+$/g, '');
+      if (trimmedRight.trim().length === 0) {
+        if (!prevWasBlank) {
+          wrapped.push('');
+          prevWasBlank = true;
+        }
+        continue;
+      }
+      prevWasBlank = false;
+      const splitLines: string[] = this.pdf.splitTextToSize(trimmedRight, CONTENT_W - 8);
+      for (const s of splitLines) {
+        wrapped.push(s);
+      }
+    }
+    while (wrapped.length > 0 && wrapped[wrapped.length - 1] === '') {
+      wrapped.pop();
+    }
+    if (wrapped.length === 0) return;
+
+    const lineH = 4.3;
+    const blankLineH = 2.6;
+
+    // Paginate cleanly line-by-line if paragraph spans multiple pages
     let lineIdx = 0;
     let isFirstChunk = true;
 
     while (lineIdx < wrapped.length) {
+      // Never start a continuation box with a blank spacer line
+      while (lineIdx < wrapped.length && wrapped[lineIdx] === '') {
+        lineIdx++;
+      }
+      if (lineIdx >= wrapped.length) break;
+
       const labelH = isFirstChunk && label ? 5.5 : 0;
       const availableMm = MAX_Y - this.cursorY - 5;
-      const maxLinesHere = Math.floor((availableMm - labelH - 4) / lineH);
+      const usableH = availableMm - labelH - 4.5;
 
-      if (maxLinesHere < 2) {
+      if (usableH < lineH * 2) {
         this.addContinuationPage();
         continue;
       }
 
-      const chunk = wrapped.slice(lineIdx, lineIdx + maxLinesHere);
-      const boxH = labelH + chunk.length * lineH + 5;
+      const chunk: string[] = [];
+      let usedH = 0;
+      let cursor = lineIdx;
+      while (cursor < wrapped.length) {
+        const nextLine = wrapped[cursor];
+        const stepH = nextLine === '' ? blankLineH : lineH;
+        if (usedH + stepH > usableH && chunk.length > 0) {
+          break;
+        }
+        chunk.push(nextLine);
+        usedH += stepH;
+        cursor++;
+      }
+
+      // Trim trailing blank line at bottom of page chunk
+      while (chunk.length > 1 && chunk[chunk.length - 1] === '') {
+        chunk.pop();
+        usedH -= blankLineH;
+      }
+
+      const boxH = labelH + usedH + 5;
       const yStart = this.cursorY;
 
       this.pdf.setFillColor(...(opts?.highlight ? COLOR_TEAL_SOFT : COLOR_SLATE_50));
@@ -379,14 +430,18 @@ class PdfLayoutEngine {
       this.pdf.setFontSize(8.8);
       this.pdf.setTextColor(...COLOR_SLATE_700);
       for (const ln of chunk) {
-        this.pdf.text(ln, MARGIN_X + 4, textY);
-        textY += lineH;
+        if (ln === '') {
+          textY += blankLineH;
+        } else {
+          this.pdf.text(ln, MARGIN_X + 4, textY);
+          textY += lineH;
+        }
       }
 
       this.recordBlock(yStart, yStart + boxH, `Paragraph:${label || 'Text'}`);
       this.cursorY = yStart + boxH + 3.2;
 
-      lineIdx += chunk.length;
+      lineIdx = cursor;
       isFirstChunk = false;
     }
   }
@@ -676,34 +731,54 @@ export function generateActivityVoucherPDF(
     3
   );
 
-  // Service Identity & Full Description / Overview
+  // Service Identity, Description & Daywise Narrative & Overview
   const serviceName = hydrated?.productName || voucher.serviceName || 'Activity Service';
   const category = hydrated?.category || voucher.category || 'Activity';
   const destination = hydrated?.destination || voucher.destination || booking?.destination || '';
   const hub = hydrated?.hub || voucher.hub || voucher.city || '';
-  const description = hydrated?.resolvedDescription || voucher.serviceDescription || voucher.activityDescription || '';
-  const narrative = hydrated?.resolvedNarrative || voucher.serviceNarrative || '';
-  const overview = hydrated?.resolvedOverview || voucher.serviceOverview || '';
+  const displayContent = resolveVoucherServiceDisplayContent(hydrated, booking, voucher);
+  const groupedSnapshotItems: HydratedBookingServiceItem[] = (() => {
+    if (hydrated || !Array.isArray(voucher.serviceItemsSnapshot) || voucher.serviceItemsSnapshot.length <= 1) {
+      return [];
+    }
+    return sortBookingItemsChronologically(
+      voucher.serviceItemsSnapshot.map((snap: any) => {
+        const matched = booking?.items?.find(it => it.id === (snap.itemId || snap.id));
+        return hydrateBookingServiceItem(matched || (snap as BookingItem), booking);
+      })
+    );
+  })();
 
-  engine.drawSectionTitle('Activity & Service Overview', category);
+  engine.drawSectionTitle('Activity & Service Details', category);
   engine.drawKeyValueGrid(
     [
       { label: 'Service / Activity Name', value: serviceName, accent: true },
       { label: 'Category', value: category },
       { label: 'Destination / Hub', value: [destination, hub].filter(Boolean).join(' - ') },
-      { label: 'Supplier Confirmation Ref', value: hydrated?.supplierConfirmationRef || voucher.supplierConfirmationRef || 'Pending Supplier Confirmation' }
+      { label: 'Confirmation Ref', value: hydrated?.supplierConfirmationRef || voucher.supplierConfirmationRef || 'Pending Confirmation' }
     ],
     2
   );
 
-  if (description) {
-    engine.drawParagraphBlock('Service Description', description);
-  }
-  if (narrative && narrative !== description) {
-    engine.drawParagraphBlock('Itinerary Narrative', narrative);
-  }
-  if (overview && overview !== description && overview !== narrative) {
-    engine.drawParagraphBlock('Operational Overview', overview);
+  if (groupedSnapshotItems.length > 0) {
+    groupedSnapshotItems.forEach((grpItem, idx) => {
+      const grpContent = resolveVoucherServiceDisplayContent(grpItem, booking, grpItem);
+      const dayLabelSuffix = grpContent.dayNumber ? ` (Day ${grpContent.dayNumber})` : '';
+      engine.drawSectionTitle(`${idx + 1}. ${grpItem.productName}${dayLabelSuffix}`, grpItem.resolvedServiceDate ? formatReadableDate(grpItem.resolvedServiceDate) : undefined);
+      if (grpContent.description) {
+        engine.drawParagraphBlock('Description', grpContent.description);
+      }
+      if (grpContent.dayNarrativeOverview) {
+        engine.drawParagraphBlock('Daywise Narrative & Overview', grpContent.dayNarrativeOverview);
+      }
+    });
+  } else {
+    if (displayContent.description) {
+      engine.drawParagraphBlock('Description', displayContent.description);
+    }
+    if (displayContent.dayNarrativeOverview) {
+      engine.drawParagraphBlock('Daywise Narrative & Overview', displayContent.dayNarrativeOverview);
+    }
   }
 
   // Venue, Meeting Point & Clickable Google Maps Link
@@ -802,8 +877,7 @@ export function generateActivityVoucherPDF(
     [
       { label: 'Booking Reference', value: bookingRef },
       { label: 'Voucher Reference', value: `${voucherRef} (v${versionNum})` },
-      { label: 'Service Partner', value: hydrated?.supplierName || voucher.supplierName || 'TheUnbound Ground Operations' },
-      { label: 'Supplier Confirmation Ref', value: hydrated?.supplierConfirmationRef || voucher.supplierConfirmationRef || 'Pending Confirmation' },
+      { label: 'Confirmation Ref', value: hydrated?.supplierConfirmationRef || voucher.supplierConfirmationRef || 'Pending Confirmation' },
       { label: '24/7 Emergency Support', value: emergencyContact },
       { label: 'Operations Desk Email', value: companyProfile?.email || '' }
     ],
@@ -1008,24 +1082,19 @@ export function generateCompleteVoucherPDF(
       }
     }
 
-    if (item.supplierName) {
-      timingPairs.push({ label: 'Operating Partner', value: item.supplierName });
-    }
     if (!isPendingSection && item.supplierConfirmationRef) {
       timingPairs.push({ label: 'Confirmation Ref', value: item.supplierConfirmationRef });
     }
 
     engine.drawKeyValueGrid(timingPairs, 3);
 
-    // Description, Narrative & Overview (display strictly populated fields, never placeholders)
-    if (item.resolvedDescription) {
-      engine.drawParagraphBlock('Service Description', item.resolvedDescription);
+    // Description & Daywise Narrative & Overview (authoritative itinerary-day mapping; omits empty fields cleanly)
+    const voucherDisplay = resolveVoucherServiceDisplayContent(item, booking);
+    if (voucherDisplay.description) {
+      engine.drawParagraphBlock('Description', voucherDisplay.description);
     }
-    if (item.resolvedNarrative && item.resolvedNarrative !== item.resolvedDescription) {
-      engine.drawParagraphBlock('Itinerary Narrative', item.resolvedNarrative);
-    }
-    if (item.resolvedOverview && item.resolvedOverview !== item.resolvedDescription && item.resolvedOverview !== item.resolvedNarrative) {
-      engine.drawParagraphBlock('Operational Overview', item.resolvedOverview);
+    if (voucherDisplay.dayNarrativeOverview) {
+      engine.drawParagraphBlock('Daywise Narrative & Overview', voucherDisplay.dayNarrativeOverview);
     }
 
     // Category-Specific Block: TRANSPORT ONLY

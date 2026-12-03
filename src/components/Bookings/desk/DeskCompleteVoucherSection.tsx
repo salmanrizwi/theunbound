@@ -2,7 +2,7 @@ import React, { useState, useMemo } from 'react';
 import { Booking, BookingVoucher, User } from '../../../types';
 import { AppDatabase } from '../../../services/db';
 import { isInternalStaff } from '../../../services/permissionEngine';
-import { VoucherDocumentView } from '../VoucherDocumentView';
+import { VoucherPreviewModal } from '../VoucherDocumentView';
 import {
   hydrateBookingServiceItem,
   sortBookingItemsChronologically,
@@ -543,20 +543,16 @@ TheUnbound Operations Team`
 
       {/* MODAL 1: Master Voucher Preview */}
       {isPreviewOpen && completeVoucher && (
-        <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4 overflow-y-auto">
-          <div className="max-w-4xl w-full my-8">
-            <VoucherDocumentView
-              voucher={completeVoucher}
-              booking={booking}
-              isOutdated={completeVoucher.isOutdated}
-              onClose={() => setIsPreviewOpen(false)}
-              onRegenerate={() => {
-                handleReissue();
-                setIsPreviewOpen(false);
-              }}
-            />
-          </div>
-        </div>
+        <VoucherPreviewModal
+          voucher={completeVoucher}
+          booking={booking}
+          isOutdated={completeVoucher.isOutdated}
+          onClose={() => setIsPreviewOpen(false)}
+          onRegenerate={() => {
+            handleReissue();
+            setIsPreviewOpen(false);
+          }}
+        />
       )}
 
       {/* MODAL 2: Edit Master Voucher */}

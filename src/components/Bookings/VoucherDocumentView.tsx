@@ -1,4 +1,4 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Booking, BookingItem, BookingVoucher } from '../../types';
 import {
   Printer,
@@ -16,7 +16,10 @@ import {
   Ticket,
   Building2,
   Loader2,
-  X
+  X,
+  ZoomIn,
+  ZoomOut,
+  RotateCcw
 } from 'lucide-react';
 import { AppDatabase } from '../../services/db';
 import {
@@ -25,9 +28,15 @@ import {
   groupBookingItemsByDay,
   hydrateBookingServiceItem,
   HydratedBookingServiceItem,
+  resolveVoucherServiceDisplayContent,
   sanitizeVerifiedGoogleMapsUrl,
   sortBookingItemsChronologically
 } from '../../services/bookingOperationsSyncService';
+
+const MIN_ZOOM = 60;
+const MAX_ZOOM = 160;
+const ZOOM_STEP = 10;
+const BASE_SHEET_WIDTH_PX = 820;
 
 interface VoucherDocumentViewProps {
   voucher: BookingVoucher;
@@ -35,19 +44,76 @@ interface VoucherDocumentViewProps {
   onClose?: () => void;
   onRegenerate?: () => void;
   isOutdated?: boolean;
+  isModal?: boolean;
 }
+
+/**
+ * Renders structured multi-paragraph & bullet-list text safely without raw HTML injection,
+ * preserving paragraph breaks, line breaks, and list formatting identically to the PDF output.
+ */
+const FormattedVoucherText: React.FC<{ text: string }> = React.memo(({ text }) => {
+  const blocks = useMemo(() => {
+    const normalized = text.replace(/\r\n/g, '\n').trim();
+    if (!normalized) return [];
+    return normalized
+      .split(/\n{2,}/)
+      .map(block => block.trim())
+      .filter(Boolean);
+  }, [text]);
+
+  if (blocks.length === 0) return null;
+
+  return (
+    <div className="space-y-2.5 text-xs text-slate-700 leading-relaxed">
+      {blocks.map((block, bIdx) => {
+        const lines = block
+          .split('\n')
+          .map(l => l.trimEnd())
+          .filter(l => l.trim().length > 0);
+        const isBulletBlock = lines.length > 0 && lines.every(l => /^[-•*]\s+/.test(l.trim()));
+
+        if (isBulletBlock) {
+          return (
+            <ul key={bIdx} className="list-disc pl-4 space-y-1">
+              {lines.map((line, lIdx) => (
+                <li key={lIdx}>{line.trim().replace(/^[-•*]\s+/, '')}</li>
+              ))}
+            </ul>
+          );
+        }
+
+        return (
+          <p key={bIdx} className="whitespace-pre-line">
+            {lines.join('\n')}
+          </p>
+        );
+      })}
+    </div>
+  );
+});
+
+FormattedVoucherText.displayName = 'FormattedVoucherText';
 
 export const VoucherDocumentView: React.FC<VoucherDocumentViewProps> = ({
   voucher,
   booking: propBooking,
   onClose,
   onRegenerate,
-  isOutdated = false
+  isOutdated = false,
+  isModal
 }) => {
   const printRef = useRef<HTMLDivElement>(null);
+  const scrollViewportRef = useRef<HTMLDivElement>(null);
+  const lastScrollTopRef = useRef<number>(0);
+  const activeVoucherIdRef = useRef<string>(voucher.id);
+
   const db = AppDatabase.getInstance();
-  const companyProfile = db.getCentralCompanyProfile();
+  const companyProfile = useMemo(() => db.getCentralCompanyProfile(), [db]);
   const [isDownloadingPdf, setIsDownloadingPdf] = useState(false);
+  const [zoomPercent, setZoomPercent] = useState<number>(100);
+  const [naturalSheetHeight, setNaturalSheetHeight] = useState<number>(0);
+
+  const modalLayout = isModal ?? Boolean(onClose);
 
   const resolvedBooking = useMemo(() => {
     if (propBooking) return propBooking;
@@ -59,8 +125,8 @@ export const VoucherDocumentView: React.FC<VoucherDocumentViewProps> = ({
 
   const effectiveOutdated = isOutdated || Boolean(voucher.isOutdated);
 
-  // Hydrate authoritative services for Complete Voucher or single Activity Voucher
-  const { confirmedItems, pendingItems, singleHydratedItem } = useMemo(() => {
+  // Hydrate authoritative services for Complete Voucher, Grouped Activity Voucher, or Single Activity Voucher
+  const { confirmedItems, pendingItems, singleHydratedItem, groupedActivityItems } = useMemo(() => {
     if (voucher.isCompleteBookingVoucher) {
       const rawList: BookingItem[] =
         resolvedBooking?.items && resolvedBooking.items.length > 0
@@ -72,23 +138,44 @@ export const VoucherDocumentView: React.FC<VoucherDocumentViewProps> = ({
       return {
         confirmedItems: sortBookingItemsChronologically(hydrated.filter(it => it.isConfirmedForVoucher)),
         pendingItems: sortBookingItemsChronologically(hydrated.filter(it => !it.isConfirmedForVoucher)),
-        singleHydratedItem: null as HydratedBookingServiceItem | null
+        singleHydratedItem: null as HydratedBookingServiceItem | null,
+        groupedActivityItems: [] as HydratedBookingServiceItem[]
       };
     }
 
-    const rawItem = resolvedBooking?.items?.find(it => it.id === voucher.serviceItemId);
+    const rawItem = voucher.serviceItemId
+      ? resolvedBooking?.items?.find(it => it.id === voucher.serviceItemId)
+      : undefined;
     if (rawItem) {
       const h = hydrateBookingServiceItem(rawItem, resolvedBooking);
       return {
         confirmedItems: [h],
         pendingItems: [] as HydratedBookingServiceItem[],
-        singleHydratedItem: h
+        singleHydratedItem: h,
+        groupedActivityItems: [] as HydratedBookingServiceItem[]
       };
     }
+
+    if (Array.isArray(voucher.serviceItemsSnapshot) && voucher.serviceItemsSnapshot.length > 1) {
+      const hydratedGroup = sortBookingItemsChronologically(
+        voucher.serviceItemsSnapshot.map((snap: any) => {
+          const matched = resolvedBooking?.items?.find(it => it.id === (snap.itemId || snap.id));
+          return hydrateBookingServiceItem(matched || (snap as BookingItem), resolvedBooking);
+        })
+      );
+      return {
+        confirmedItems: hydratedGroup,
+        pendingItems: [] as HydratedBookingServiceItem[],
+        singleHydratedItem: null as HydratedBookingServiceItem | null,
+        groupedActivityItems: hydratedGroup
+      };
+    }
+
     return {
       confirmedItems: [] as HydratedBookingServiceItem[],
       pendingItems: [] as HydratedBookingServiceItem[],
-      singleHydratedItem: null as HydratedBookingServiceItem | null
+      singleHydratedItem: null as HydratedBookingServiceItem | null,
+      groupedActivityItems: [] as HydratedBookingServiceItem[]
     };
   }, [voucher, resolvedBooking]);
 
@@ -96,6 +183,58 @@ export const VoucherDocumentView: React.FC<VoucherDocumentViewProps> = ({
     if (!voucher.isCompleteBookingVoucher) return [];
     return groupBookingItemsByDay(confirmedItems, resolvedBooking?.travelStartDate);
   }, [voucher.isCompleteBookingVoucher, confirmedItems, resolvedBooking?.travelStartDate]);
+
+  const fallbackDisplayContent = useMemo(
+    () => resolveVoucherServiceDisplayContent(null, resolvedBooking, voucher),
+    [resolvedBooking, voucher]
+  );
+
+  // Measure unscaled sheet height cleanly only when zoom != 100% so scaled container height matches content exactly
+  useEffect(() => {
+    const el = printRef.current;
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    const updateHeight = () => {
+      const h = Math.ceil(el.offsetHeight);
+      if (h > 0) {
+        setNaturalSheetHeight(prev => (Math.abs(prev - h) > 1 ? h : prev));
+      }
+    };
+    updateHeight();
+    const ro = new ResizeObserver(updateHeight);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [voucher.id, zoomPercent]);
+
+  // Preserve scroll position across background Firestore ticks; reset to top ONLY when switching to a different voucher
+  useLayoutEffect(() => {
+    const scroller = scrollViewportRef.current;
+    if (!scroller) return;
+    if (activeVoucherIdRef.current !== voucher.id) {
+      activeVoucherIdRef.current = voucher.id;
+      lastScrollTopRef.current = 0;
+      scroller.scrollTop = 0;
+      return;
+    }
+    if (Math.abs(scroller.scrollTop - lastScrollTopRef.current) > 2) {
+      scroller.scrollTop = lastScrollTopRef.current;
+    }
+  });
+
+  const handleViewportScroll = useCallback((e: React.UIEvent<HTMLDivElement>) => {
+    lastScrollTopRef.current = e.currentTarget.scrollTop;
+  }, []);
+
+  const handleZoomOut = useCallback(() => {
+    setZoomPercent(prev => Math.max(MIN_ZOOM, prev - ZOOM_STEP));
+  }, []);
+
+  const handleZoomIn = useCallback(() => {
+    setZoomPercent(prev => Math.min(MAX_ZOOM, prev + ZOOM_STEP));
+  }, []);
+
+  const handleZoomReset = useCallback(() => {
+    setZoomPercent(100);
+  }, []);
 
   const handleDownloadPdf = async () => {
     if (isDownloadingPdf) return;
@@ -124,6 +263,8 @@ export const VoucherDocumentView: React.FC<VoucherDocumentViewProps> = ({
 
   const renderServiceDetailCard = (item: HydratedBookingServiceItem, idxLabel: string, isPending: boolean) => {
     const itemMaps = sanitizeVerifiedGoogleMapsUrl(item.resolvedGoogleMapsUrl);
+    const displayContent = resolveVoucherServiceDisplayContent(item, resolvedBooking);
+
     return (
       <div
         key={item.id || idxLabel}
@@ -133,13 +274,13 @@ export const VoucherDocumentView: React.FC<VoucherDocumentViewProps> = ({
       >
         {/* Header */}
         <div className="flex flex-wrap items-start justify-between gap-2 pb-2.5 border-b border-slate-100">
-          <div>
+          <div className="min-w-0">
             <div className="flex items-center gap-2 flex-wrap">
-              <span className="px-2 py-0.5 rounded-md bg-slate-900 text-white text-[10px] font-black font-mono">
+              <span className="px-2 py-0.5 rounded-md bg-slate-900 text-white text-[10px] font-black font-mono shrink-0">
                 {idxLabel}
               </span>
-              <h4 className="text-sm font-black text-slate-900">{item.productName}</h4>
-              <span className="px-2 py-0.5 rounded-md bg-slate-100 text-slate-600 text-[10px] font-bold">
+              <h4 className="text-sm font-black text-slate-900 break-words">{item.productName}</h4>
+              <span className="px-2 py-0.5 rounded-md bg-slate-100 text-slate-600 text-[10px] font-bold shrink-0">
                 {item.category}
               </span>
             </div>
@@ -149,7 +290,7 @@ export const VoucherDocumentView: React.FC<VoucherDocumentViewProps> = ({
               </p>
             )}
           </div>
-          <div className="text-right">
+          <div className="text-right shrink-0">
             <span
               className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[10px] font-black uppercase ${
                 isPending
@@ -169,7 +310,7 @@ export const VoucherDocumentView: React.FC<VoucherDocumentViewProps> = ({
         </div>
 
         {/* Schedule & Passengers */}
-        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 text-xs">
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 text-xs">
           <div className="p-2.5 rounded-xl bg-slate-50 border border-slate-100">
             <div className="text-[10px] font-bold uppercase text-slate-400">Service Date</div>
             <div className="font-bold text-slate-900 mt-0.5">
@@ -209,30 +350,32 @@ export const VoucherDocumentView: React.FC<VoucherDocumentViewProps> = ({
             <div className="text-[10px] font-bold uppercase text-slate-400">Passengers</div>
             <div className="font-bold text-slate-900 mt-0.5">{item.resolvedPassengerBreakdown}</div>
           </div>
-
-          <div className="p-2.5 rounded-xl bg-slate-50 border border-slate-100">
-            <div className="text-[10px] font-bold uppercase text-slate-400">Operating Partner</div>
-            <div className="font-bold text-slate-900 mt-0.5">{item.supplierName || 'Pending Allocation'}</div>
-          </div>
         </div>
 
-        {/* Description, Narrative & Overview (omit empty fields cleanly) */}
-        {item.resolvedDescription && (
-          <div className="p-3 rounded-xl bg-slate-50/80 border border-slate-100 text-xs text-slate-700 leading-relaxed whitespace-pre-line">
-            <span className="text-[10px] font-black uppercase text-slate-400 block mb-1">Service Description</span>
-            {item.resolvedDescription}
+        {/* Authoritative Description & Daywise Narrative & Overview (omit empty fields cleanly) */}
+        {displayContent.description && (
+          <div className="p-3.5 rounded-xl bg-slate-50/80 border border-slate-200/80">
+            <span className="text-[10px] font-black uppercase tracking-wider text-slate-500 block mb-1.5">
+              Description
+            </span>
+            <FormattedVoucherText text={displayContent.description} />
           </div>
         )}
-        {item.resolvedNarrative && item.resolvedNarrative !== item.resolvedDescription && (
-          <div className="p-3 rounded-xl bg-slate-50/80 border border-slate-100 text-xs text-slate-700 leading-relaxed whitespace-pre-line">
-            <span className="text-[10px] font-black uppercase text-slate-400 block mb-1">Itinerary Narrative</span>
-            {item.resolvedNarrative}
-          </div>
-        )}
-        {item.resolvedOverview && item.resolvedOverview !== item.resolvedDescription && item.resolvedOverview !== item.resolvedNarrative && (
-          <div className="p-3 rounded-xl bg-slate-50/80 border border-slate-100 text-xs text-slate-700 leading-relaxed whitespace-pre-line">
-            <span className="text-[10px] font-black uppercase text-slate-400 block mb-1">Operational Overview</span>
-            {item.resolvedOverview}
+
+        {displayContent.dayNarrativeOverview && (
+          <div className="p-3.5 rounded-xl bg-teal-50/35 border border-teal-200/70">
+            <div className="flex items-center justify-between gap-2 mb-1.5">
+              <span className="text-[10px] font-black uppercase tracking-wider text-[#008972]">
+                Daywise Narrative &amp; Overview
+              </span>
+              {displayContent.dayNumber !== undefined && (
+                <span className="text-[10px] font-bold text-teal-800 bg-teal-100/70 px-2 py-0.5 rounded-md">
+                  Day {displayContent.dayNumber}
+                  {displayContent.dayTheme ? ` • ${displayContent.dayTheme}` : ''}
+                </span>
+              )}
+            </div>
+            <FormattedVoucherText text={displayContent.dayNarrativeOverview} />
           </div>
         )}
 
@@ -242,7 +385,7 @@ export const VoucherDocumentView: React.FC<VoucherDocumentViewProps> = ({
             <div className="text-[10px] font-black uppercase text-teal-800 flex items-center gap-1.5">
               <Car className="w-3.5 h-3.5" /> Vehicle &amp; Transfer Details
             </div>
-            <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 text-slate-800">
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 text-slate-800">
               {item.vehicleType && (
                 <div><span className="text-slate-500">Vehicle:</span> <strong>{item.vehicleType}</strong></div>
               )}
@@ -253,15 +396,37 @@ export const VoucherDocumentView: React.FC<VoucherDocumentViewProps> = ({
                 <div><span className="text-slate-500">Luggage:</span> <strong>{item.luggageCapacity}</strong></div>
               )}
               {item.resolvedPickupLocation && (
-                <div className="col-span-2 sm:col-span-1"><span className="text-slate-500">Pickup:</span> <strong>{item.resolvedPickupLocation}</strong></div>
+                <div><span className="text-slate-500">Pickup:</span> <strong>{item.resolvedPickupLocation}</strong></div>
               )}
               {item.resolvedDropoffLocation && (
-                <div className="col-span-2 sm:col-span-1"><span className="text-slate-500">Drop-off:</span> <strong>{item.resolvedDropoffLocation}</strong></div>
+                <div><span className="text-slate-500">Drop-off:</span> <strong>{item.resolvedDropoffLocation}</strong></div>
               )}
               {item.routeDetails && (
-                <div className="col-span-2 sm:col-span-3"><span className="text-slate-500">Route:</span> <strong>{item.routeDetails}</strong></div>
+                <div className="sm:col-span-3"><span className="text-slate-500">Route:</span> <strong>{item.routeDetails}</strong></div>
               )}
             </div>
+          </div>
+        )}
+
+        {/* ACCOMMODATION ONLY BLOCK */}
+        {item.isAccommodationService && item.serviceHotelDetails && (
+          <div className="p-3 rounded-xl bg-slate-50 border border-slate-200/80 grid grid-cols-1 sm:grid-cols-3 gap-2 text-xs text-slate-800">
+            <div><span className="text-slate-500">Property:</span> <strong>{item.serviceHotelDetails.hotelName || item.productName}</strong></div>
+            {item.serviceHotelDetails.roomType && (
+              <div><span className="text-slate-500">Room:</span> <strong>{item.serviceHotelDetails.roomType}</strong></div>
+            )}
+            {item.serviceHotelDetails.mealPlan && (
+              <div><span className="text-slate-500">Meal Plan:</span> <strong>{item.serviceHotelDetails.mealPlan}</strong></div>
+            )}
+            {item.serviceHotelDetails.checkInDate && (
+              <div><span className="text-slate-500">Check-In:</span> <strong>{formatReadableDate(item.serviceHotelDetails.checkInDate)}</strong></div>
+            )}
+            {item.serviceHotelDetails.checkOutDate && (
+              <div><span className="text-slate-500">Check-Out:</span> <strong>{formatReadableDate(item.serviceHotelDetails.checkOutDate)}</strong></div>
+            )}
+            {item.serviceHotelDetails.confirmationNumber && (
+              <div><span className="text-slate-500">Hotel Ref:</span> <strong className="font-mono">{item.serviceHotelDetails.confirmationNumber}</strong></div>
+            )}
           </div>
         )}
 
@@ -312,70 +477,358 @@ export const VoucherDocumentView: React.FC<VoucherDocumentViewProps> = ({
         {item.resolvedImportantInstructions && (
           <div className="p-3 rounded-xl bg-teal-50/50 border border-teal-200/70 text-xs text-teal-950">
             <strong className="text-[10px] uppercase tracking-wider block text-[#008972] mb-0.5">Important Instructions</strong>
-            {item.resolvedImportantInstructions}
+            <FormattedVoucherText text={item.resolvedImportantInstructions} />
           </div>
         )}
       </div>
     );
   };
 
+  const isCustomZoom = zoomPercent !== 100;
+  const zoomScale = zoomPercent / 100;
+
+  const sheetNode = (
+    <div
+      ref={printRef}
+      className="bg-white rounded-2xl border border-slate-200/90 shadow-md p-4 sm:p-7 md:p-8 space-y-6 text-slate-900 print:shadow-none print:border-none print:p-0"
+    >
+      {/* Brand Header */}
+      <div className="rounded-2xl bg-[#0B1F2A] text-white p-5 sm:p-6 flex flex-col sm:flex-row sm:items-center justify-between gap-4 border-b-4 border-[#008972]">
+        <div>
+          <div className="text-xl font-black tracking-tight flex items-center gap-2">
+            <Building2 className="w-5 h-5 text-[#00C6A6]" />
+            <span>{companyProfile.companyName || 'TheUnbound'}</span>
+          </div>
+          <p className="text-xs text-teal-200 mt-1">
+            {voucher.isCompleteBookingVoucher
+              ? 'Consolidated Multi-Service Travel Operations Voucher'
+              : 'Official Activity & Experience Operational Voucher'}
+          </p>
+          <p className="text-[11px] text-slate-300 mt-2">
+            Booking Ref: <strong className="font-mono text-white">#{voucher.bookingReference}</strong> • Issued:{' '}
+            {formatReadableDate((voucher.issuedAt || '').slice(0, 10))}
+          </p>
+        </div>
+        <div className="text-left sm:text-right space-y-1">
+          <div className="text-xs font-black tracking-widest text-[#00C6A6] uppercase">
+            {voucher.isCompleteBookingVoucher ? 'COMPLETE BOOKING VOUCHER' : 'ACTIVITY VOUCHER'}
+          </div>
+          <div className="text-sm font-black font-mono">
+            {voucher.voucherNumber} (v{voucher.version || 1})
+          </div>
+          <div className="text-[11px] text-slate-300 uppercase">
+            Status: {effectiveOutdated ? 'OUTDATED' : voucher.status}
+          </div>
+        </div>
+      </div>
+
+      {effectiveOutdated && (
+        <div className="p-3.5 rounded-2xl bg-amber-50 border border-amber-300 text-amber-950 text-xs flex items-start gap-2.5">
+          <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+          <div>
+            <strong className="block">Voucher Outdated</strong>
+            <span>{voucher.outdatedReason || 'Booking service details changed after this voucher was issued. Reissue before customer dispatch.'}</span>
+          </div>
+        </div>
+      )}
+
+      {/* COMPLETE BOOKING VOUCHER VIEW */}
+      {voucher.isCompleteBookingVoucher ? (
+        <div className="space-y-6">
+          {/* Booking Overview */}
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
+            <div className="p-3 rounded-2xl bg-slate-50 border border-slate-200">
+              <span className="text-[10px] font-bold uppercase text-slate-400 block">Lead Traveller</span>
+              <strong className="text-slate-900 text-sm">{voucher.leadPaxName}</strong>
+            </div>
+            <div className="p-3 rounded-2xl bg-slate-50 border border-slate-200">
+              <span className="text-[10px] font-bold uppercase text-slate-400 block">Travel Dates</span>
+              <strong className="text-slate-900">
+                {resolvedBooking?.travelStartDate
+                  ? `${formatReadableDate(resolvedBooking.travelStartDate)} - ${formatReadableDate(resolvedBooking.travelEndDate)}`
+                  : formatReadableDate(voucher.serviceDate)}
+              </strong>
+            </div>
+            <div className="p-3 rounded-2xl bg-slate-50 border border-slate-200">
+              <span className="text-[10px] font-bold uppercase text-slate-400 block">Passengers</span>
+              <strong className="text-slate-900">
+                {resolvedBooking?.travelers
+                  ? formatPassengerBreakdown(
+                      resolvedBooking.travelers.adults || 0,
+                      resolvedBooking.travelers.children || 0,
+                      resolvedBooking.travelers.infants || 0
+                    )
+                  : voucher.passengerBreakdown}
+              </strong>
+            </div>
+          </div>
+
+          {pendingItems.length > 0 && (
+            <div className="p-3.5 rounded-2xl bg-amber-50 border border-amber-200 text-xs text-amber-950 flex items-start gap-2">
+              <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+              <div>
+                <strong>{pendingItems.length} Service(s) Pending Supplier Confirmation:</strong> Listed separately below. Confirmed services are grouped chronologically by actual travel date.
+              </div>
+            </div>
+          )}
+
+          {/* Day-Wise Chronological Confirmed Itinerary */}
+          <div className="space-y-5">
+            {dayGroups.map(grp => (
+              <div key={grp.dayKey} className="space-y-3">
+                <div className="px-4 py-2 rounded-xl bg-[#0B1F2A] text-white flex items-center justify-between text-xs">
+                  <span className="font-black text-[#00C6A6] uppercase tracking-wider">
+                    {grp.dayNumber !== null ? `DAY ${grp.dayNumber}` : 'UNSCHEDULED DATE'}
+                  </span>
+                  <span className="font-semibold flex items-center gap-1.5">
+                    <Calendar className="w-3.5 h-3.5 text-teal-300" />
+                    {grp.displayDateLabel}
+                  </span>
+                </div>
+                <div className="space-y-3">
+                  {grp.items.map((it, idx) => renderServiceDetailCard(it, `D${grp.dayNumber ?? '?'}-${idx + 1}`, false))}
+                </div>
+              </div>
+            ))}
+          </div>
+
+          {/* Separate Pending Services Section */}
+          {pendingItems.length > 0 && (
+            <div className="space-y-3 pt-4 border-t border-amber-200">
+              <h4 className="text-xs font-black uppercase tracking-wider text-amber-800 flex items-center gap-1.5">
+                <AlertTriangle className="w-4 h-4" /> Services Pending Supplier Confirmation (Not Yet Confirmed)
+              </h4>
+              <div className="space-y-3">
+                {pendingItems.map((it, idx) => renderServiceDetailCard(it, `P${idx + 1}`, true))}
+              </div>
+            </div>
+          )}
+        </div>
+      ) : (
+        /* INDIVIDUAL OR GROUPED ACTIVITY VOUCHER VIEW */
+        <div className="space-y-5">
+          {singleHydratedItem ? (
+            renderServiceDetailCard(singleHydratedItem, 'ACTIVITY', !singleHydratedItem.isConfirmedForVoucher)
+          ) : groupedActivityItems.length > 0 ? (
+            <div className="space-y-3">
+              {groupedActivityItems.map((it, idx) =>
+                renderServiceDetailCard(it, `ACT-${idx + 1}`, !it.isConfirmedForVoucher)
+              )}
+            </div>
+          ) : (
+            <div className="space-y-4">
+              <div className="grid grid-cols-1 sm:grid-cols-4 gap-3 text-xs">
+                <div className="p-3 rounded-2xl bg-teal-50/70 border border-teal-200">
+                  <span className="text-[10px] font-bold uppercase text-teal-700 block">Service Date</span>
+                  <strong className="text-slate-900">{formatReadableDate(voucher.serviceDate)}</strong>
+                </div>
+                <div className="p-3 rounded-2xl bg-teal-50/70 border border-teal-200">
+                  <span className="text-[10px] font-bold uppercase text-teal-700 block">Entry / Start Time</span>
+                  <strong className="text-slate-900">{voucher.ticketEntryTime || voucher.startTime || voucher.serviceTime || 'TBD'}</strong>
+                </div>
+                <div className="p-3 rounded-2xl bg-slate-50 border border-slate-200">
+                  <span className="text-[10px] font-bold uppercase text-slate-400 block">Passengers</span>
+                  <strong className="text-slate-900">{voucher.passengerBreakdown}</strong>
+                </div>
+                <div className="p-3 rounded-2xl bg-slate-50 border border-slate-200">
+                  <span className="text-[10px] font-bold uppercase text-slate-400 block">Confirmation Ref</span>
+                  <strong className="font-mono text-[#008972]">{voucher.supplierConfirmationRef || 'Pending'}</strong>
+                </div>
+              </div>
+
+              {fallbackDisplayContent.description && (
+                <div className="p-4 rounded-2xl bg-slate-50 border border-slate-200">
+                  <span className="text-[10px] font-black uppercase tracking-wider text-slate-500 block mb-1.5">
+                    Description
+                  </span>
+                  <FormattedVoucherText text={fallbackDisplayContent.description} />
+                </div>
+              )}
+
+              {fallbackDisplayContent.dayNarrativeOverview && (
+                <div className="p-4 rounded-2xl bg-teal-50/35 border border-teal-200/70">
+                  <div className="flex items-center justify-between gap-2 mb-1.5">
+                    <span className="text-[10px] font-black uppercase tracking-wider text-[#008972]">
+                      Daywise Narrative &amp; Overview
+                    </span>
+                    {fallbackDisplayContent.dayNumber !== undefined && (
+                      <span className="text-[10px] font-bold text-teal-800 bg-teal-100/70 px-2 py-0.5 rounded-md">
+                        Day {fallbackDisplayContent.dayNumber}
+                        {fallbackDisplayContent.dayTheme ? ` • ${fallbackDisplayContent.dayTheme}` : ''}
+                      </span>
+                    )}
+                  </div>
+                  <FormattedVoucherText text={fallbackDisplayContent.dayNarrativeOverview} />
+                </div>
+              )}
+
+              {(voucher.meetingPoint || voucher.address || verifiedMapsUrl) && (
+                <div className="p-4 rounded-2xl bg-slate-50 border border-slate-200 text-xs space-y-1.5">
+                  {voucher.meetingPoint && <div><strong>Meeting Point:</strong> {voucher.meetingPoint}</div>}
+                  {voucher.address && <div><strong>Venue Address:</strong> {voucher.address}</div>}
+                  {verifiedMapsUrl && (
+                    <a href={verifiedMapsUrl} target="_blank" rel="noopener noreferrer" className="inline-flex items-center gap-1 text-[#008972] font-bold hover:underline">
+                      <MapPin className="w-3.5 h-3.5" /> Open Verified Google Maps Link <ExternalLink className="w-3 h-3" />
+                    </a>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Operational Support & Footer */}
+      <div className="p-4 rounded-2xl bg-slate-50 border border-slate-200 grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+        <div className="flex items-start gap-2">
+          <Phone className="w-4 h-4 text-[#008972] shrink-0 mt-0.5" />
+          <div>
+            <div className="text-[10px] font-black uppercase text-slate-400">24/7 Emergency Support</div>
+            <div className="font-bold text-slate-900">{voucher.emergencyContact || companyProfile.phone}</div>
+          </div>
+        </div>
+        <div className="flex items-start gap-2">
+          <ShieldCheck className="w-4 h-4 text-[#008972] shrink-0 mt-0.5" />
+          <div>
+            <div className="text-[10px] font-black uppercase text-slate-400">Lead Traveller &amp; Manifest</div>
+            <div className="font-bold text-slate-900 flex items-center gap-1.5">
+              <Users className="w-3.5 h-3.5 text-slate-500" />
+              {voucher.leadPaxName} ({voucher.totalPax} Guest{voucher.totalPax === 1 ? '' : 's'})
+            </div>
+          </div>
+        </div>
+      </div>
+
+      {voucher.termsAndConditions && (
+        <p className="text-[11px] text-slate-500 leading-relaxed pt-2 border-t border-slate-100">
+          <strong className="text-slate-700">Terms:</strong> {voucher.termsAndConditions}
+        </p>
+      )}
+    </div>
+  );
+
   return (
-    <div className="bg-white rounded-3xl border border-slate-200 shadow-xl overflow-hidden print:shadow-none print:border-none">
-      {/* Top Action Bar */}
-      <div className="bg-white text-slate-800 px-6 py-4 flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 print:hidden">
-        <div className="flex items-center gap-3">
-          <div className="w-9 h-9 rounded-xl bg-slate-900 text-[#00C6A6] flex items-center justify-center font-black text-xs">
+    <div
+      data-voucher-viewer-root="true"
+      className={`bg-white border border-slate-200 shadow-2xl flex flex-col min-h-0 overflow-hidden print:shadow-none print:border-none print:h-auto print:overflow-visible ${
+        modalLayout
+          ? 'h-full w-full rounded-2xl sm:rounded-3xl'
+          : 'rounded-3xl max-h-[82vh]'
+      }`}
+    >
+      {/* Fixed Non-Scrolling Viewer Toolbar */}
+      <div className="shrink-0 bg-white text-slate-800 px-3 sm:px-5 py-3 flex flex-wrap items-center justify-between gap-2.5 border-b border-slate-200 z-10 print:hidden">
+        <div className="flex items-center gap-2.5 min-w-0">
+          <div className="w-8 h-8 sm:w-9 sm:h-9 rounded-xl bg-slate-900 text-[#00C6A6] flex items-center justify-center font-black text-xs shrink-0">
             TUB
           </div>
-          <div>
-            <div className="flex items-center gap-2 flex-wrap">
-              <h3 className="text-sm font-black text-slate-900">
+          <div className="min-w-0">
+            <div className="flex items-center gap-1.5 flex-wrap">
+              <h3 className="text-xs sm:text-sm font-black text-slate-900 truncate">
                 {voucher.isCompleteBookingVoucher ? 'COMPLETE BOOKING VOUCHER' : 'ACTIVITY VOUCHER'}
               </h3>
-              <span className="px-2 py-0.5 rounded-full text-[10px] font-black bg-teal-50 text-[#008972] border border-teal-200">
+              <span className="px-2 py-0.5 rounded-full text-[10px] font-black bg-teal-50 text-[#008972] border border-teal-200 shrink-0">
                 v{voucher.version || 1}
               </span>
               {effectiveOutdated && (
-                <span className="px-2 py-0.5 rounded-full text-[10px] font-black bg-amber-50 text-amber-800 border border-amber-300 flex items-center gap-1">
-                  <AlertTriangle className="w-3 h-3 text-amber-600" /> Outdated -- Reissue Required
+                <span className="px-2 py-0.5 rounded-full text-[10px] font-black bg-amber-50 text-amber-800 border border-amber-300 flex items-center gap-1 shrink-0">
+                  <AlertTriangle className="w-3 h-3 text-amber-600" /> Outdated
                 </span>
               )}
             </div>
-            <p className="text-[11px] text-slate-500">
-              Voucher No: <strong className="font-mono text-slate-700">{voucher.voucherNumber}</strong> • Booking Ref:{' '}
+            <p className="text-[11px] text-slate-500 truncate">
+              Voucher: <strong className="font-mono text-slate-700">{voucher.voucherNumber}</strong> • Booking:{' '}
               <strong className="text-slate-700">{voucher.bookingReference}</strong>
             </p>
           </div>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-1.5 sm:gap-2">
+          {/* Accessible Zoom Controls */}
+          <div
+            className="inline-flex items-center rounded-xl border border-slate-200 bg-slate-50 p-0.5"
+            role="group"
+            aria-label="Voucher zoom controls"
+          >
+            <button
+              type="button"
+              onClick={handleZoomOut}
+              disabled={zoomPercent <= MIN_ZOOM}
+              className="p-1.5 rounded-lg text-slate-600 hover:bg-white hover:text-slate-900 disabled:opacity-40 transition-colors cursor-pointer"
+              title="Zoom Out"
+              aria-label="Zoom Out"
+            >
+              <ZoomOut className="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={handleZoomReset}
+              className="px-2 py-1 text-[11px] font-bold font-mono text-slate-700 hover:bg-white rounded-lg transition-colors cursor-pointer min-w-[3.2rem] text-center"
+              title="Reset to Fit Width (100%)"
+              aria-label="Reset zoom to fit width"
+            >
+              {zoomPercent === 100 ? 'Fit' : `${zoomPercent}%`}
+            </button>
+            <button
+              type="button"
+              onClick={handleZoomIn}
+              disabled={zoomPercent >= MAX_ZOOM}
+              className="p-1.5 rounded-lg text-slate-600 hover:bg-white hover:text-slate-900 disabled:opacity-40 transition-colors cursor-pointer"
+              title="Zoom In"
+              aria-label="Zoom In"
+            >
+              <ZoomIn className="w-3.5 h-3.5" />
+            </button>
+            {isCustomZoom && (
+              <button
+                type="button"
+                onClick={handleZoomReset}
+                className="p-1.5 rounded-lg text-slate-500 hover:bg-white hover:text-slate-900 transition-colors cursor-pointer"
+                title="Reset Zoom"
+                aria-label="Reset Zoom"
+              >
+                <RotateCcw className="w-3 h-3" />
+              </button>
+            )}
+          </div>
+
           {effectiveOutdated && onRegenerate && (
             <button
+              type="button"
               onClick={onRegenerate}
               className="px-3 py-1.5 rounded-xl bg-amber-500 hover:bg-amber-600 text-slate-950 text-xs font-bold transition-all flex items-center gap-1.5 cursor-pointer"
             >
-              Regenerate Voucher
+              Regenerate
             </button>
           )}
+
           <button
+            type="button"
             onClick={handleDownloadPdf}
             disabled={isDownloadingPdf}
-            className="px-4 py-1.5 rounded-xl bg-[#008972] hover:bg-[#007360] text-white text-xs font-bold transition-all flex items-center gap-1.5 cursor-pointer shadow-xs disabled:opacity-60"
+            className="px-3 sm:px-4 py-1.5 rounded-xl bg-[#008972] hover:bg-[#007360] text-white text-xs font-bold transition-all flex items-center gap-1.5 cursor-pointer shadow-xs disabled:opacity-60"
           >
             {isDownloadingPdf ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Download className="w-3.5 h-3.5" />}
-            <span>Download Official PDF</span>
+            <span className="hidden xs:inline">Download PDF</span>
           </button>
+
           <button
+            type="button"
             onClick={handlePrint}
-            className="px-3 py-1.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold transition-all flex items-center gap-1.5 cursor-pointer"
+            className="px-2.5 sm:px-3 py-1.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold transition-all flex items-center gap-1.5 cursor-pointer"
+            title="Print Voucher"
           >
-            <Printer className="w-3.5 h-3.5" /> Print
+            <Printer className="w-3.5 h-3.5" />
+            <span className="hidden sm:inline">Print</span>
           </button>
+
           {onClose && (
             <button
+              type="button"
               onClick={onClose}
-              className="p-1.5 rounded-xl text-slate-400 hover:text-slate-700 hover:bg-slate-100 transition-colors cursor-pointer"
+              className="p-1.5 rounded-xl text-slate-500 hover:text-slate-900 hover:bg-slate-100 transition-colors cursor-pointer"
               aria-label="Close Voucher Preview"
+              title="Close"
             >
               <X className="w-4 h-4" />
             </button>
@@ -383,195 +836,105 @@ export const VoucherDocumentView: React.FC<VoucherDocumentViewProps> = ({
         </div>
       </div>
 
-      {/* Voucher Body */}
-      <div ref={printRef} className="p-6 sm:p-8 space-y-6 bg-white text-slate-900">
-        {/* Brand Header */}
-        <div className="rounded-2xl bg-[#0B1F2A] text-white p-6 flex flex-col sm:flex-row sm:items-center justify-between gap-4 border-b-4 border-[#008972]">
-          <div>
-            <div className="text-xl font-black tracking-tight flex items-center gap-2">
-              <Building2 className="w-5 h-5 text-[#00C6A6]" />
-              <span>{companyProfile.companyName || 'TheUnbound'}</span>
+      {/* Dedicated Single Scroll Viewport — No Nested Competing Scroll Containers */}
+      <div
+        ref={scrollViewportRef}
+        onScroll={handleViewportScroll}
+        data-voucher-scroll-viewport="true"
+        className="flex-1 min-h-0 overflow-y-auto overflow-x-auto overscroll-contain [overflow-anchor:none] bg-slate-100/90 px-2.5 sm:px-6 py-4 sm:py-6 print:overflow-visible print:bg-white print:p-0"
+      >
+        {isCustomZoom ? (
+          <div
+            className="mx-auto print:w-auto print:h-auto"
+            style={{
+              width: `${Math.round(BASE_SHEET_WIDTH_PX * zoomScale)}px`,
+              height: naturalSheetHeight > 0 ? `${Math.round(naturalSheetHeight * zoomScale)}px` : 'auto'
+            }}
+          >
+            <div
+              className="origin-top-left print:transform-none print:w-full"
+              style={{
+                width: `${BASE_SHEET_WIDTH_PX}px`,
+                transform: `scale(${zoomScale})`
+              }}
+            >
+              {sheetNode}
             </div>
-            <p className="text-xs text-teal-200 mt-1">
-              {voucher.isCompleteBookingVoucher
-                ? 'Consolidated Multi-Service Travel Operations Voucher'
-                : 'Official Activity & Experience Operational Voucher'}
-            </p>
-            <p className="text-[11px] text-slate-300 mt-2">
-              Booking Ref: <strong className="font-mono text-white">#{voucher.bookingReference}</strong> • Issued:{' '}
-              {formatReadableDate((voucher.issuedAt || '').slice(0, 10))}
-            </p>
-          </div>
-          <div className="text-left sm:text-right space-y-1">
-            <div className="text-xs font-black tracking-widest text-[#00C6A6] uppercase">
-              {voucher.isCompleteBookingVoucher ? 'COMPLETE BOOKING VOUCHER' : 'ACTIVITY VOUCHER'}
-            </div>
-            <div className="text-sm font-black font-mono">
-              {voucher.voucherNumber} (v{voucher.version || 1})
-            </div>
-            <div className="text-[11px] text-slate-300 uppercase">
-              Status: {effectiveOutdated ? 'OUTDATED' : voucher.status}
-            </div>
-          </div>
-        </div>
-
-        {effectiveOutdated && (
-          <div className="p-3.5 rounded-2xl bg-amber-50 border border-amber-300 text-amber-950 text-xs flex items-start gap-2.5">
-            <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
-            <div>
-              <strong className="block">Voucher Outdated</strong>
-              <span>{voucher.outdatedReason || 'Booking service details changed after this voucher was issued. Reissue before customer dispatch.'}</span>
-            </div>
-          </div>
-        )}
-
-        {/* COMPLETE BOOKING VOUCHER VIEW */}
-        {voucher.isCompleteBookingVoucher ? (
-          <div className="space-y-6">
-            {/* Booking Overview */}
-            <div className="grid grid-cols-2 sm:grid-cols-3 gap-3 text-xs">
-              <div className="p-3 rounded-2xl bg-slate-50 border border-slate-200">
-                <span className="text-[10px] font-bold uppercase text-slate-400 block">Lead Traveller</span>
-                <strong className="text-slate-900 text-sm">{voucher.leadPaxName}</strong>
-              </div>
-              <div className="p-3 rounded-2xl bg-slate-50 border border-slate-200">
-                <span className="text-[10px] font-bold uppercase text-slate-400 block">Travel Dates</span>
-                <strong className="text-slate-900">
-                  {resolvedBooking?.travelStartDate
-                    ? `${formatReadableDate(resolvedBooking.travelStartDate)} - ${formatReadableDate(resolvedBooking.travelEndDate)}`
-                    : formatReadableDate(voucher.serviceDate)}
-                </strong>
-              </div>
-              <div className="p-3 rounded-2xl bg-slate-50 border border-slate-200">
-                <span className="text-[10px] font-bold uppercase text-slate-400 block">Passengers</span>
-                <strong className="text-slate-900">
-                  {resolvedBooking?.travelers
-                    ? formatPassengerBreakdown(
-                        resolvedBooking.travelers.adults || 0,
-                        resolvedBooking.travelers.children || 0,
-                        resolvedBooking.travelers.infants || 0
-                      )
-                    : voucher.passengerBreakdown}
-                </strong>
-              </div>
-            </div>
-
-            {pendingItems.length > 0 && (
-              <div className="p-3.5 rounded-2xl bg-amber-50 border border-amber-200 text-xs text-amber-950 flex items-start gap-2">
-                <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
-                <div>
-                  <strong>{pendingItems.length} Service(s) Pending Supplier Confirmation:</strong> Listed separately below. Confirmed services are grouped chronologically by actual travel date.
-                </div>
-              </div>
-            )}
-
-            {/* Day-Wise Chronological Confirmed Itinerary */}
-            <div className="space-y-5">
-              {dayGroups.map(grp => (
-                <div key={grp.dayKey} className="space-y-3">
-                  <div className="px-4 py-2 rounded-xl bg-[#0B1F2A] text-white flex items-center justify-between text-xs">
-                    <span className="font-black text-[#00C6A6] uppercase tracking-wider">
-                      {grp.dayNumber !== null ? `DAY ${grp.dayNumber}` : 'UNSCHEDULED DATE'}
-                    </span>
-                    <span className="font-semibold flex items-center gap-1.5">
-                      <Calendar className="w-3.5 h-3.5 text-teal-300" />
-                      {grp.displayDateLabel}
-                    </span>
-                  </div>
-                  <div className="space-y-3">
-                    {grp.items.map((it, idx) => renderServiceDetailCard(it, `D${grp.dayNumber ?? '?'}-${idx + 1}`, false))}
-                  </div>
-                </div>
-              ))}
-            </div>
-
-            {/* Separate Pending Services Section */}
-            {pendingItems.length > 0 && (
-              <div className="space-y-3 pt-4 border-t border-amber-200">
-                <h4 className="text-xs font-black uppercase tracking-wider text-amber-800 flex items-center gap-1.5">
-                  <AlertTriangle className="w-4 h-4" /> Services Pending Supplier Confirmation (Not Yet Confirmed)
-                </h4>
-                <div className="space-y-3">
-                  {pendingItems.map((it, idx) => renderServiceDetailCard(it, `P${idx + 1}`, true))}
-                </div>
-              </div>
-            )}
           </div>
         ) : (
-          /* INDIVIDUAL ACTIVITY VOUCHER VIEW */
-          <div className="space-y-5">
-            {singleHydratedItem ? (
-              renderServiceDetailCard(singleHydratedItem, 'ACTIVITY', !singleHydratedItem.isConfirmedForVoucher)
-            ) : (
-              <div className="space-y-4">
-                <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
-                  <div className="p-3 rounded-2xl bg-teal-50/70 border border-teal-200">
-                    <span className="text-[10px] font-bold uppercase text-teal-700 block">Service Date</span>
-                    <strong className="text-slate-900">{formatReadableDate(voucher.serviceDate)}</strong>
-                  </div>
-                  <div className="p-3 rounded-2xl bg-teal-50/70 border border-teal-200">
-                    <span className="text-[10px] font-bold uppercase text-teal-700 block">Entry / Start Time</span>
-                    <strong className="text-slate-900">{voucher.ticketEntryTime || voucher.startTime || voucher.serviceTime || 'TBD'}</strong>
-                  </div>
-                  <div className="p-3 rounded-2xl bg-slate-50 border border-slate-200">
-                    <span className="text-[10px] font-bold uppercase text-slate-400 block">Passengers</span>
-                    <strong className="text-slate-900">{voucher.passengerBreakdown}</strong>
-                  </div>
-                  <div className="p-3 rounded-2xl bg-slate-50 border border-slate-200">
-                    <span className="text-[10px] font-bold uppercase text-slate-400 block">Confirmation Ref</span>
-                    <strong className="font-mono text-[#008972]">{voucher.supplierConfirmationRef || 'Pending'}</strong>
-                  </div>
-                </div>
-
-                {(voucher.serviceDescription || voucher.activityDescription) && (
-                  <div className="p-4 rounded-2xl bg-slate-50 border border-slate-200 text-xs text-slate-700 leading-relaxed">
-                    <span className="text-[10px] font-black uppercase text-slate-400 block mb-1">Service Description</span>
-                    {voucher.serviceDescription || voucher.activityDescription}
-                  </div>
-                )}
-
-                {(voucher.meetingPoint || voucher.address || verifiedMapsUrl) && (
-                  <div className="p-4 rounded-2xl bg-slate-50 border border-slate-200 text-xs space-y-1.5">
-                    {voucher.meetingPoint && <div><strong>Meeting Point:</strong> {voucher.meetingPoint}</div>}
-                    {voucher.address && <div><strong>Venue Address:</strong> {voucher.address}</div>}
-                    {verifiedMapsUrl && (
-                      <a href={verifiedMapsUrl} target="_blank" rel="noopener noreferrer" className="inline-flex items-center gap-1 text-[#008972] font-bold hover:underline">
-                        <MapPin className="w-3.5 h-3.5" /> Open Verified Google Maps Link <ExternalLink className="w-3 h-3" />
-                      </a>
-                    )}
-                  </div>
-                )}
-              </div>
-            )}
+          <div className="mx-auto w-full max-w-[820px] print:max-w-none">
+            {sheetNode}
           </div>
         )}
+      </div>
+    </div>
+  );
+};
 
-        {/* Operational Support & Footer */}
-        <div className="p-4 rounded-2xl bg-slate-50 border border-slate-200 grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
-          <div className="flex items-start gap-2">
-            <Phone className="w-4 h-4 text-[#008972] shrink-0 mt-0.5" />
-            <div>
-              <div className="text-[10px] font-black uppercase text-slate-400">24/7 Emergency Support</div>
-              <div className="font-bold text-slate-900">{voucher.emergencyContact || companyProfile.phone}</div>
-            </div>
-          </div>
-          <div className="flex items-start gap-2">
-            <ShieldCheck className="w-4 h-4 text-[#008972] shrink-0 mt-0.5" />
-            <div>
-              <div className="text-[10px] font-black uppercase text-slate-400">Lead Traveller &amp; Manifest</div>
-              <div className="font-bold text-slate-900 flex items-center gap-1.5">
-                <Users className="w-3.5 h-3.5 text-slate-500" />
-                {voucher.leadPaxName} ({voucher.totalPax} Guest{voucher.totalPax === 1 ? '' : 's'})
-              </div>
-            </div>
-          </div>
-        </div>
+interface VoucherPreviewModalProps {
+  voucher: BookingVoucher;
+  booking?: Booking | null;
+  isOutdated?: boolean;
+  onClose: () => void;
+  onRegenerate?: () => void;
+}
 
-        {voucher.termsAndConditions && (
-          <p className="text-[11px] text-slate-500 leading-relaxed pt-2 border-t border-slate-100">
-            <strong className="text-slate-700">Terms:</strong> {voucher.termsAndConditions}
-          </p>
-        )}
+/**
+ * Stable, fixed-viewport modal shell for viewing vouchers across all Admin CMS & Portal entry points.
+ * Eliminates flex-center overflow inversion, nested scroll containers, and background scroll chaining.
+ */
+export const VoucherPreviewModal: React.FC<VoucherPreviewModalProps> = ({
+  voucher,
+  booking,
+  isOutdated,
+  onClose,
+  onRegenerate
+}) => {
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+
+  // Lock background page scroll strictly once on mount and restore cleanly on unmount
+  useEffect(() => {
+    const prevBodyOverflow = document.body.style.overflow;
+    const prevHtmlOverflow = document.documentElement.style.overflow;
+    document.body.style.overflow = 'hidden';
+    document.documentElement.style.overflow = 'hidden';
+
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        onCloseRef.current();
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+
+    return () => {
+      document.body.style.overflow = prevBodyOverflow;
+      document.documentElement.style.overflow = prevHtmlOverflow;
+      window.removeEventListener('keydown', handleKeyDown);
+    };
+  }, []);
+
+  return (
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label={`Voucher Preview ${voucher.voucherNumber}`}
+      onClick={e => {
+        if (e.target === e.currentTarget) {
+          onClose();
+        }
+      }}
+      className="fixed inset-0 z-50 bg-slate-950/75 backdrop-blur-xs flex flex-col overflow-hidden p-2 sm:p-4 md:p-6 print:static print:bg-white print:p-0"
+    >
+      <div className="mx-auto w-full max-w-5xl h-full max-h-[calc(100dvh-1rem)] sm:max-h-[calc(100dvh-2rem)] md:max-h-[calc(100dvh-3rem)] flex flex-col min-h-0 print:max-w-none print:max-h-none print:h-auto">
+        <VoucherDocumentView
+          voucher={voucher}
+          booking={booking}
+          isOutdated={isOutdated}
+          onClose={onClose}
+          onRegenerate={onRegenerate}
+          isModal={true}
+        />
       </div>
     </div>
   );

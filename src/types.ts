@@ -8168,8 +8168,8 @@ export interface BookingVoucher {
   serviceName: string;
   serviceDate: string;
   serviceTime: string;
-  supplierName: string;
-  supplierContact: string;
+  supplierName?: string;
+  supplierContact?: string;
   supplierConfirmationRef?: string;
   meetingPoint: string;
   pickupInfo: string;
@@ -8244,6 +8244,11 @@ export interface BookingVoucher {
   serviceDescription?: string;
   serviceNarrative?: string;
   serviceOverview?: string;
+  itineraryDayId?: string;
+  dayId?: string;
+  dayNumber?: number;
+  dayTheme?: string;
+  dayNarrativeOverview?: string;
   ticketDate?: string;
   ticketEntryTime?: string;
   pickupDate?: string;

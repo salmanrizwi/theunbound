@@ -22,7 +22,7 @@ import {
   resolveCanonicalAllocationStatus
 } from '../../services/bookingOperationsSyncService';
 import { resolveAuthoritativeBookingFinancials } from '../../services/bookingManualDiscountEngine';
-import { VoucherDocumentView } from './VoucherDocumentView';
+import { VoucherDocumentView, VoucherPreviewModal } from './VoucherDocumentView';
 import {
   AddServiceItemModal,
   EditServiceItemModal,
@@ -1552,8 +1552,10 @@ export const BookingOperationsEngine: React.FC<BookingOperationsEngineProps> = (
 
               <VoucherDocumentView
                 voucher={latestVoucher}
+                booking={booking}
                 isOutdated={latestVoucher.isOutdated}
                 onRegenerate={() => handleGenerateVoucher(true)}
+                isModal={false}
               />
             </div>
           )}
@@ -2659,20 +2661,16 @@ export const BookingOperationsEngine: React.FC<BookingOperationsEngineProps> = (
 
       {/* MODAL 6: FULL VOUCHER VIEWER MODAL */}
       {isVoucherViewerOpen && selectedVoucherForView && (
-        <div className="fixed inset-0 z-50 bg-slate-900/80 backdrop-blur-sm flex items-center justify-center p-4 overflow-y-auto">
-          <div className="max-w-4xl w-full my-8">
-            <VoucherDocumentView
-              voucher={selectedVoucherForView}
-              booking={booking}
-              isOutdated={selectedVoucherForView.isOutdated}
-              onClose={() => setIsVoucherViewerOpen(false)}
-              onRegenerate={() => {
-                setIsVoucherViewerOpen(false);
-                handleGenerateVoucher(true);
-              }}
-            />
-          </div>
-        </div>
+        <VoucherPreviewModal
+          voucher={selectedVoucherForView}
+          booking={booking}
+          isOutdated={selectedVoucherForView.isOutdated}
+          onClose={() => setIsVoucherViewerOpen(false)}
+          onRegenerate={() => {
+            setIsVoucherViewerOpen(false);
+            handleGenerateVoucher(true);
+          }}
+        />
       )}
 
       {/* MODAL 7: ADD SERVICE ITEM */}

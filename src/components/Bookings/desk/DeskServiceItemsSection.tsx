@@ -53,7 +53,7 @@ import {
 } from '../ServiceItemActionModals';
 import { ConsolidatedSupplierAllocationModal } from '../ConsolidatedSupplierAllocationModal';
 import { BookingOrderModal } from '../BookingOrderModal';
-import { VoucherDocumentView } from '../VoucherDocumentView';
+import { VoucherPreviewModal } from '../VoucherDocumentView';
 import { GlobalConfiguratorRouter } from '../../Configurators/GlobalConfiguratorRouter';
 import {
   CANONICAL_ALLOCATION_STATUSES,
@@ -2359,16 +2359,12 @@ export const DeskServiceItemsSection: React.FC<DeskServiceItemsSectionProps> = (
 
       {/* 3. VOUCHER DOCUMENT PREVIEW MODAL */}
       {selectedVoucherForPreview && (
-        <div className="fixed inset-0 z-50 bg-slate-950/40 backdrop-blur-xs flex items-center justify-center p-4 overflow-y-auto">
-          <div className="bg-white rounded-3xl max-w-4xl w-full p-6 shadow-2xl space-y-4 border border-slate-200 my-8">
-            <VoucherDocumentView
-              voucher={selectedVoucherForPreview}
-              booking={booking}
-              isOutdated={selectedVoucherForPreview.isOutdated}
-              onClose={() => setSelectedVoucherForPreview(null)}
-            />
-          </div>
-        </div>
+        <VoucherPreviewModal
+          voucher={selectedVoucherForPreview}
+          booking={booking}
+          isOutdated={selectedVoucherForPreview.isOutdated}
+          onClose={() => setSelectedVoucherForPreview(null)}
+        />
       )}
 
       {/* 4. INDIVIDUAL SYNCHRONISED SUPPLIER ALLOCATION MODAL */}

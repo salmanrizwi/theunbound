@@ -534,6 +534,10 @@ async function runAudit() {
     destinationName: 'Japan',
     travelStartDate: '2026-11-10',
     travelEndDate: '2026-11-15',
+    dayOverviews: {
+      1: 'Day 1 Toyosu waterfront cultural immersion across four water and garden realms.',
+      3: 'Day 3 Shibuya skyline evening — watch twilight settle over Mount Fuji and Shibuya Crossing.'
+    },
     agencyName: 'Aurora Luxury Travel',
     submittingAgentId: 'uid-agent-1',
     customer: {
@@ -744,9 +748,12 @@ async function runAudit() {
   );
   assert(
     actAudit.fullText.includes('Immersive barefoot digital art museum in Toyosu.') &&
-      actAudit.fullText.includes('Journey across four expansive water and garden realms.') &&
-      actAudit.fullText.includes('Entry window valid 30 mins from ticket slot.'),
-    'Activity Voucher PDF renders Description, Itinerary Narrative, and Operational Overview independently'
+      actAudit.fullText.includes('Day 1 Toyosu waterfront cultural immersion across four water and garden realms.') &&
+      !actAudit.fullText.includes('Operational Overview') &&
+      !actAudit.fullText.includes('Entry window valid 30 mins from ticket slot.') &&
+      !actAudit.fullText.includes('Operating Partner') &&
+      !actAudit.fullText.includes('Service Partner'),
+    'Activity Voucher PDF renders Description and Daywise Narrative & Overview while excluding Operational Overview and Operating Partner'
   );
   assert(
     !actAudit.fullText.includes('34,000') &&
@@ -771,9 +778,12 @@ async function runAudit() {
       compAudit.fullText.includes('Shibuya Sky Sunset Deck') &&
       compAudit.fullText.includes('Nara Deer Park & Todaiji Excursion') &&
       compAudit.fullText.includes('Osaka Castle Cultural Pass') &&
-      compAudit.fullText.includes('Watch twilight settle over Mount Fuji') &&
-      compAudit.fullText.includes('Half-day curated excursion with temple admission.'),
-    'Complete Voucher PDF includes all 5 consolidated services chronologically with populated Description/Narrative/Overview'
+      compAudit.fullText.includes('Day 1 Toyosu waterfront cultural immersion') &&
+      compAudit.fullText.includes('watch twilight settle over Mount Fuji') &&
+      !compAudit.fullText.includes('Operational Overview') &&
+      !compAudit.fullText.includes('Operating Partner') &&
+      !compAudit.fullText.includes('Half-day curated excursion with temple admission.'),
+    'Complete Voucher PDF includes all 5 consolidated services chronologically with Description & Daywise Narrative & Overview while excluding Operational Overview and Operating Partner'
   );
   assert(
     !compAudit.fullText.includes('34,000') &&

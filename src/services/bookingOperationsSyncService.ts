@@ -512,8 +512,14 @@ export function formatRichContentForDisplay(raw?: string | null): string {
     .replace(/&lt;/gi, '<')
     .replace(/&gt;/gi, '>')
     .replace(/&quot;/gi, '"')
-    .replace(/&#39;/gi, "'")
+    .replace(/&#39;|&#x27;|&apos;/gi, "'")
+    .replace(/&rsquo;|&lsquo;/gi, "'")
+    .replace(/&rdquo;|&ldquo;/gi, '"')
+    .replace(/&mdash;/gi, ' — ')
+    .replace(/&ndash;/gi, '–')
+    .replace(/&hellip;/gi, '...')
     .replace(/\r\n/g, '\n')
+    .replace(/[ \t]+\n/g, '\n')
     .replace(/\n{3,}/g, '\n\n')
     .trim();
   return text;
@@ -601,17 +607,44 @@ export function hydrateBookingServiceItem(
     )
   );
 
-  // Resolve authoritative Itinerary Day association (stable dayId / dayNumber / unambiguous date offset)
+  // Resolve authoritative Itinerary Day association strictly by itineraryDayId/dayId FIRST,
+  // then dayNumber, then unambiguous date offset against booking.travelStartDate.
+  const itineraryDaysList: ItineraryDayMetadata[] = Array.isArray(booking?.itineraryDays)
+    ? booking!.itineraryDays
+    : [];
+  const explicitDayIdToken = firstNonEmpty(item.itineraryDayId, item.dayId);
+  const matchedItineraryDayById: ItineraryDayMetadata | undefined = explicitDayIdToken
+    ? itineraryDaysList.find(
+        d =>
+          d.itineraryDayId === explicitDayIdToken ||
+          d.dayId === explicitDayIdToken ||
+          d.id === explicitDayIdToken
+      )
+    : undefined;
+
   const resolvedDayNumber: number | undefined = (() => {
+    if (
+      matchedItineraryDayById &&
+      typeof matchedItineraryDayById.dayNumber === 'number' &&
+      Number.isInteger(matchedItineraryDayById.dayNumber) &&
+      matchedItineraryDayById.dayNumber >= 1
+    ) {
+      return matchedItineraryDayById.dayNumber;
+    }
     if (typeof item.dayNumber === 'number' && Number.isInteger(item.dayNumber) && item.dayNumber >= 1) {
       return item.dayNumber;
     }
-    const idToken = firstNonEmpty(item.dayId, item.itineraryDayId);
-    if (idToken) {
-      const m = idToken.match(/^day[-_]?(\d+)$/i);
+    if (explicitDayIdToken) {
+      const m = explicitDayIdToken.match(/^day[-_]?(\d+)$/i);
       if (m) return Number(m[1]);
     }
     const itemDate = firstNonEmpty(item.serviceDate, item.travelDate);
+    if (itemDate && itineraryDaysList.length > 0) {
+      const dateMatched = itineraryDaysList.filter(d => d.date && d.date.slice(0, 10) === itemDate.slice(0, 10));
+      if (dateMatched.length === 1 && Number.isInteger(dateMatched[0].dayNumber) && dateMatched[0].dayNumber >= 1) {
+        return dateMatched[0].dayNumber;
+      }
+    }
     const startDate = booking?.travelStartDate;
     if (itemDate && startDate) {
       const diff = computeIsoDayOffset(startDate, itemDate);
@@ -622,25 +655,42 @@ export function hydrateBookingServiceItem(
     return undefined;
   })();
 
+  const matchedItineraryDay: ItineraryDayMetadata | undefined =
+    matchedItineraryDayById ||
+    (resolvedDayNumber !== undefined
+      ? itineraryDaysList.find(d => d.dayNumber === resolvedDayNumber)
+      : undefined);
+
   const resolvedDayId: string | undefined =
-    firstNonEmpty(item.dayId, item.itineraryDayId) ||
+    firstNonEmpty(
+      matchedItineraryDay?.itineraryDayId,
+      matchedItineraryDay?.dayId,
+      matchedItineraryDay?.id,
+      item.itineraryDayId,
+      item.dayId
+    ) ||
     (resolvedDayNumber !== undefined ? `day-${resolvedDayNumber}` : undefined);
 
   const resolvedDayTheme: string | undefined =
     firstNonEmpty(
       item.dayTheme,
+      matchedItineraryDay?.theme,
       resolvedDayNumber !== undefined ? booking?.dayThemes?.[resolvedDayNumber] : undefined
     ) || undefined;
 
   // Individual Day-wise Narrative & Overview ONLY.
-  // CRITICAL: NEVER fall back to Journey-level booking.itineraryOverview or booking.bookingNarrative!
-  // If an item holds an un-migrated Journey Narrative copy while booking day maps exist, prefer the day map
-  // (or stay empty when that day's narrative is empty).
+  // CRITICAL:
+  //   1. Match strictly via associated itineraryDayId / dayId -> itineraryDays metadata -> that exact dayNumber map.
+  //   2. NEVER fall back to Journey-level booking.itineraryOverview or booking.bookingNarrative!
+  //   3. NEVER substitute another day's narrative when this day's narrative is genuinely empty.
   const rawJourneyTexts = new Set(
     [booking?.itineraryOverview, booking?.bookingNarrative]
       .filter((s): s is string => typeof s === 'string' && s.trim().length > 0)
       .map(s => formatRichContentForDisplay(s))
   );
+  const itineraryDayMetadataText = matchedItineraryDay
+    ? firstNonEmpty(matchedItineraryDay.narrativeOverview, matchedItineraryDay.overview)
+    : '';
   const bookingDayMapText =
     resolvedDayNumber !== undefined
       ? firstNonEmpty(
@@ -648,6 +698,15 @@ export function hydrateBookingServiceItem(
           booking?.dayDescriptions?.[resolvedDayNumber]
         )
       : '';
+  const authoritativeDayRecordText = firstNonEmpty(itineraryDayMetadataText, bookingDayMapText);
+  const formattedAuthoritativeDayRecordText = authoritativeDayRecordText
+    ? formatRichContentForDisplay(authoritativeDayRecordText)
+    : '';
+  const isAuthoritativeDayJourneyLeak =
+    Boolean(formattedAuthoritativeDayRecordText) &&
+    rawJourneyTexts.has(formattedAuthoritativeDayRecordText) &&
+    !itineraryDayMetadataText;
+
   const explicitDayNarrative = firstNonEmpty(item.dayNarrativeOverview);
   const formattedExplicitDayNarrative = explicitDayNarrative
     ? formatRichContentForDisplay(explicitDayNarrative)
@@ -655,7 +714,7 @@ export function hydrateBookingServiceItem(
   const isExplicitDayJourneyLeak =
     Boolean(formattedExplicitDayNarrative) &&
     rawJourneyTexts.has(formattedExplicitDayNarrative) &&
-    (!bookingDayMapText || formatRichContentForDisplay(bookingDayMapText) !== formattedExplicitDayNarrative);
+    (!formattedAuthoritativeDayRecordText || formattedAuthoritativeDayRecordText !== formattedExplicitDayNarrative);
 
   const legacyItemQuoteNarrative = firstNonEmpty(item.quotationNarrativeOverview);
   const formattedLegacyItemQuoteNarrative = legacyItemQuoteNarrative
@@ -664,11 +723,11 @@ export function hydrateBookingServiceItem(
   const isLegacyJourneyLeak =
     Boolean(formattedLegacyItemQuoteNarrative) &&
     rawJourneyTexts.has(formattedLegacyItemQuoteNarrative) &&
-    (!bookingDayMapText || formatRichContentForDisplay(bookingDayMapText) !== formattedLegacyItemQuoteNarrative);
+    (!formattedAuthoritativeDayRecordText || formattedAuthoritativeDayRecordText !== formattedLegacyItemQuoteNarrative);
 
   const resolvedDayNarrativeOverview = formatRichContentForDisplay(
     (!isExplicitDayJourneyLeak ? explicitDayNarrative : '') ||
-      bookingDayMapText ||
+      (!isAuthoritativeDayJourneyLeak ? authoritativeDayRecordText : '') ||
       (!isLegacyJourneyLeak ? legacyItemQuoteNarrative : '')
   );
   const resolvedQuotationNarrativeOverview = resolvedDayNarrativeOverview;
@@ -1014,6 +1073,110 @@ export function hydrateBookingServiceItem(
     isAccommodationService,
     isConfirmedForVoucher,
     passengerValidationMismatch
+  };
+}
+
+export interface VoucherServiceDisplayContent {
+  description: string;
+  dayNarrativeOverview: string;
+  itineraryDayId?: string;
+  dayNumber?: number;
+  dayTheme?: string;
+}
+
+/**
+ * Single Source of Truth for voucher-facing service narrative fields shared by
+ * Voucher Preview (VoucherDocumentView) and Voucher PDFs (Activity & Complete).
+ *
+ * Included fields:
+ *   1. Description (from authoritative service item / voucher snapshot)
+ *   2. Daywise Narrative & Overview (strictly resolved from the service's itineraryDayId / dayNumber;
+ *      NEVER falls back to overall Journey Narrative & Overview or another day's narrative)
+ *
+ * Explicitly excluded from voucher mapping & rendering:
+ *   - Operational Overview
+ *   - Operating Partner / Service Partner
+ */
+export function resolveVoucherServiceDisplayContent(
+  hydratedItem: HydratedBookingServiceItem | null,
+  booking?: Booking | null,
+  voucherFallback?: {
+    serviceDescription?: string;
+    activityDescription?: string;
+    dayNarrativeOverview?: string;
+    itineraryDayId?: string;
+    dayId?: string;
+    dayNumber?: number;
+    dayTheme?: string;
+  } | null
+): VoucherServiceDisplayContent {
+  if (hydratedItem) {
+    return {
+      description: hydratedItem.resolvedDescription || '',
+      dayNarrativeOverview: hydratedItem.resolvedDayNarrativeOverview || '',
+      itineraryDayId: hydratedItem.resolvedItineraryDayId || hydratedItem.resolvedDayId,
+      dayNumber: hydratedItem.resolvedDayNumber,
+      dayTheme: hydratedItem.resolvedDayTheme
+    };
+  }
+
+  const description = formatRichContentForDisplay(
+    firstNonEmpty(voucherFallback?.serviceDescription, voucherFallback?.activityDescription)
+  );
+
+  const itineraryDaysList: ItineraryDayMetadata[] = Array.isArray(booking?.itineraryDays)
+    ? booking!.itineraryDays
+    : [];
+  const explicitDayId = firstNonEmpty(voucherFallback?.itineraryDayId, voucherFallback?.dayId);
+  const matchedDayById = explicitDayId
+    ? itineraryDaysList.find(
+        d => d.itineraryDayId === explicitDayId || d.dayId === explicitDayId || d.id === explicitDayId
+      )
+    : undefined;
+  const resolvedDayNumber =
+    matchedDayById?.dayNumber ??
+    (typeof voucherFallback?.dayNumber === 'number' && voucherFallback.dayNumber >= 1
+      ? voucherFallback.dayNumber
+      : undefined);
+  const matchedDay =
+    matchedDayById ||
+    (resolvedDayNumber !== undefined
+      ? itineraryDaysList.find(d => d.dayNumber === resolvedDayNumber)
+      : undefined);
+
+  const rawJourneyTexts = new Set(
+    [booking?.itineraryOverview, booking?.bookingNarrative]
+      .filter((s): s is string => typeof s === 'string' && s.trim().length > 0)
+      .map(s => formatRichContentForDisplay(s))
+  );
+
+  const bookingDayText = firstNonEmpty(
+    matchedDay?.narrativeOverview,
+    matchedDay?.overview,
+    resolvedDayNumber !== undefined ? booking?.dayOverviews?.[resolvedDayNumber] : undefined,
+    resolvedDayNumber !== undefined ? booking?.dayDescriptions?.[resolvedDayNumber] : undefined
+  );
+  const fallbackDayText = firstNonEmpty(voucherFallback?.dayNarrativeOverview);
+  const formattedFallback = fallbackDayText ? formatRichContentForDisplay(fallbackDayText) : '';
+  const isFallbackJourneyLeak =
+    Boolean(formattedFallback) &&
+    rawJourneyTexts.has(formattedFallback) &&
+    (!bookingDayText || formatRichContentForDisplay(bookingDayText) !== formattedFallback);
+
+  const dayNarrativeOverview = formatRichContentForDisplay(
+    (!isFallbackJourneyLeak ? fallbackDayText : '') || bookingDayText
+  );
+
+  return {
+    description,
+    dayNarrativeOverview,
+    itineraryDayId: explicitDayId || matchedDay?.itineraryDayId,
+    dayNumber: resolvedDayNumber,
+    dayTheme: firstNonEmpty(
+      voucherFallback?.dayTheme,
+      matchedDay?.theme,
+      resolvedDayNumber !== undefined ? booking?.dayThemes?.[resolvedDayNumber] : undefined
+    ) || undefined
   };
 }
 
