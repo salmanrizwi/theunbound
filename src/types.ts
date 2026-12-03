@@ -2241,7 +2241,9 @@ export interface VehicleMaster {
   type: string; // e.g. 'Executive MPV'
   classification: string; // e.g. 'Executive MPV / Van (4–7 Seats)'
   manufacturer: string; // e.g. 'Toyota'
-  seatingCapacity: number; // e.g. 7
+  seatingCapacity: number; // Authoritative usable passenger capacity (excluding driver) in master_vehicles
+  advertisedSeatingCapacity?: number; // Advertised seat count including driver (e.g. 7, 10, 14)
+  usablePassengerCapacity?: number; // Explicit usable passenger capacity excluding driver (defaults to seatingCapacity)
   luggageCapacity: number; // e.g. 4
   destinationId?: string;
   destinationName?: string;
@@ -2253,6 +2255,89 @@ export interface VehicleMaster {
   notes?: string;
   createdAt?: string;
   updatedAt?: string;
+}
+
+export type FleetConfiguratorCategory = 'Transfers' | 'Private Tours';
+
+export interface FleetAllocationRequestItem {
+  vehicleId: string;
+  quantity: number;
+  assignedPassengers?: number;
+  productId?: string;
+  pricingTierId?: string;
+}
+
+export interface FleetVehicleAllocationItem {
+  vehicleId: string;
+  vehicleNameSnapshot: string;
+  vehicleTypeSnapshot?: string;
+  advertisedSeatingCapacity: number;
+  usablePassengerCapacity: number;
+  luggageCapacity: number;
+  destinationId?: string;
+  hubId?: string;
+  status?: 'ACTIVE' | 'INACTIVE' | 'MAINTENANCE';
+  quantity: number;
+  assignedPassengers: number;
+  productId: string;
+  productNameSnapshot?: string;
+  productCategory: FleetConfiguratorCategory;
+  pricingTierId?: string;
+  pricingUnit?: string;
+  nativeCurrency?: CurrencyCode;
+  unitSellingPrice?: number;
+  lineSellingPrice?: number;
+  fxDetails?: FXRateDetails;
+  pricingConfigVersion?: string | number;
+}
+
+export interface FleetVehiclePricingLine {
+  vehicleId: string;
+  vehicleName: string;
+  vehicleType?: string;
+  advertisedSeatingCapacity: number;
+  usablePassengerCapacity: number;
+  luggageCapacity: number;
+  quantity: number;
+  assignedPassengers: number;
+  productId: string;
+  productName: string;
+  productCategory: FleetConfiguratorCategory;
+  pricingTierId?: string;
+  nativeCurrency: CurrencyCode;
+  currency: CurrencyCode;
+  unitSellingPriceNative: number;
+  lineSellingPriceNative: number;
+  unitSellingPrice: number;
+  lineSellingPrice: number;
+  fxDetails?: FXRateDetails;
+  // Strictly internal/admin-only fields (stripped by sanitizePricingResultForAgent)
+  unitNettCostNative?: number;
+  lineNettCostNative?: number;
+  lineNettCostTarget?: number;
+  markupAmount?: number;
+}
+
+export interface MultiVehicleFleetSnapshot {
+  configurationId: string;
+  configuratorType: 'TRANSFER' | 'PRIVATE_TOUR';
+  productCategoryId: FleetConfiguratorCategory;
+  primaryProductId: string;
+  selectedVehicles: FleetVehicleAllocationItem[];
+  totalVehicles: number;
+  totalPassengers: number;
+  totalFleetCapacity: number;
+  totalLuggageCapacity: number;
+  excessCapacity: number;
+  allocationMode: 'AUTO_RECOMMENDED' | 'MANUAL_OVERRIDE';
+  combinedFinalSellingPrice: number;
+  currency: CurrencyCode;
+  nativeCurrency?: CurrencyCode;
+  fxDetails?: FXRateDetails;
+  pricingConfigVersion?: string | number;
+  destinationId?: string;
+  hubId?: string;
+  capturedAt: string;
 }
 
 export interface YachtMaster {
@@ -2389,6 +2474,9 @@ export interface PricingCalculationRequest {
   ticketTierId?: string;
   tierId?: string;
   ticketTierName?: string;
+  fleetAllocations?: FleetAllocationRequestItem[];
+  fleetCategory?: FleetConfiguratorCategory;
+  strictVehicleTierMatch?: boolean;
 }
 
 export interface PricingCalculationResult {
@@ -2451,6 +2539,9 @@ export interface PricingCalculationResult {
   pricePerPerson: number;
   marginAmount?: number;
   serviceFeeAmount?: number;
+  fleetPricingBreakdown?: FleetVehiclePricingLine[];
+  totalVehiclesAllocated?: number;
+  totalFleetUsableCapacity?: number;
 
   // Native Commercial Calculation (Calculate Native First, Convert Second)
   nativeCurrency?: CurrencyCode;
@@ -2602,6 +2693,9 @@ export interface AgentPricingResponse {
   selectedTicketTierId?: string;
   selectedTicketTierName?: string;
   selectedTicketTierDescription?: string;
+  fleetPricingBreakdown?: Array<Omit<FleetVehiclePricingLine, 'unitNettCostNative' | 'lineNettCostNative' | 'lineNettCostTarget' | 'markupAmount'>>;
+  totalVehiclesAllocated?: number;
+  totalFleetUsableCapacity?: number;
 }
 
 export type QuoteItemSource = 'AI_PLANNER' | 'USER' | 'SYSTEM' | 'PACKAGE';
@@ -2696,6 +2790,8 @@ export interface QuoteItem {
   vehicleNameSnapshot?: string;
   vehicleTypeSnapshot?: string;
   vehicleCapacitySnapshot?: number;
+  fleetAllocations?: FleetVehicleAllocationItem[];
+  fleetSnapshot?: MultiVehicleFleetSnapshot;
   ticketTierId?: string;
   ticketTierName?: string;
   ticketTierDescription?: string;

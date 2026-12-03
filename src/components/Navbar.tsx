@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { 
   Globe2, 
   Search, 
@@ -70,12 +70,38 @@ export const Navbar: React.FC<NavbarProps> = ({
   const db = AppDatabase.getInstance();
   const [cmsMenuItems, setCmsMenuItems] = useState<MenuItemConfig[]>(() => db.getMenuItems());
   const [openDropdownId, setOpenDropdownId] = useState<string | null>(null);
+  const navRef = useRef<HTMLElement | null>(null);
 
   useEffect(() => {
     return db.subscribeToCollections(['menu_items'], () => {
       setCmsMenuItems(db.getMenuItems());
     });
   }, [db]);
+
+  useEffect(() => {
+    if (!isUserMenuOpen && !isMobileNavOpen && !openDropdownId) return;
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setIsUserMenuOpen(false);
+        setIsMobileNavOpen(false);
+        setOpenDropdownId(null);
+      }
+    };
+    const handlePointerDown = (e: MouseEvent | TouchEvent) => {
+      if (navRef.current && !navRef.current.contains(e.target as Node)) {
+        setIsUserMenuOpen(false);
+        setOpenDropdownId(null);
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    document.addEventListener('mousedown', handlePointerDown);
+    document.addEventListener('touchstart', handlePointerDown, { passive: true });
+    return () => {
+      window.removeEventListener('keydown', handleKeyDown);
+      document.removeEventListener('mousedown', handlePointerDown);
+      document.removeEventListener('touchstart', handlePointerDown);
+    };
+  }, [isUserMenuOpen, isMobileNavOpen, openDropdownId]);
 
   const currentActiveDest = selectedDestinationSlug || activeDestination || 'all';
 
@@ -218,7 +244,7 @@ export const Navbar: React.FC<NavbarProps> = ({
   const isB2BAgentOrAdmin = canUserAccessB2BInventory(user).allowed;
 
   return (
-    <header className="sticky top-0 z-40 bg-white border-b border-slate-200 shadow-xs">
+    <header ref={navRef} className="sticky top-0 z-40 bg-white border-b border-slate-200 shadow-xs">
       {/* Top Banner for Operations & SLA Status */}
       <div className="bg-slate-950 text-slate-300 text-xs px-3 sm:px-8 py-1 sm:py-1.5 flex items-center justify-between gap-2">
         <div className="flex items-center space-x-2 sm:space-x-3 shrink-0">
@@ -595,7 +621,10 @@ export const Navbar: React.FC<NavbarProps> = ({
 
             {/* Mobile Menu Toggle */}
             <button
+              type="button"
               onClick={() => setIsMobileNavOpen(!isMobileNavOpen)}
+              aria-label={isMobileNavOpen ? 'Close navigation menu' : 'Open navigation menu'}
+              aria-expanded={isMobileNavOpen}
               className="lg:hidden p-2 text-slate-600 hover:text-slate-900 rounded-lg cursor-pointer"
             >
               {isMobileNavOpen ? <X className="w-6 h-6" /> : <Menu className="w-6 h-6" />}

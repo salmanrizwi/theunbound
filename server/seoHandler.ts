@@ -18,7 +18,12 @@ import {
 } from '../src/services/seoEngine';
 import { EntitySEO, SEOEntityType, SEOAuditItem } from '../src/types/seo';
 
+let cachedServerAuditItems: SEOAuditItem[] | null = null;
+
 export function getAllAuditItemsForServer(): SEOAuditItem[] {
+  if (cachedServerAuditItems) {
+    return cachedServerAuditItems;
+  }
   const items: SEOAuditItem[] = [];
 
   // 1. Homepage
@@ -108,6 +113,7 @@ export function getAllAuditItemsForServer(): SEOAuditItem[] {
     items.push(auditEntitySEO('LEGAL', lp, undefined, DEFAULT_GLOBAL_SEO_DEFAULTS));
   }
 
+  cachedServerAuditItems = items;
   return items;
 }
 

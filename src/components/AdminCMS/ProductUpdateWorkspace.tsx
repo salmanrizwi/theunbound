@@ -942,7 +942,14 @@ export const ProductUpdateWorkspace: React.FC<ProductUpdateWorkspaceProps> = ({
         : formData.configuration,
       adultNetPrice: syncedNet,
       adultNettCost: syncedNet,
-      tieredPricing: isCap ? syncedTiers : (formData.tieredPricing || []),
+      tieredPricing: isCap
+        ? syncedTiers
+        : (formData.tieredPricing || []).filter(t => {
+            const unitLower = String((t as any)?.pricingUnit || '').trim().toLowerCase();
+            if (unitLower === 'per vehicle' || unitLower === 'per yacht' || unitLower === 'per boat') return false;
+            const net = t?.supplierNett ?? t?.nettPrice ?? t?.netCostPerPax;
+            return typeof net === 'number' && Number.isFinite(net) && net > 0;
+          }),
       capacityTiers: isCap ? capacityTiersPayload : undefined,
       mealPricing: (formData as any).mealPricing || formData.restaurantConfig?.mealPricing || [],
       restaurantConfig: {
@@ -1179,6 +1186,14 @@ export const ProductUpdateWorkspace: React.FC<ProductUpdateWorkspaceProps> = ({
             }
           }
         : formData.configuration,
+      tieredPricing: isCap
+        ? (formData.tieredPricing || [])
+        : (formData.tieredPricing || []).filter(t => {
+            const unitLower = String((t as any)?.pricingUnit || '').trim().toLowerCase();
+            if (unitLower === 'per vehicle' || unitLower === 'per yacht' || unitLower === 'per boat') return false;
+            const net = t?.supplierNett ?? t?.nettPrice ?? t?.netCostPerPax;
+            return typeof net === 'number' && Number.isFinite(net) && net > 0;
+          }),
       images: cleanedImages,
       heroImage: canonicalPrimaryUrl,
       imageUrl: canonicalPrimaryUrl,

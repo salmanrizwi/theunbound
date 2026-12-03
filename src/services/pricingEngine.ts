@@ -1,4 +1,4 @@
-import { CurrencyCode, PricingCalculationRequest, PricingCalculationResult, AgentPricingResponse, Product, User, UserRole, HotelRate, B2BPackage, FXRateDetails, TieredPrice, InventoryValidity, InventorySurcharge, AppliedSurchargeDetail, SurchargeOverlapWarning, InventoryValidityEvaluation, SurchargeApplicationBasis, TripRouteHub, Quotation, QuoteItem, CurrencyConversionLineRecord, QuotationCurrencySnapshot, SurchargeMaster, QuotationSurchargeOverride, AppliedPromotionSnapshot, VisaProduct } from '../types';
+import { CurrencyCode, PricingCalculationRequest, PricingCalculationResult, AgentPricingResponse, Product, User, UserRole, HotelRate, B2BPackage, FXRateDetails, TieredPrice, InventoryValidity, InventorySurcharge, AppliedSurchargeDetail, SurchargeOverlapWarning, InventoryValidityEvaluation, SurchargeApplicationBasis, TripRouteHub, Quotation, QuoteItem, CurrencyConversionLineRecord, QuotationCurrencySnapshot, SurchargeMaster, QuotationSurchargeOverride, AppliedPromotionSnapshot, VisaProduct, FleetVehiclePricingLine, FleetConfiguratorCategory } from '../types';
 import { currencyEngine, convertCurrency as engineConvert, formatCurrency as engineFormat, getExchangeRateInfo, BASELINE_USD_RATES } from './currencyEngine';
 import { computeStage1PromotionDiscount } from './promotionEngine';
 import { AppDatabase } from './db';
@@ -12,6 +12,15 @@ import { masterDataCache } from './masterDataCache';
 import { performanceMonitor } from './performanceMonitor';
 import { shouldExcludeHotelItemByNoAccommodation, doesHotelItemBelongToHubOccurrence } from '../utils/hubStayMatching';
 import { getAuthoritativeVisaUnitSellingPrice } from './visaRequirementService';
+import { operationalMasterInventory } from './operationalMasterInventoryService';
+import {
+  normalizeFleetConfiguratorCategory,
+  resolveAuthoritativeVehicleCapacity,
+  resolveVehicleCategoryPricingSource,
+  resolveProductForFleetAllocation,
+  formatFleetSummaryLabel,
+  toFleetAllocationRequestItems
+} from './fleetAllocationEngine';
 import {
   isValidIsoDateString,
   resolveInventoryValidity,
@@ -1593,6 +1602,12 @@ export function calculateProductPrice(
     }
   }
 
+  // Multi-Vehicle Fleet Allocation Pricing — prices each selected vehicle type independently
+  // through the Central Pricing Engine under strict Transfers vs Private Tours category isolation.
+  if (Array.isArray(request.fleetAllocations) && request.fleetAllocations.length > 0) {
+    return calculateMultiVehicleFleetPrice(product, request);
+  }
+
   // Authoritative Validity Evaluation
   const validityCheck = evaluateInventoryValidity(product, explicitServiceDate);
 
@@ -1660,20 +1675,48 @@ export function calculateProductPrice(
     baseChildNet = override.netPrice * 0.5;
   }
 
-  // Check Tiered Pricing if available
-  if (product.tieredPricing && (product.tieredPricing || []).length > 0) {
-    const matchingTier = (product.tieredPricing || []).find(t => totalPax >= t.minPax && totalPax <= t.maxPax);
+  // 2. Capacity-Based Pricing Engine detection (moved ahead of tieredPricing check so
+  // PER_PERSON products like Group Tours never inherit orphaned capacity/vehicle placeholders)
+  const isCapacity = isCapacityBasedProduct(product);
+
+  // Check Tiered Pricing if available (only for valid, active tiers with positive nett prices;
+  // capacity-only "Per Vehicle" / "Per Yacht" placeholders are ignored on PER_PERSON products)
+  if (!isCapacity && product.tieredPricing && (product.tieredPricing || []).length > 0) {
+    const eligiblePerPersonTiers = (product.tieredPricing || []).filter(t => {
+      if (!t || t.status === 'INACTIVE') return false;
+      const unitLower = String((t as any).pricingUnit || '').trim().toLowerCase();
+      if (unitLower === 'per vehicle' || unitLower === 'per yacht' || unitLower === 'per boat' || unitLower === 'per_vehicle') {
+        return false;
+      }
+      const tierCatLower = String((t as any).productCategory || '').trim().toLowerCase();
+      const prodCatLower = String(product.category || '').trim().toLowerCase();
+      if (
+        tierCatLower &&
+        prodCatLower &&
+        tierCatLower !== prodCatLower &&
+        (tierCatLower === 'private tours' || tierCatLower === 'transfers' || tierCatLower === 'private yacht')
+      ) {
+        return false;
+      }
+      const rawCandidateNet = t.supplierNett ?? t.nettPrice ?? t.netCostPerPax;
+      return typeof rawCandidateNet === 'number' && Number.isFinite(rawCandidateNet) && rawCandidateNet > 0;
+    });
+
+    const matchingTier = eligiblePerPersonTiers.find(t => totalPax >= t.minPax && totalPax <= t.maxPax);
     if (matchingTier) {
-      baseAdultNet = matchingTier.supplierNett ?? matchingTier.nettPrice ?? matchingTier.netCostPerPax;
-      baseChildNet = baseAdultNet * 0.5;
-      if ((matchingTier as any).currency) {
-        nativeCurrency = currencyEngine.normalizeCurrencyCode((matchingTier as any).currency, nativeCurrency);
+      const resolvedTierNet = Number(matchingTier.supplierNett ?? matchingTier.nettPrice ?? matchingTier.netCostPerPax);
+      if (Number.isFinite(resolvedTierNet) && resolvedTierNet > 0) {
+        baseAdultNet = resolvedTierNet;
+        baseChildNet =
+          (matchingTier as any).childNetPrice !== undefined && Number.isFinite(Number((matchingTier as any).childNetPrice))
+            ? Number((matchingTier as any).childNetPrice)
+            : baseAdultNet * 0.5;
+        if ((matchingTier as any).currency) {
+          nativeCurrency = currencyEngine.normalizeCurrencyCode((matchingTier as any).currency, nativeCurrency);
+        }
       }
     }
   }
-
-  // 2. Capacity-Based Pricing Engine for Private Tours, Transfers & Transport
-  const isCapacity = isCapacityBasedProduct(product);
   const isFixedStayHotel = product.accommodationType === 'manual' || 
                           product.isManualHotel || 
                           product.sku?.startsWith('MAN-HTL-') ||
@@ -1727,10 +1770,45 @@ export function calculateProductPrice(
     // Check Product-Specific Capacity Rules (tieredPricing) FIRST
     const activeTiers = (product.tieredPricing || []).filter(t => t.status !== 'INACTIVE');
     const sortedTiers = [...activeTiers].sort((a, b) => a.minPax - b.minPax);
+    const targetVehicleId = (request as any).vehicleId || (request as any).fleetId;
 
-    if (sortedTiers.length > 0) {
+    if (request.strictVehicleTierMatch && targetVehicleId) {
+      const strictCategory =
+        request.fleetCategory ||
+        normalizeFleetConfiguratorCategory(product.category) ||
+        'Transfers';
+      const masterVeh = operationalMasterInventory.getVehicleById(targetVehicleId);
+      if (!masterVeh) {
+        throw new Error(
+          `Vehicle ID "${targetVehicleId}" not found in Authoritative Operational Master Inventory.`
+        );
+      }
+      if (masterVeh.status !== 'ACTIVE') {
+        throw new Error(
+          `Vehicle "${masterVeh.name}" (${masterVeh.id}) is currently ${masterVeh.status} and cannot be priced.`
+        );
+      }
+      const pricingMatch = resolveVehicleCategoryPricingSource(
+        masterVeh,
+        product,
+        strictCategory,
+        {
+          quantity,
+          assignedPassengers: totalOccupiedSeats
+        }
+      );
+      if (!pricingMatch.hasCategoryPricing) {
+        throw new Error(
+          pricingMatch.missingPricingReason ||
+            `No ${strictCategory} pricing configured for ${masterVeh.name} on "${product.name}".`
+        );
+      }
+      matchingTierFound = pricingMatch.matchedTier;
+      nativeCurrency = pricingMatch.nativeCurrency;
+      vehiclesAllocated = quantity;
+      rawTotalNetCostInNative = pricingMatch.unitNettNative * quantity;
+    } else if (sortedTiers.length > 0) {
       // Find matching passenger tier in product-specific capacity rules (prefer vehicleId match if provided)
-      const targetVehicleId = (request as any).vehicleId || (request as any).fleetId;
       if (targetVehicleId) {
         matchingTierFound = sortedTiers.find(t => 
           (t.fleetId === targetVehicleId || (t as any).vehicleId === targetVehicleId) && 
@@ -2526,6 +2604,294 @@ export function buildPackageCalculationDiagnostics(
   }
 
   return diagnostics;
+}
+
+/**
+/**
+ * Multi-Vehicle Fleet Central Pricing Calculator
+ * Independently prices each selected vehicle type under strict category isolation
+ * (Transfers vs Private Tours), respecting Authoritative Operational Master Inventory
+ * capacity, native currency, FX rules, and exclusive Product vs Agent margin governance.
+ */
+export function calculateMultiVehicleFleetPrice(
+  primaryProduct: Product,
+  request: PricingCalculationRequest
+): PricingCalculationResult {
+  const allocations = (request.fleetAllocations || []).filter(
+    a => a && a.vehicleId && Number(a.quantity) > 0
+  );
+  if (allocations.length === 0) {
+    throw new Error('At least one active vehicle allocation is required for multi-vehicle fleet pricing.');
+  }
+
+  const requiredCategory: FleetConfiguratorCategory | null =
+    request.fleetCategory || normalizeFleetConfiguratorCategory(primaryProduct.category);
+  if (!requiredCategory) {
+    throw new Error(
+      `Product "${primaryProduct.name}" (${primaryProduct.category}) is not a valid Transfer or Private Tour fleet product.`
+    );
+  }
+
+  const primaryCat = normalizeFleetConfiguratorCategory(primaryProduct.category);
+  if (primaryCat !== requiredCategory) {
+    throw new Error(
+      `Strict category isolation violation: expected "${requiredCategory}" pricing but received "${primaryProduct.category}" product "${primaryProduct.name}".`
+    );
+  }
+
+  const targetCurrency = currencyEngine.normalizeCurrencyCode(request.targetCurrency || 'USD', 'USD');
+  const adults = Math.max(0, Number(request.adults) || 0);
+  const children = Math.max(0, Number(request.children) || 0);
+  const infants = Math.max(0, Number(request.infants) || 0);
+  const totalPax = Math.max(1, adults + children + infants);
+
+  const lineBreakdown: FleetVehiclePricingLine[] = [];
+  const lineResults: PricingCalculationResult[] = [];
+  let totalVehiclesAllocated = 0;
+  let totalFleetUsableCapacity = 0;
+  let allFxValid = true;
+  let fxErrorMsg: string | undefined;
+
+  allocations.forEach((alloc, idx) => {
+    const qty = Math.max(1, Math.floor(Number(alloc.quantity) || 1));
+    const masterVeh = operationalMasterInventory.getVehicleById(alloc.vehicleId);
+    if (!masterVeh) {
+      throw new Error(
+        `Vehicle ID "${alloc.vehicleId}" does not exist in Authoritative Operational Master Inventory.`
+      );
+    }
+    if (masterVeh.status !== 'ACTIVE') {
+      throw new Error(
+        `Vehicle "${masterVeh.name}" (${masterVeh.id}) is currently ${masterVeh.status} and cannot be priced.`
+      );
+    }
+
+    const cap = resolveAuthoritativeVehicleCapacity(masterVeh);
+    const lineProduct = resolveProductForFleetAllocation(alloc.productId, primaryProduct);
+    const lineProductCat = normalizeFleetConfiguratorCategory(lineProduct.category);
+    if (lineProductCat !== requiredCategory) {
+      throw new Error(
+        `Strict category isolation violation: vehicle "${masterVeh.name}" attempted to use "${lineProduct.category}" product "${lineProduct.name}" inside a "${requiredCategory}" configuration.`
+      );
+    }
+
+    const assignedPax =
+      typeof alloc.assignedPassengers === 'number' && alloc.assignedPassengers >= 0
+        ? Math.floor(alloc.assignedPassengers)
+        : Math.min(totalPax, cap.usablePassengerCapacity * qty);
+
+    const lineCalc = calculateProductPrice(lineProduct, {
+      ...request,
+      fleetAllocations: undefined,
+      fleetCategory: requiredCategory,
+      vehicleId: masterVeh.id,
+      fleetId: masterVeh.id,
+      quantity: qty,
+      strictVehicleTierMatch: true,
+      adults: Math.max(1, assignedPax),
+      children: 0,
+      infants: 0,
+      // Apply booking-level addons / upsells once on the first vehicle line so they are never duplicated
+      selectedAddonIds: idx === 0 ? request.selectedAddonIds : [],
+      selectedUpsellIds: idx === 0 ? request.selectedUpsellIds : []
+    });
+
+    if (lineCalc.fxDetails && lineCalc.fxDetails.isValid === false) {
+      allFxValid = false;
+      fxErrorMsg = lineCalc.fxDetails.validationError || 'Missing FX exchange rate for fleet vehicle.';
+    }
+
+    const lineAddonSelling = idx === 0 ? (lineCalc.addonsSubtotalSelling || 0) : 0;
+    const lineVehicleSellingTarget = roundCurrencyAmount(
+      Math.max(0, (lineCalc.finalTotalSellingPrice || 0) - lineAddonSelling),
+      targetCurrency
+    );
+    const unitVehicleSellingTarget = roundCurrencyAmount(
+      lineVehicleSellingTarget / qty,
+      targetCurrency
+    );
+
+    const lineNativeCurrency = (lineCalc.nativeCurrency || lineProduct.currency || targetCurrency) as CurrencyCode;
+    const lineNativeFinal = Number(lineCalc.nativeFinalSellingPrice ?? lineVehicleSellingTarget);
+    const unitNativeSelling = roundCurrencyAmount(lineNativeFinal / qty, lineNativeCurrency);
+    const lineNativeNett = Number(lineCalc.nativeTotalNetCost ?? 0);
+    const unitNativeNett = qty > 0 ? lineNativeNett / qty : 0;
+
+    lineResults.push(lineCalc);
+    totalVehiclesAllocated += qty;
+    totalFleetUsableCapacity += qty * cap.usablePassengerCapacity;
+
+    lineBreakdown.push({
+      vehicleId: masterVeh.id,
+      vehicleName: masterVeh.name,
+      vehicleType: masterVeh.type || masterVeh.classification,
+      advertisedSeatingCapacity: cap.advertisedSeatingCapacity,
+      usablePassengerCapacity: cap.usablePassengerCapacity,
+      luggageCapacity: cap.luggageCapacity,
+      quantity: qty,
+      assignedPassengers: assignedPax,
+      productId: lineProduct.id,
+      productName: lineProduct.name,
+      productCategory: requiredCategory,
+      pricingTierId: alloc.pricingTierId,
+      nativeCurrency: lineNativeCurrency,
+      currency: targetCurrency,
+      unitSellingPriceNative: unitNativeSelling,
+      lineSellingPriceNative: roundCurrencyAmount(lineNativeFinal, lineNativeCurrency),
+      unitSellingPrice: unitVehicleSellingTarget,
+      lineSellingPrice: lineVehicleSellingTarget,
+      fxDetails: lineCalc.fxDetails,
+      unitNettCostNative: unitNativeNett,
+      lineNettCostNative: lineNativeNett,
+      lineNettCostTarget: lineCalc.totalNetCost,
+      markupAmount: lineCalc.markupAmount
+    });
+  });
+
+  const primaryLine = lineResults[0];
+  const sumField = (fn: (r: PricingCalculationResult) => number) =>
+    roundCurrencyAmount(lineResults.reduce((acc, r) => acc + (fn(r) || 0), 0), targetCurrency);
+
+  const totalNetCost = sumField(r => r.totalNetCost);
+  const addonsSubtotalNet = sumField(r => r.addonsSubtotalNet);
+  const addonsSubtotalSelling = sumField(r => r.addonsSubtotalSelling);
+  const markupAmount = sumField(r => r.markupAmount);
+  const grossBeforeTax = sumField(r => r.grossBeforeTax);
+  const taxAmount = sumField(r => r.taxAmount);
+  const serviceFee = sumField(r => r.serviceFee);
+  const discountAmount = sumField(r => r.discountAmount);
+  const commissionAmount = sumField(r => r.commissionAmount);
+  const surchargeTotal = sumField(r => r.surchargeTotal || 0);
+  const baseSellingPriceBeforeSurcharges = sumField(
+    r => r.baseSellingPriceBeforeSurcharges ?? r.finalTotalSellingPrice
+  );
+  const finalTotalSellingPrice = allFxValid
+    ? sumField(r => r.finalTotalSellingPrice)
+    : 0;
+  const pricePerPerson =
+    totalPax > 0 ? roundCurrencyAmount(finalTotalSellingPrice / totalPax, targetCurrency) : finalTotalSellingPrice;
+  const dmcMarginAmount = roundCurrencyAmount(markupAmount + serviceFee - discountAmount, targetCurrency);
+  const dmcMarginPercent = totalNetCost > 0 ? (dmcMarginAmount / totalNetCost) * 100 : 0;
+
+  const uniqueNativeCurrencies = Array.from(new Set(lineBreakdown.map(l => l.nativeCurrency)));
+  const sharedNativeCurrency =
+    uniqueNativeCurrencies.length === 1 ? uniqueNativeCurrencies[0] : primaryLine.nativeCurrency;
+  const sumNativeField = (fn: (r: PricingCalculationResult) => number) =>
+    uniqueNativeCurrencies.length === 1 && sharedNativeCurrency
+      ? roundCurrencyAmount(lineResults.reduce((acc, r) => acc + (fn(r) || 0), 0), sharedNativeCurrency)
+      : undefined;
+
+  const capacityExceeded = totalPax > totalFleetUsableCapacity;
+  const fleetLabel = formatFleetSummaryLabel(lineBreakdown);
+  const combinedSurcharges = lineResults.flatMap(r => r.appliedSurcharges || []);
+
+  return {
+    ...primaryLine,
+    productId: primaryProduct.id,
+    productName: primaryProduct.name,
+    pax: {
+      adults,
+      children,
+      infants,
+      totalPax
+    },
+    currency: targetCurrency,
+    adultsSubtotalNet: roundCurrencyAmount(totalNetCost - addonsSubtotalNet, targetCurrency),
+    childrenSubtotalNet: 0,
+    infantsSubtotalNet: 0,
+    addonsSubtotalNet,
+    totalNetCost,
+    b2bWholesaleNetToAgent: finalTotalSellingPrice,
+    markupAmount,
+    grossBeforeTax,
+    taxAmount,
+    serviceFee,
+    discountAmount,
+    commissionAmount,
+    adultsSubtotalSelling: roundCurrencyAmount(finalTotalSellingPrice - addonsSubtotalSelling, targetCurrency),
+    childrenSubtotalSelling: 0,
+    infantsSubtotalSelling: 0,
+    addonsSubtotalSelling,
+    adultPricePerPax: pricePerPerson,
+    childPricePerPax: children > 0 ? pricePerPerson : 0,
+    price: finalTotalSellingPrice,
+    finalTotalSellingPrice,
+    totalSellingPrice: finalTotalSellingPrice,
+    sellingPriceFinal: finalTotalSellingPrice,
+    pricePerPerson,
+    marginAmount: markupAmount,
+    serviceFeeAmount: serviceFee,
+    dmcMarginAmount,
+    dmcMarginPercent,
+    isCapacityBased: true,
+    pricingMethod: 'capacity_based',
+    fleetPricingBreakdown: lineBreakdown,
+    totalVehiclesAllocated,
+    totalFleetUsableCapacity,
+    vehicleDetails: {
+      vehicleName: fleetLabel,
+      vehicleModel: fleetLabel,
+      vehicleType:
+        lineBreakdown.length > 1
+          ? `Mixed Fleet (${lineBreakdown.length} Types)`
+          : lineBreakdown[0].vehicleType || 'Executive Vehicle',
+      maxSeats: totalFleetUsableCapacity,
+      occupiedSeats: totalPax,
+      vehiclesAllocated: totalVehiclesAllocated,
+      vehiclesRequired: totalVehiclesAllocated,
+      unitVehicleNetCost:
+        totalVehiclesAllocated > 0
+          ? roundCurrencyAmount(totalNetCost / totalVehiclesAllocated, targetCurrency)
+          : totalNetCost,
+      totalVehicleNetCost: totalNetCost,
+      perPersonNetCost:
+        totalPax > 0 ? roundCurrencyAmount(totalNetCost / totalPax, targetCurrency) : totalNetCost,
+      capacityExceeded,
+      capacityErrorMessage: capacityExceeded
+        ? `Passenger count (${totalPax}) exceeds selected fleet usable capacity (${totalFleetUsableCapacity}).`
+        : undefined,
+      seatBreakdown: {
+        adultSeats: adults,
+        childSeats: children,
+        infantSeats: infants,
+        totalSeats: totalPax
+      },
+      allowMultipleVehicles: true
+    } as any,
+    nativeCurrency: sharedNativeCurrency,
+    nativeTotalNetCost: sumNativeField(r => r.nativeTotalNetCost || 0),
+    nativeGrossBeforeTax: sumNativeField(r => r.nativeGrossBeforeTax || 0),
+    nativeMarkupAmount: sumNativeField(r => r.nativeMarkupAmount || 0),
+    nativeTaxAmount: sumNativeField(r => r.nativeTaxAmount || 0),
+    nativeFinalSellingPrice: sumNativeField(r => r.nativeFinalSellingPrice || 0),
+    nativePricePerPerson:
+      uniqueNativeCurrencies.length === 1 && sharedNativeCurrency && totalPax > 0
+        ? roundCurrencyAmount(
+            (sumNativeField(r => r.nativeFinalSellingPrice || 0) || 0) / totalPax,
+            sharedNativeCurrency
+          )
+        : undefined,
+    fxDetails: allFxValid
+      ? primaryLine.fxDetails
+      : {
+          ...(primaryLine.fxDetails || {
+            nativeCurrency: sharedNativeCurrency || targetCurrency,
+            targetCurrency,
+            xeLiveRate: 0,
+            manualAdjustment: 0,
+            effectiveRate: 0,
+            isApplied: false,
+            isConverted: false,
+            rateTimestamp: new Date().toISOString(),
+            provider: 'CurrencyEngine'
+          }),
+          isValid: false,
+          validationError: fxErrorMsg
+        },
+    appliedSurcharges: combinedSurcharges,
+    surchargeTotal,
+    baseSellingPriceBeforeSurcharges
+  };
 }
 
 /**
@@ -4767,6 +5133,12 @@ export function calculateQuoteInternalBreakdown(
         (item as any).fleetId ??
         (item as any).configuration_snapshot?.vehicleId ??
         (item as any).selected_options?.vehicleId;
+      const itemFleetAllocations = toFleetAllocationRequestItems(
+        (item as any).fleetAllocations ??
+          (item as any).fleetSnapshot?.selectedVehicles ??
+          (item as any).configuration_snapshot?.fleetAllocations ??
+          (item as any).configuration_snapshot?.fleetSnapshot?.selectedVehicles
+      );
 
       const calc = hasValidExistingCalc
         ? {
@@ -4805,6 +5177,7 @@ export function calculateQuoteInternalBreakdown(
             serviceDurationHours: itemDurationHours,
             meal: itemMeal,
             vehicleId: itemVehicleId,
+            ...(itemFleetAllocations ? { fleetAllocations: itemFleetAllocations } : {}),
             targetCurrency,
             selectedAddonIds: item.selectedAddonIds || itemUpsellIds,
             selectedUpsellIds: itemUpsellIds,
@@ -5496,7 +5869,12 @@ function buildQuoteBreakdownCacheKey(args: {
       it.meal ?? it.configuration_snapshot?.meal ?? it.configuration_snapshot?.selectedMeal ?? '',
       it.quantity ?? it.configuration_snapshot?.quantity ?? '',
       it.tripType ?? it.configuration_snapshot?.tripType ?? '',
-      it.vehicleId ?? it.fleetId ?? it.configuration_snapshot?.vehicleId ?? ''
+      it.vehicleId ?? it.fleetId ?? it.configuration_snapshot?.vehicleId ?? '',
+      Array.isArray(it.fleetAllocations || it.configuration_snapshot?.fleetAllocations)
+        ? (it.fleetAllocations || it.configuration_snapshot?.fleetAllocations)
+            .map((fa: any) => `${fa.vehicleId}x${fa.quantity}@${fa.assignedPassengers ?? ''}`)
+            .join(',')
+        : ''
     ].join(':');
   }).join('|');
 
@@ -6145,6 +6523,12 @@ export function calculateQuoteTotal(
         (it as any).fleetId ??
         (it as any).configuration_snapshot?.vehicleId ??
         (it as any).selected_options?.vehicleId;
+      const itemFleetAllocations = toFleetAllocationRequestItems(
+        (it as any).fleetAllocations ??
+          (it as any).fleetSnapshot?.selectedVehicles ??
+          (it as any).configuration_snapshot?.fleetAllocations ??
+          (it as any).configuration_snapshot?.fleetSnapshot?.selectedVehicles
+      );
 
       const freshCalc = calculateProductPrice(enrichedProduct, {
         productId: enrichedProduct.id,
@@ -6166,6 +6550,7 @@ export function calculateQuoteTotal(
         serviceDurationHours: itemDurationHours,
         meal: itemMeal,
         vehicleId: itemVehicleId,
+        ...(itemFleetAllocations ? { fleetAllocations: itemFleetAllocations } : {}),
         targetCurrency: effectiveCurrency,
         selectedAddonIds: it.selectedAddonIds || itemUpsellIds,
         selectedUpsellIds: itemUpsellIds,

@@ -1395,7 +1395,7 @@ export const MarginCommissionGovernanceView: React.FC<MarginCommissionGovernance
               {/* Preview Affected Products */}
               <div>
                 <h4 className="font-bold text-slate-800 mb-2">Affected Products Preview ({selectedRowsList.length})</h4>
-                <div className="max-h-56 overflow-y-auto border border-slate-200 rounded-xl">
+                <div className="max-h-56 overflow-y-auto overflow-x-auto border border-slate-200 rounded-xl">
                   <table className="w-full text-left text-[11px]">
                     <thead className="bg-slate-50 border-b border-slate-200 text-slate-600 font-semibold uppercase text-[10px]">
                       <tr>

@@ -19,7 +19,7 @@ import {
   Promotion,
   User
 } from '../types';
-import { convertCurrency } from './pricingEngine';
+import { convertCurrency } from './currencyEngine';
 import {
   normalizePromotionCode,
   resolveEffectivePromotionStatus

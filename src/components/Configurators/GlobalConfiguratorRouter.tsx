@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { Suspense } from 'react';
 import { Product, QuoteItem, Hotel } from '../../types';
 import { 
   getConfiguratorForProduct,
@@ -7,19 +7,29 @@ import {
 } from '../../services/configuratorRegistry';
 import { AlertCircle } from 'lucide-react';
 import { inventoryVisibilityService } from '../../services/inventoryVisibilityService';
+import { lazyWithRetry } from '../../utils/lazyWithRetry';
+import { InlineBrandedModuleLoader } from '../common/BrandedLoader';
 
-// The 11 Dedicated Configurators
-import { PrivateTourConfigurator } from './PrivateTourConfigurator';
-import { GroupTourConfigurator } from './GroupTourConfigurator';
-import { TransferConfigurator } from './TransferConfigurator';
-import { TicketConfigurator } from './TicketConfigurator';
-import { PrivateYachtConfigurator } from './PrivateYachtConfigurator';
-import { FerryConfigurator } from './FerryConfigurator';
-import { GuideConfigurator } from './GuideConfigurator';
-import { HotelConfigurator } from './HotelConfigurator';
-import { VisaServiceAndFacilitationConfigurator } from './VisaServiceAndFacilitationConfigurator';
-import { RailJourneyModal } from '../RailJourneyModal';
-import { RestaurantConfigurator } from './RestaurantConfigurator';
+// The 11 Dedicated Configurators — code-split on demand so catalogs, search, cart & quote builder stay fast
+const PrivateTourConfigurator = lazyWithRetry(() => import('./PrivateTourConfigurator').then(m => ({ default: m.PrivateTourConfigurator })));
+const GroupTourConfigurator = lazyWithRetry(() => import('./GroupTourConfigurator').then(m => ({ default: m.GroupTourConfigurator })));
+const TransferConfigurator = lazyWithRetry(() => import('./TransferConfigurator').then(m => ({ default: m.TransferConfigurator })));
+const TicketConfigurator = lazyWithRetry(() => import('./TicketConfigurator').then(m => ({ default: m.TicketConfigurator })));
+const PrivateYachtConfigurator = lazyWithRetry(() => import('./PrivateYachtConfigurator').then(m => ({ default: m.PrivateYachtConfigurator })));
+const FerryConfigurator = lazyWithRetry(() => import('./FerryConfigurator').then(m => ({ default: m.FerryConfigurator })));
+const GuideConfigurator = lazyWithRetry(() => import('./GuideConfigurator').then(m => ({ default: m.GuideConfigurator })));
+const HotelConfigurator = lazyWithRetry(() => import('./HotelConfigurator').then(m => ({ default: m.HotelConfigurator })));
+const VisaServiceAndFacilitationConfigurator = lazyWithRetry(() => import('./VisaServiceAndFacilitationConfigurator').then(m => ({ default: m.VisaServiceAndFacilitationConfigurator })));
+const RailJourneyModal = lazyWithRetry(() => import('../RailJourneyModal').then(m => ({ default: m.RailJourneyModal })));
+const RestaurantConfigurator = lazyWithRetry(() => import('./RestaurantConfigurator').then(m => ({ default: m.RestaurantConfigurator })));
+
+const ConfiguratorSuspenseFallback: React.FC = () => (
+  <div className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-4">
+    <div className="bg-white rounded-3xl px-8 py-6 shadow-2xl border border-slate-200">
+      <InlineBrandedModuleLoader label="Loading Configurator..." />
+    </div>
+  </div>
+);
 
 export interface GlobalConfiguratorRouterProps {
   isOpen: boolean;
@@ -147,246 +157,254 @@ export const GlobalConfiguratorRouter: React.FC<GlobalConfiguratorRouterProps> =
     if (onSuccess) onSuccess(configuredItem, details);
   };
 
-  switch (resolved.categoryEnum) {
-    // 01 — Private Tours
-    case 'PRIVATE_TOURS':
-      return (
-        <PrivateTourConfigurator
-          isOpen={true}
-          itemOrProduct={itemOrProduct}
-          portalOrigin={portalOrigin}
-          existingQuoteItemId={existingQuoteItemId}
-          initialTravelDate={initialTravelDate}
-          initialAdults={initialAdults}
-          initialChildren={initialChildren}
-          initialInfants={initialInfants}
-          initialServiceTime={initialServiceTime}
-          initialNotes={initialNotes}
-          onClose={onClose}
-          onSuccess={handleSuccess}
-        />
-      );
+  const renderConfigurator = (): React.ReactNode => {
+    switch (resolved.categoryEnum) {
+      // 01 — Private Tours
+      case 'PRIVATE_TOURS':
+        return (
+          <PrivateTourConfigurator
+            isOpen={true}
+            itemOrProduct={itemOrProduct}
+            portalOrigin={portalOrigin}
+            existingQuoteItemId={existingQuoteItemId}
+            initialTravelDate={initialTravelDate}
+            initialAdults={initialAdults}
+            initialChildren={initialChildren}
+            initialInfants={initialInfants}
+            initialServiceTime={initialServiceTime}
+            initialNotes={initialNotes}
+            onClose={onClose}
+            onSuccess={handleSuccess}
+          />
+        );
 
-    // 02 — Group Tours
-    case 'GROUP_TOURS':
-      return (
-        <GroupTourConfigurator
-          isOpen={true}
-          itemOrProduct={itemOrProduct}
-          portalOrigin={portalOrigin}
-          existingQuoteItemId={existingQuoteItemId}
-          initialTravelDate={initialTravelDate}
-          initialAdults={initialAdults}
-          initialChildren={initialChildren}
-          initialInfants={initialInfants}
-          initialServiceTime={initialServiceTime}
-          initialNotes={initialNotes}
-          onClose={onClose}
-          onSuccess={handleSuccess}
-        />
-      );
+      // 02 — Group Tours
+      case 'GROUP_TOURS':
+        return (
+          <GroupTourConfigurator
+            isOpen={true}
+            itemOrProduct={itemOrProduct}
+            portalOrigin={portalOrigin}
+            existingQuoteItemId={existingQuoteItemId}
+            initialTravelDate={initialTravelDate}
+            initialAdults={initialAdults}
+            initialChildren={initialChildren}
+            initialInfants={initialInfants}
+            initialServiceTime={initialServiceTime}
+            initialNotes={initialNotes}
+            onClose={onClose}
+            onSuccess={handleSuccess}
+          />
+        );
 
-    // 03 — Transfers
-    case 'TRANSFERS':
-      return (
-        <TransferConfigurator
-          isOpen={true}
-          itemOrProduct={itemOrProduct}
-          portalOrigin={portalOrigin}
-          existingQuoteItemId={existingQuoteItemId}
-          initialTravelDate={initialTravelDate}
-          initialAdults={initialAdults}
-          initialChildren={initialChildren}
-          initialInfants={initialInfants}
-          initialServiceTime={initialServiceTime}
-          initialNotes={initialNotes}
-          onClose={onClose}
-          onSuccess={handleSuccess}
-        />
-      );
+      // 03 — Transfers
+      case 'TRANSFERS':
+        return (
+          <TransferConfigurator
+            isOpen={true}
+            itemOrProduct={itemOrProduct}
+            portalOrigin={portalOrigin}
+            existingQuoteItemId={existingQuoteItemId}
+            initialTravelDate={initialTravelDate}
+            initialAdults={initialAdults}
+            initialChildren={initialChildren}
+            initialInfants={initialInfants}
+            initialServiceTime={initialServiceTime}
+            initialNotes={initialNotes}
+            onClose={onClose}
+            onSuccess={handleSuccess}
+          />
+        );
 
-    // 04 — Tickets
-    case 'TICKETS':
-      return (
-        <TicketConfigurator
-          isOpen={true}
-          itemOrProduct={itemOrProduct}
-          portalOrigin={portalOrigin}
-          existingQuoteItemId={existingQuoteItemId}
-          initialTravelDate={initialTravelDate}
-          initialAdults={initialAdults}
-          initialChildren={initialChildren}
-          initialInfants={initialInfants}
-          initialServiceTime={initialServiceTime}
-          initialNotes={initialNotes}
-          onClose={onClose}
-          onSuccess={handleSuccess}
-        />
-      );
+      // 04 — Tickets
+      case 'TICKETS':
+        return (
+          <TicketConfigurator
+            isOpen={true}
+            itemOrProduct={itemOrProduct}
+            portalOrigin={portalOrigin}
+            existingQuoteItemId={existingQuoteItemId}
+            initialTravelDate={initialTravelDate}
+            initialAdults={initialAdults}
+            initialChildren={initialChildren}
+            initialInfants={initialInfants}
+            initialServiceTime={initialServiceTime}
+            initialNotes={initialNotes}
+            onClose={onClose}
+            onSuccess={handleSuccess}
+          />
+        );
 
-    // 05 — Private Yacht
-    case 'PRIVATE_YACHT':
-      return (
-        <PrivateYachtConfigurator
-          isOpen={true}
-          itemOrProduct={itemOrProduct}
-          portalOrigin={portalOrigin}
-          existingQuoteItemId={existingQuoteItemId}
-          initialTravelDate={initialTravelDate}
-          initialAdults={initialAdults}
-          initialChildren={initialChildren}
-          initialInfants={initialInfants}
-          initialServiceTime={initialServiceTime}
-          initialNotes={initialNotes}
-          onClose={onClose}
-          onSuccess={handleSuccess}
-        />
-      );
+      // 05 — Private Yacht
+      case 'PRIVATE_YACHT':
+        return (
+          <PrivateYachtConfigurator
+            isOpen={true}
+            itemOrProduct={itemOrProduct}
+            portalOrigin={portalOrigin}
+            existingQuoteItemId={existingQuoteItemId}
+            initialTravelDate={initialTravelDate}
+            initialAdults={initialAdults}
+            initialChildren={initialChildren}
+            initialInfants={initialInfants}
+            initialServiceTime={initialServiceTime}
+            initialNotes={initialNotes}
+            onClose={onClose}
+            onSuccess={handleSuccess}
+          />
+        );
 
-    // 06 — Ferries
-    case 'FERRIES':
-      return (
-        <FerryConfigurator
-          isOpen={true}
-          itemOrProduct={itemOrProduct}
-          portalOrigin={portalOrigin}
-          existingQuoteItemId={existingQuoteItemId}
-          initialTravelDate={initialTravelDate}
-          initialAdults={initialAdults}
-          initialChildren={initialChildren}
-          initialInfants={initialInfants}
-          initialServiceTime={initialServiceTime}
-          initialNotes={initialNotes}
-          onClose={onClose}
-          onSuccess={handleSuccess}
-        />
-      );
+      // 06 — Ferries
+      case 'FERRIES':
+        return (
+          <FerryConfigurator
+            isOpen={true}
+            itemOrProduct={itemOrProduct}
+            portalOrigin={portalOrigin}
+            existingQuoteItemId={existingQuoteItemId}
+            initialTravelDate={initialTravelDate}
+            initialAdults={initialAdults}
+            initialChildren={initialChildren}
+            initialInfants={initialInfants}
+            initialServiceTime={initialServiceTime}
+            initialNotes={initialNotes}
+            onClose={onClose}
+            onSuccess={handleSuccess}
+          />
+        );
 
-    // 07 — Guides
-    case 'GUIDES':
-      return (
-        <GuideConfigurator
-          isOpen={true}
-          itemOrProduct={itemOrProduct}
-          portalOrigin={portalOrigin}
-          existingQuoteItemId={existingQuoteItemId}
-          initialTravelDate={initialTravelDate}
-          initialAdults={initialAdults}
-          initialChildren={initialChildren}
-          initialInfants={initialInfants}
-          initialServiceTime={initialServiceTime}
-          initialNotes={initialNotes}
-          onClose={onClose}
-          onSuccess={handleSuccess}
-        />
-      );
+      // 07 — Guides
+      case 'GUIDES':
+        return (
+          <GuideConfigurator
+            isOpen={true}
+            itemOrProduct={itemOrProduct}
+            portalOrigin={portalOrigin}
+            existingQuoteItemId={existingQuoteItemId}
+            initialTravelDate={initialTravelDate}
+            initialAdults={initialAdults}
+            initialChildren={initialChildren}
+            initialInfants={initialInfants}
+            initialServiceTime={initialServiceTime}
+            initialNotes={initialNotes}
+            onClose={onClose}
+            onSuccess={handleSuccess}
+          />
+        );
 
-    // 08 — Hotels
-    case 'HOTELS':
-      return (
-        <HotelConfigurator
-          isOpen={true}
-          itemOrProduct={itemOrProduct}
-          portalOrigin={portalOrigin}
-          existingQuoteItemId={existingQuoteItemId}
-          initialTravelDate={initialTravelDate}
-          initialAdults={initialAdults}
-          initialChildren={initialChildren}
-          initialInfants={initialInfants}
-          initialNotes={initialNotes}
-          onClose={onClose}
-          onSuccess={handleSuccess}
-        />
-      );
+      // 08 — Hotels
+      case 'HOTELS':
+        return (
+          <HotelConfigurator
+            isOpen={true}
+            itemOrProduct={itemOrProduct}
+            portalOrigin={portalOrigin}
+            existingQuoteItemId={existingQuoteItemId}
+            initialTravelDate={initialTravelDate}
+            initialAdults={initialAdults}
+            initialChildren={initialChildren}
+            initialInfants={initialInfants}
+            initialNotes={initialNotes}
+            onClose={onClose}
+            onSuccess={handleSuccess}
+          />
+        );
 
-    // 09 — Visa & Ancillary Services
-    case 'VISA_ANCILLARY':
-      return (
-        <VisaServiceAndFacilitationConfigurator
-          isOpen={true}
-          itemOrProduct={itemOrProduct}
-          portalOrigin={portalOrigin}
-          existingQuoteItemId={existingQuoteItemId}
-          initialTravelDate={initialTravelDate}
-          initialAdults={initialAdults}
-          initialChildren={initialChildren}
-          initialInfants={initialInfants}
-          initialNotes={initialNotes}
-          onClose={onClose}
-          onSuccess={handleSuccess}
-        />
-      );
+      // 09 — Visa & Ancillary Services
+      case 'VISA_ANCILLARY':
+        return (
+          <VisaServiceAndFacilitationConfigurator
+            isOpen={true}
+            itemOrProduct={itemOrProduct}
+            portalOrigin={portalOrigin}
+            existingQuoteItemId={existingQuoteItemId}
+            initialTravelDate={initialTravelDate}
+            initialAdults={initialAdults}
+            initialChildren={initialChildren}
+            initialInfants={initialInfants}
+            initialNotes={initialNotes}
+            onClose={onClose}
+            onSuccess={handleSuccess}
+          />
+        );
 
-    // 10 — Rail / Shinkansen
-    case 'SHINKANSEN':
-    case 'RAIL': {
-      const isQuoteItem = Boolean((itemOrProduct as QuoteItem).product);
-      const quoteItemObj = isQuoteItem ? (itemOrProduct as QuoteItem) : undefined;
-      const product: Product = isQuoteItem ? (itemOrProduct as QuoteItem).product : (itemOrProduct as Product);
-      const existingSnapshot = (itemOrProduct as QuoteItem).japanRailJourneySnapshot ||
-        (itemOrProduct as any).metadata?.journeySnapshot ||
-        (itemOrProduct as QuoteItem).railJourneyDetails;
+      // 10 — Rail / Shinkansen
+      case 'SHINKANSEN':
+      case 'RAIL': {
+        const isQuoteItem = Boolean((itemOrProduct as QuoteItem).product);
+        const quoteItemObj = isQuoteItem ? (itemOrProduct as QuoteItem) : undefined;
+        const product: Product = isQuoteItem ? (itemOrProduct as QuoteItem).product : (itemOrProduct as Product);
+        const existingSnapshot = (itemOrProduct as QuoteItem).japanRailJourneySnapshot ||
+          (itemOrProduct as any).metadata?.journeySnapshot ||
+          (itemOrProduct as QuoteItem).railJourneyDetails;
 
-      return (
-        <RailJourneyModal
-          product={product}
-          portalOrigin={portalOrigin}
-          existingQuoteItemId={existingQuoteItemId || (isQuoteItem ? (itemOrProduct as QuoteItem).id : undefined)}
-          existingQuoteItem={quoteItemObj}
-          existingJourneySnapshot={existingSnapshot}
-          initialOriginStationId={(itemOrProduct as QuoteItem).railJourneyDetails?.originStationId || 'JP-ST-TOKYO'}
-          initialDestinationStationId={(itemOrProduct as QuoteItem).railJourneyDetails?.destinationStationId || 'JP-ST-KYOTO'}
-          initialTravelDate={initialTravelDate || (itemOrProduct as QuoteItem).travelDate}
-          initialDayNumber={initialDayNumber}
-          calendarDays={calendarDays}
-          initialAdults={initialAdults}
-          initialChildren={initialChildren}
-          initialInfants={initialInfants}
-          onClose={onClose}
-          onAddToQuote={handleSuccess}
-        />
-      );
-    }
+        return (
+          <RailJourneyModal
+            product={product}
+            portalOrigin={portalOrigin}
+            existingQuoteItemId={existingQuoteItemId || (isQuoteItem ? (itemOrProduct as QuoteItem).id : undefined)}
+            existingQuoteItem={quoteItemObj}
+            existingJourneySnapshot={existingSnapshot}
+            initialOriginStationId={(itemOrProduct as QuoteItem).railJourneyDetails?.originStationId || 'JP-ST-TOKYO'}
+            initialDestinationStationId={(itemOrProduct as QuoteItem).railJourneyDetails?.destinationStationId || 'JP-ST-KYOTO'}
+            initialTravelDate={initialTravelDate || (itemOrProduct as QuoteItem).travelDate}
+            initialDayNumber={initialDayNumber}
+            calendarDays={calendarDays}
+            initialAdults={initialAdults}
+            initialChildren={initialChildren}
+            initialInfants={initialInfants}
+            onClose={onClose}
+            onAddToQuote={handleSuccess}
+          />
+        );
+      }
 
-    // 11 — Lunch / Dinner Restaurant
-    case 'RESTAURANT':
-      return (
-        <RestaurantConfigurator
-          isOpen={true}
-          itemOrProduct={itemOrProduct}
-          portalOrigin={portalOrigin}
-          existingQuoteItemId={existingQuoteItemId}
-          initialTravelDate={initialTravelDate}
-          initialAdults={initialAdults}
-          initialChildren={initialChildren}
-          initialInfants={initialInfants}
-          initialServiceTime={initialServiceTime}
-          initialNotes={initialNotes}
-          onClose={onClose}
-          onSuccess={handleSuccess}
-        />
-      );
+      // 11 — Lunch / Dinner Restaurant
+      case 'RESTAURANT':
+        return (
+          <RestaurantConfigurator
+            isOpen={true}
+            itemOrProduct={itemOrProduct}
+            portalOrigin={portalOrigin}
+            existingQuoteItemId={existingQuoteItemId}
+            initialTravelDate={initialTravelDate}
+            initialAdults={initialAdults}
+            initialChildren={initialChildren}
+            initialInfants={initialInfants}
+            initialServiceTime={initialServiceTime}
+            initialNotes={initialNotes}
+            onClose={onClose}
+            onSuccess={handleSuccess}
+          />
+        );
 
-    // Strict Architectural Fallback
-    default:
-      return (
-        <div className="fixed inset-0 z-50 bg-slate-950/75 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="bg-white rounded-3xl max-w-md w-full p-6 text-center shadow-2xl border border-slate-200 animate-in fade-in">
-            <div className="w-12 h-12 rounded-2xl bg-amber-100 text-amber-600 flex items-center justify-center mx-auto mb-3">
-              <AlertCircle className="w-6 h-6" />
+      // Strict Architectural Fallback
+      default:
+        return (
+          <div className="fixed inset-0 z-50 bg-slate-950/75 backdrop-blur-xs flex items-center justify-center p-4">
+            <div className="bg-white rounded-3xl max-w-md w-full p-6 text-center shadow-2xl border border-slate-200 animate-in fade-in">
+              <div className="w-12 h-12 rounded-2xl bg-amber-100 text-amber-600 flex items-center justify-center mx-auto mb-3">
+                <AlertCircle className="w-6 h-6" />
+              </div>
+              <h3 className="text-base font-bold text-slate-900 mb-2">Category Not Resolved</h3>
+              <p className="text-xs text-slate-600 mb-5 leading-relaxed">
+                Unable to determine the configuration module for this product. Please contact an administrator.
+              </p>
+              <button
+                onClick={onClose}
+                className="px-5 py-2.5 bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold rounded-xl transition-all cursor-pointer"
+              >
+                Close
+              </button>
             </div>
-            <h3 className="text-base font-bold text-slate-900 mb-2">Category Not Resolved</h3>
-            <p className="text-xs text-slate-600 mb-5 leading-relaxed">
-              Unable to determine the configuration module for this product. Please contact an administrator.
-            </p>
-            <button
-              onClick={onClose}
-              className="px-5 py-2.5 bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold rounded-xl transition-all cursor-pointer"
-            >
-              Close
-            </button>
           </div>
-        </div>
-      );
-  }
+        );
+    }
+  };
+
+  return (
+    <Suspense fallback={<ConfiguratorSuspenseFallback />}>
+      {renderConfigurator()}
+    </Suspense>
+  );
 };

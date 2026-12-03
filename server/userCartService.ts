@@ -10,7 +10,7 @@ import {
   isValidCartDocumentId,
   sanitizeCartItemId,
   USER_CART_SCHEMA_VERSION
-} from '../src/services/userCartService';
+} from '../src/services/userCartCore';
 import { fromFirestoreDocument, toFirestoreFields } from './marginGovernanceService';
 import {
   extractBearerToken,

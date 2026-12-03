@@ -1,4 +1,4 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, Suspense } from 'react';
 import { 
   Destination, 
   Hotel, 
@@ -33,10 +33,12 @@ import {
   Layers,
   ArrowRight
 } from 'lucide-react';
-import { GlobalConfiguratorRouter } from '../Configurators/GlobalConfiguratorRouter';
-import { AddHotelToQuoteModal } from './AddHotelToQuoteModal';
+import { lazyWithRetry } from '../../utils/lazyWithRetry';
 import { canonicalImageService } from '../../services/imageService';
 import { inventoryVisibilityService } from '../../services/inventoryVisibilityService';
+
+const GlobalConfiguratorRouter = lazyWithRetry(() => import('../Configurators/GlobalConfiguratorRouter').then(m => ({ default: m.GlobalConfiguratorRouter })));
+const AddHotelToQuoteModal = lazyWithRetry(() => import('./AddHotelToQuoteModal').then(m => ({ default: m.AddHotelToQuoteModal })));
 
 interface DestinationHubsViewProps {
   destination: Destination;
@@ -557,33 +559,41 @@ export const DestinationHubsContextView: React.FC<DestinationHubsViewProps> = ({
       )}
 
       {/* Dedicated Category Configurator Router */}
-      <GlobalConfiguratorRouter
-        itemOrProduct={selectedProductForModal}
-        existingQuoteItemId={modalExistingItemId}
-        isOpen={Boolean(selectedProductForModal)}
-        portalOrigin="B2B_AGENT"
-        onClose={() => {
-          setSelectedProductForModal(null);
-          setModalExistingItemId(undefined);
-        }}
-        onSuccess={(item) => {
-          const name = item?.name || item?.product?.name || 'Service';
-          if (onItemAddedToQuote) onItemAddedToQuote(name);
-        }}
-      />
+      {selectedProductForModal && (
+        <Suspense fallback={null}>
+          <GlobalConfiguratorRouter
+            itemOrProduct={selectedProductForModal}
+            existingQuoteItemId={modalExistingItemId}
+            isOpen={true}
+            portalOrigin="B2B_AGENT"
+            onClose={() => {
+              setSelectedProductForModal(null);
+              setModalExistingItemId(undefined);
+            }}
+            onSuccess={(item) => {
+              const name = item?.name || item?.product?.name || 'Service';
+              if (onItemAddedToQuote) onItemAddedToQuote(name);
+            }}
+          />
+        </Suspense>
+      )}
 
-      <AddHotelToQuoteModal
-        hotel={selectedHotelForModal}
-        existingItemId={modalExistingItemId}
-        isOpen={Boolean(selectedHotelForModal)}
-        onClose={() => {
-          setSelectedHotelForModal(null);
-          setModalExistingItemId(undefined);
-        }}
-        onSuccess={(hotel) => {
-          if (onItemAddedToQuote) onItemAddedToQuote(hotel.name);
-        }}
-      />
+      {selectedHotelForModal && (
+        <Suspense fallback={null}>
+          <AddHotelToQuoteModal
+            hotel={selectedHotelForModal}
+            existingItemId={modalExistingItemId}
+            isOpen={true}
+            onClose={() => {
+              setSelectedHotelForModal(null);
+              setModalExistingItemId(undefined);
+            }}
+            onSuccess={(hotel) => {
+              if (onItemAddedToQuote) onItemAddedToQuote(hotel.name);
+            }}
+          />
+        </Suspense>
+      )}
     </div>
   );
 };
@@ -1138,33 +1148,41 @@ export const HubProductsContextView: React.FC<HubProductsViewProps> = ({
       </div>
 
       {/* Dedicated Category Configurator Router */}
-      <GlobalConfiguratorRouter
-        itemOrProduct={selectedProductForModal}
-        existingQuoteItemId={modalExistingItemId}
-        isOpen={Boolean(selectedProductForModal)}
-        portalOrigin="B2B_AGENT"
-        onClose={() => {
-          setSelectedProductForModal(null);
-          setModalExistingItemId(undefined);
-        }}
-        onSuccess={(item) => {
-          const name = item?.name || item?.product?.name || 'Service';
-          if (onItemAddedToQuote) onItemAddedToQuote(name);
-        }}
-      />
+      {selectedProductForModal && (
+        <Suspense fallback={null}>
+          <GlobalConfiguratorRouter
+            itemOrProduct={selectedProductForModal}
+            existingQuoteItemId={modalExistingItemId}
+            isOpen={true}
+            portalOrigin="B2B_AGENT"
+            onClose={() => {
+              setSelectedProductForModal(null);
+              setModalExistingItemId(undefined);
+            }}
+            onSuccess={(item) => {
+              const name = item?.name || item?.product?.name || 'Service';
+              if (onItemAddedToQuote) onItemAddedToQuote(name);
+            }}
+          />
+        </Suspense>
+      )}
 
-      <AddHotelToQuoteModal
-        hotel={selectedHotelForModal}
-        existingItemId={modalExistingItemId}
-        isOpen={Boolean(selectedHotelForModal)}
-        onClose={() => {
-          setSelectedHotelForModal(null);
-          setModalExistingItemId(undefined);
-        }}
-        onSuccess={(hotel) => {
-          if (onItemAddedToQuote) onItemAddedToQuote(hotel.name);
-        }}
-      />
+      {selectedHotelForModal && (
+        <Suspense fallback={null}>
+          <AddHotelToQuoteModal
+            hotel={selectedHotelForModal}
+            existingItemId={modalExistingItemId}
+            isOpen={true}
+            onClose={() => {
+              setSelectedHotelForModal(null);
+              setModalExistingItemId(undefined);
+            }}
+            onSuccess={(hotel) => {
+              if (onItemAddedToQuote) onItemAddedToQuote(hotel.name);
+            }}
+          />
+        </Suspense>
+      )}
     </div>
   );
 };

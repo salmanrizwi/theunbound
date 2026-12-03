@@ -830,8 +830,36 @@ export function hydrateBookingServiceItem(
 
   // Vehicle Config (STRICTLY populated ONLY for transport/transfer services so non-transport services never leak vehicle blocks)
   // Never infer or invent vehicle type from passenger count.
+  const itemFleetAllocations: any[] = isTransportService
+    ? (Array.isArray((item as any).fleetAllocations) && (item as any).fleetAllocations.length > 0
+        ? (item as any).fleetAllocations
+        : Array.isArray((item as any).fleetSnapshot?.selectedVehicles) && (item as any).fleetSnapshot.selectedVehicles.length > 0
+          ? (item as any).fleetSnapshot.selectedVehicles
+          : Array.isArray(cfg.fleetAllocations) && cfg.fleetAllocations.length > 0
+            ? cfg.fleetAllocations
+            : [])
+    : [];
+  const fleetLabelFromAllocations =
+    itemFleetAllocations.length > 0
+      ? itemFleetAllocations
+          .map((a: any) => `${Math.max(1, Number(a.quantity) || 1)} × ${a.vehicleNameSnapshot || a.vehicleName || 'Vehicle'}`)
+          .join(' + ')
+      : undefined;
+  const fleetCountFromAllocations =
+    itemFleetAllocations.length > 0
+      ? itemFleetAllocations.reduce((s: number, a: any) => s + Math.max(1, Number(a.quantity) || 1), 0)
+      : undefined;
+  const fleetSeatsFromAllocations =
+    itemFleetAllocations.length > 0
+      ? itemFleetAllocations.reduce(
+          (s: number, a: any) => s + Math.max(1, Number(a.quantity) || 1) * Math.max(1, Number(a.usablePassengerCapacity) || 1),
+          0
+        )
+      : undefined;
+
   const vehicleType = isTransportService
     ? firstNonEmpty(
+        fleetLabelFromAllocations,
         item.vehicleType,
         item.serviceTransferDetails?.vehicleType,
         item.vehicle,
@@ -845,10 +873,10 @@ export function hydrateBookingServiceItem(
     ? firstNonEmpty(item.vehicleCategory, cfg.vehicleCategory) || undefined
     : undefined;
   const vehicleSeaterCapacity = isTransportService
-    ? (item.vehicleSeaterCapacity ?? item.passengerCapacity ?? cfg.vehicleSeaterCapacity ?? cfg.passengerCapacity)
+    ? (fleetSeatsFromAllocations ?? item.vehicleSeaterCapacity ?? item.passengerCapacity ?? cfg.vehicleSeaterCapacity ?? cfg.passengerCapacity)
     : undefined;
   const vehicleCount = isTransportService
-    ? (item.vehicleCount ?? cfg.vehicleCount ?? (vehicleType ? 1 : undefined))
+    ? (fleetCountFromAllocations ?? item.vehicleCount ?? cfg.vehicleCount ?? (vehicleType ? 1 : undefined))
     : undefined;
   const luggageCapacity = isTransportService
     ? firstNonEmpty(item.luggageCapacity, cfg.luggageCapacity)
@@ -2202,8 +2230,43 @@ export function buildBookingItemFromQuoteItem(params: {
     categoryId: resolvedCat.categoryId
   } as BookingItem) || resolvedCat.categoryId === 'TRANSFER';
 
+  const quoteFleetAllocations: any[] = isTransport
+    ? (Array.isArray(itemAny.fleetAllocations) && itemAny.fleetAllocations.length > 0
+        ? itemAny.fleetAllocations
+        : Array.isArray(itemAny.fleetSnapshot?.selectedVehicles) && itemAny.fleetSnapshot.selectedVehicles.length > 0
+          ? itemAny.fleetSnapshot.selectedVehicles
+          : Array.isArray(cfg.fleetAllocations) && cfg.fleetAllocations.length > 0
+            ? cfg.fleetAllocations
+            : [])
+    : [];
+  const quoteFleetLabel =
+    quoteFleetAllocations.length > 0
+      ? quoteFleetAllocations
+          .map((a: any) => `${Math.max(1, Number(a.quantity) || 1)} × ${a.vehicleNameSnapshot || a.vehicleName || 'Vehicle'}`)
+          .join(' + ')
+      : undefined;
+  const quoteFleetCount =
+    quoteFleetAllocations.length > 0
+      ? quoteFleetAllocations.reduce((s: number, a: any) => s + Math.max(1, Number(a.quantity) || 1), 0)
+      : undefined;
+  const quoteFleetCapacity =
+    quoteFleetAllocations.length > 0
+      ? quoteFleetAllocations.reduce(
+          (s: number, a: any) => s + Math.max(1, Number(a.quantity) || 1) * Math.max(1, Number(a.usablePassengerCapacity) || 1),
+          0
+        )
+      : undefined;
+  const quoteFleetLuggage =
+    quoteFleetAllocations.length > 0
+      ? `${quoteFleetAllocations.reduce(
+          (s: number, a: any) => s + Math.max(1, Number(a.quantity) || 1) * Math.max(0, Number(a.luggageCapacity) || 0),
+          0
+        )} Suitcases`
+      : undefined;
+
   const vehicleType = isTransport
     ? pickNonEmptyString(
+        quoteFleetLabel,
         itemAny.vehicleType,
         item.vehicleTypeSnapshot,
         itemAny.transferDetails?.vehicleType,
@@ -2214,16 +2277,21 @@ export function buildBookingItemFromQuoteItem(params: {
       )
     : undefined;
   const vehicleCategory = isTransport
-    ? pickNonEmptyString(itemAny.vehicleCategory, cfg.vehicleCategory, selOpts.vehicleCategory)
+    ? pickNonEmptyString(
+        quoteFleetAllocations.length > 1 ? `Mixed Fleet (${quoteFleetAllocations.length} Vehicle Types)` : undefined,
+        itemAny.vehicleCategory,
+        cfg.vehicleCategory,
+        selOpts.vehicleCategory
+      )
     : undefined;
   const vehicleSeaterCapacity = isTransport
-    ? (itemAny.vehicleSeaterCapacity ?? item.vehicleCapacitySnapshot ?? cfg.vehicleSeaterCapacity ?? masterProduct?.vehicleConfig?.maxSeats)
+    ? (quoteFleetCapacity ?? itemAny.vehicleSeaterCapacity ?? item.vehicleCapacitySnapshot ?? cfg.vehicleSeaterCapacity ?? masterProduct?.vehicleConfig?.maxSeats)
     : undefined;
   const vehicleCount = isTransport
-    ? (itemAny.vehicleCount ?? cfg.vehicleCount ?? selOpts.vehicleCount)
+    ? (quoteFleetCount ?? itemAny.vehicleCount ?? cfg.vehicleCount ?? selOpts.vehicleCount)
     : undefined;
   const luggageCapacity = isTransport
-    ? pickNonEmptyString(itemAny.luggageCapacity, cfg.luggageCapacity, selOpts.luggageCapacity)
+    ? pickNonEmptyString(quoteFleetLuggage, itemAny.luggageCapacity, cfg.luggageCapacity, selOpts.luggageCapacity)
     : undefined;
 
   const destination = pickNonEmptyString(
@@ -2352,6 +2420,8 @@ export function buildBookingItemFromQuoteItem(params: {
     ...(vehicleSeaterCapacity !== undefined ? { vehicleSeaterCapacity } : {}),
     ...(vehicleCount !== undefined ? { vehicleCount } : {}),
     ...(luggageCapacity ? { luggageCapacity } : {}),
+    ...(quoteFleetAllocations.length > 0 ? { fleetAllocations: quoteFleetAllocations } : {}),
+    ...(itemAny.fleetSnapshot ? { fleetSnapshot: itemAny.fleetSnapshot } : {}),
     ...(ticketTierId ? { ticketTierId } : {}),
     ...(ticketTierName ? { ticketTierName } : {}),
     ...(ticketTierDescription ? { ticketTierDescription } : {}),

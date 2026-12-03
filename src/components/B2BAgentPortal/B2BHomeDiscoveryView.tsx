@@ -1,4 +1,4 @@
-import React, { useState, useMemo, useEffect, useDeferredValue } from 'react';
+import React, { useState, useMemo, useEffect, useDeferredValue, Suspense } from 'react';
 import { 
   Search, 
   MapPin, 
@@ -43,9 +43,7 @@ import { AppDatabase } from '../../services/db';
 import { useAuth } from '../../context/AuthContext';
 import { VisaProduct } from './B2BVisaView';
 import { DestinationHubsContextView, HubProductsContextView } from './B2BContextualExplorer';
-import { GlobalConfiguratorRouter } from '../Configurators/GlobalConfiguratorRouter';
-import { AddHotelToQuoteModal } from './AddHotelToQuoteModal';
-import { AddVisaToQuoteModal } from './AddVisaToQuoteModal';
+import { lazyWithRetry } from '../../utils/lazyWithRetry';
 import { inventoryVisibilityService } from '../../services/inventoryVisibilityService';
 import {
   cleanPackageText,
@@ -53,6 +51,10 @@ import {
   normalizePackageRecord,
   resolvePackageOrderedHubs
 } from '../../services/packageToQuoteTransformer';
+
+const GlobalConfiguratorRouter = lazyWithRetry(() => import('../Configurators/GlobalConfiguratorRouter').then(m => ({ default: m.GlobalConfiguratorRouter })));
+const AddHotelToQuoteModal = lazyWithRetry(() => import('./AddHotelToQuoteModal').then(m => ({ default: m.AddHotelToQuoteModal })));
+const AddVisaToQuoteModal = lazyWithRetry(() => import('./AddVisaToQuoteModal').then(m => ({ default: m.AddVisaToQuoteModal })));
 
 interface B2BHomeDiscoveryViewProps {
   destinations: Destination[];
@@ -157,6 +159,10 @@ export const B2BHomeDiscoveryView: React.FC<B2BHomeDiscoveryViewProps> = ({
   const activeHotels = useMemo(() => {
     return inventoryVisibilityService.getB2BActiveHotels();
   }, [hotels, visibleDestinationsList, imageTick]);
+
+  const activeVisas = useMemo(() => {
+    return inventoryVisibilityService.getB2BActiveVisas();
+  }, [visibleDestinationsList, imageTick]);
 
   // Clear selected destination/hub context immediately if destination becomes non-active
   useEffect(() => {
@@ -274,7 +280,7 @@ export const B2BHomeDiscoveryView: React.FC<B2BHomeDiscoveryViewProps> = ({
       (pkg.routeSummary && pkg.routeSummary.some(r => r && r.toLowerCase().includes(q)))
     );
 
-    const matchedVisas = inventoryVisibilityService.getB2BActiveVisas().filter(v => (
+    const matchedVisas = activeVisas.filter(v => (
       (v.country || '').toLowerCase().includes(q) ||
       (v.visaType || '').toLowerCase().includes(q)
     ));
@@ -296,7 +302,7 @@ export const B2BHomeDiscoveryView: React.FC<B2BHomeDiscoveryViewProps> = ({
       visas: matchedVisas,
       totalCount
     };
-  }, [deferredSearchQuery, visibleDestinationsList, activeCityHubs, activeProducts, activeHotels, packages, imageTick]);
+  }, [deferredSearchQuery, visibleDestinationsList, activeCityHubs, activeProducts, activeHotels, packages, activeVisas]);
 
   // Pre-indexed single-pass metrics maps per Destination and Hub to avoid O(D * P * H) re-scans on every render
   const destinationMetricsMap = useMemo(() => {
@@ -331,39 +337,65 @@ export const B2BHomeDiscoveryView: React.FC<B2BHomeDiscoveryViewProps> = ({
   }, [visibleDestinationsList, activeCityHubs, activeProducts, activeHotels]);
 
   const hubMetricsMap = useMemo(() => {
-    const prodByHubId = new Map<string, number>();
-    const prodByCity = new Map<string, number>();
-    activeProducts.forEach(p => {
-      if (p.hubId) prodByHubId.set(p.hubId, (prodByHubId.get(p.hubId) || 0) + 1);
+    const prodIdsByHubId = new Map<string, Set<string>>();
+    const prodIdsByCity = new Map<string, Set<string>>();
+    activeProducts.forEach((p, idx) => {
+      const pid = p.id || `p_${idx}`;
+      if (p.hubId) {
+        let s = prodIdsByHubId.get(p.hubId);
+        if (!s) { s = new Set(); prodIdsByHubId.set(p.hubId, s); }
+        s.add(pid);
+      }
       if (p.city) {
         const c = p.city.toLowerCase();
-        prodByCity.set(c, (prodByCity.get(c) || 0) + 1);
+        let s = prodIdsByCity.get(c);
+        if (!s) { s = new Set(); prodIdsByCity.set(c, s); }
+        s.add(pid);
       }
     });
-    const hotelByHubId = new Map<string, number>();
-    const hotelByCity = new Map<string, number>();
-    activeHotels.forEach(h => {
-      if (h.cityHubId) hotelByHubId.set(h.cityHubId, (hotelByHubId.get(h.cityHubId) || 0) + 1);
-      const cityKey = (h.cityName || h.city || '').toLowerCase();
-      if (cityKey) hotelByCity.set(cityKey, (hotelByCity.get(cityKey) || 0) + 1);
+
+    const hotelIdsByHubId = new Map<string, Set<string>>();
+    const hotelIdsByCity = new Map<string, Set<string>>();
+    activeHotels.forEach((h, idx) => {
+      const hid = h.id || `h_${idx}`;
+      if (h.cityHubId) {
+        let s = hotelIdsByHubId.get(h.cityHubId);
+        if (!s) { s = new Set(); hotelIdsByHubId.set(h.cityHubId, s); }
+        s.add(hid);
+      }
+      if (h.cityName) {
+        const c = h.cityName.toLowerCase();
+        let s = hotelIdsByCity.get(c);
+        if (!s) { s = new Set(); hotelIdsByCity.set(c, s); }
+        s.add(hid);
+      }
+      if (h.city) {
+        const c = h.city.toLowerCase();
+        let s = hotelIdsByCity.get(c);
+        if (!s) { s = new Set(); hotelIdsByCity.set(c, s); }
+        s.add(hid);
+      }
     });
+
+    const unionSize = (a?: Set<string>, b?: Set<string>): number => {
+      if (!a && !b) return 0;
+      if (!a) return b!.size;
+      if (!b) return a.size;
+      const [smaller, larger] = a.size <= b.size ? [a, b] : [b, a];
+      let count = larger.size;
+      smaller.forEach(id => {
+        if (!larger.has(id)) count++;
+      });
+      return count;
+    };
+
     const map = new Map<string, { productsCount: number; hotelsCount: number }>();
     cityHubs.forEach(hub => {
       const hubNameLower = (hub.name || '').toLowerCase();
-      // Exact match to previous filter semantics without re-scanning arrays per hub
-      const productsCount = activeProducts.filter(
-        p => p.hubId === hub.id || (p.city && p.city.toLowerCase() === hubNameLower)
-      ).length;
-      const hotelsCount =
-        (prodByHubId.size >= 0 && (hotelByHubId.has(hub.id) || hotelByCity.has(hubNameLower)))
-          ? activeHotels.filter(
-              h =>
-                h.cityHubId === hub.id ||
-                (h.cityName && h.cityName.toLowerCase() === hubNameLower) ||
-                (h.city && h.city.toLowerCase() === hubNameLower)
-            ).length
-          : 0;
-      map.set(hub.id, { productsCount, hotelsCount });
+      map.set(hub.id, {
+        productsCount: unionSize(prodIdsByHubId.get(hub.id), hubNameLower ? prodIdsByCity.get(hubNameLower) : undefined),
+        hotelsCount: unionSize(hotelIdsByHubId.get(hub.id), hubNameLower ? hotelIdsByCity.get(hubNameLower) : undefined)
+      });
     });
     return map;
   }, [cityHubs, activeProducts, activeHotels]);
@@ -1390,46 +1422,58 @@ export const B2BHomeDiscoveryView: React.FC<B2BHomeDiscoveryViewProps> = ({
       </div>
 
       {/* Dedicated Category Configurator Router */}
-      <GlobalConfiguratorRouter
-        itemOrProduct={selectedProductForModal}
-        existingQuoteItemId={modalExistingItemId}
-        isOpen={Boolean(selectedProductForModal)}
-        portalOrigin="B2B_AGENT"
-        onClose={() => {
-          setSelectedProductForModal(null);
-          setModalExistingItemId(undefined);
-        }}
-        onSuccess={(item) => {
-          const name = item?.name || item?.product?.name || 'Service';
-          if (onItemAddedToQuote) onItemAddedToQuote(name);
-        }}
-      />
+      {selectedProductForModal && (
+        <Suspense fallback={null}>
+          <GlobalConfiguratorRouter
+            itemOrProduct={selectedProductForModal}
+            existingQuoteItemId={modalExistingItemId}
+            isOpen={true}
+            portalOrigin="B2B_AGENT"
+            onClose={() => {
+              setSelectedProductForModal(null);
+              setModalExistingItemId(undefined);
+            }}
+            onSuccess={(item) => {
+              const name = item?.name || item?.product?.name || 'Service';
+              if (onItemAddedToQuote) onItemAddedToQuote(name);
+            }}
+          />
+        </Suspense>
+      )}
 
-      <AddHotelToQuoteModal
-        hotel={selectedHotelForModal}
-        existingItemId={modalExistingItemId}
-        isOpen={Boolean(selectedHotelForModal)}
-        onClose={() => {
-          setSelectedHotelForModal(null);
-          setModalExistingItemId(undefined);
-        }}
-        onSuccess={(hotel) => {
-          if (onItemAddedToQuote) onItemAddedToQuote(hotel.name);
-        }}
-      />
+      {selectedHotelForModal && (
+        <Suspense fallback={null}>
+          <AddHotelToQuoteModal
+            hotel={selectedHotelForModal}
+            existingItemId={modalExistingItemId}
+            isOpen={true}
+            onClose={() => {
+              setSelectedHotelForModal(null);
+              setModalExistingItemId(undefined);
+            }}
+            onSuccess={(hotel) => {
+              if (onItemAddedToQuote) onItemAddedToQuote(hotel.name);
+            }}
+          />
+        </Suspense>
+      )}
 
-      <AddVisaToQuoteModal
-        visa={selectedVisaForModal}
-        existingItemId={modalExistingItemId}
-        isOpen={Boolean(selectedVisaForModal)}
-        onClose={() => {
-          setSelectedVisaForModal(null);
-          setModalExistingItemId(undefined);
-        }}
-        onSuccess={(visa) => {
-          if (onItemAddedToQuote) onItemAddedToQuote(`${visa.country} ${visa.visaType}`);
-        }}
-      />
+      {selectedVisaForModal && (
+        <Suspense fallback={null}>
+          <AddVisaToQuoteModal
+            visa={selectedVisaForModal}
+            existingItemId={modalExistingItemId}
+            isOpen={true}
+            onClose={() => {
+              setSelectedVisaForModal(null);
+              setModalExistingItemId(undefined);
+            }}
+            onSuccess={(visa) => {
+              if (onItemAddedToQuote) onItemAddedToQuote(`${visa.country} ${visa.visaType}`);
+            }}
+          />
+        </Suspense>
+      )}
     </div>
   );
 };

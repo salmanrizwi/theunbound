@@ -68,6 +68,7 @@ export async function startServer() {
 
       // API routes FIRST
       app.get("/api/health", (req, res) => {
+        res.setHeader('Cache-Control', 'no-store');
         res.json({ status: "ok", service: "theunbound-dmc-portal" });
       });
 
@@ -205,6 +206,8 @@ export async function startServer() {
 
         app.use(express.static(prodDistPath, { 
           index: false,
+          etag: true,
+          lastModified: true,
           setHeaders: (res, filePath) => {
             if (filePath.endsWith('.html')) {
               res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate, max-age=0');
@@ -256,6 +259,9 @@ export async function startServer() {
           startCashbackScheduler();
           resolve(primaryServer);
         });
+        // Prevent 502 keep-alive race conditions behind Cloud Run / NGINX reverse proxies
+        s.keepAliveTimeout = 65_000;
+        s.headersTimeout = 66_000;
 
         s.on('error', (err: any) => {
           if (err.code === 'EADDRINUSE') {

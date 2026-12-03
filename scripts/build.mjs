@@ -74,6 +74,15 @@ try {
   process.exit(1);
 }
 
+const unreferencedScratchPdf = path.join(resolvedOutDir, 'assets', 'aistudio', 'Itinerary-QTE-2026-4847__1__8eaa355d.pdf');
+if (fs.existsSync(unreferencedScratchPdf)) {
+  try {
+    fs.unlinkSync(unreferencedScratchPdf);
+  } catch {
+    // Non-fatal cleanup
+  }
+}
+
 const indexHtmlPath = path.join(resolvedOutDir, 'index.html');
 if (!fs.existsSync(indexHtmlPath) || fs.statSync(indexHtmlPath).size === 0) {
   console.error(`[BUILD] Invalid build output: missing or empty ${indexHtmlPath}`);

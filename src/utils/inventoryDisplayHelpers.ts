@@ -244,25 +244,48 @@ export function getInventoryConfigurationSummary(item: any): string {
     parts.push(`${fromHub} → ${toHub}`);
   }
 
-  // 4. Vehicle / Yacht / Vessel
-  const vehicleName =
-    configSnap.vehicleName ||
-    item.selectedVehicleName ||
-    item.vehicleConfig?.vehicleName ||
-    item.vehicleConfig?.vehicleModel ||
-    item.product?.vehicleConfig?.vehicleName ||
-    item.product?.vehicleConfig?.vehicleModel ||
-    item.vehicleNameSnapshot ||
-    item.product?.vehicleNameSnapshot ||
-    item.vehicleType ||
-    item.vehicle ||
-    item.product?.vehicleType;
+  // 4. Vehicle / Multi-Vehicle Fleet / Yacht / Vessel
+  const fleetAllocations: any[] =
+    (Array.isArray(item.fleetAllocations) && item.fleetAllocations.length > 0
+      ? item.fleetAllocations
+      : Array.isArray(item.fleetSnapshot?.selectedVehicles) && item.fleetSnapshot.selectedVehicles.length > 0
+        ? item.fleetSnapshot.selectedVehicles
+        : Array.isArray(configSnap.fleetAllocations) && configSnap.fleetAllocations.length > 0
+          ? configSnap.fleetAllocations
+          : Array.isArray(configSnap.fleetSnapshot?.selectedVehicles) && configSnap.fleetSnapshot.selectedVehicles.length > 0
+            ? configSnap.fleetSnapshot.selectedVehicles
+            : []);
 
-  if (vehicleName) {
-    const vCap = configSnap.masterCapacity || configSnap.vehicleCapacity || item.vehicleCapacitySnapshot;
-    const hasSeatsInName = /\d+\s*[- ]*(seat|seater)/i.test(vehicleName);
-    const capInfo = (!hasSeatsInName && vCap && typeof vCap === 'number') ? ` (${vCap} Seats)` : '';
-    parts.push(`Vehicle: ${vehicleName}${capInfo}`);
+  if (fleetAllocations.length > 0) {
+    const totalVehs = fleetAllocations.reduce((s, a) => s + Math.max(1, Number(a.quantity) || 1), 0);
+    const totalSeats = fleetAllocations.reduce(
+      (s, a) => s + Math.max(1, Number(a.quantity) || 1) * Math.max(1, Number(a.usablePassengerCapacity || a.seatingCapacity) || 1),
+      0
+    );
+    const summaryLabel = fleetAllocations
+      .map(a => `${Math.max(1, Number(a.quantity) || 1)} × ${a.vehicleNameSnapshot || a.vehicleName || 'Vehicle'}`)
+      .join(' + ');
+    parts.push(`Fleet: ${summaryLabel} (${totalVehs} ${totalVehs === 1 ? 'Vehicle' : 'Vehicles'} • ${totalSeats} Usable Seats)`);
+  } else {
+    const vehicleName =
+      configSnap.vehicleName ||
+      item.selectedVehicleName ||
+      item.vehicleConfig?.vehicleName ||
+      item.vehicleConfig?.vehicleModel ||
+      item.product?.vehicleConfig?.vehicleName ||
+      item.product?.vehicleConfig?.vehicleModel ||
+      item.vehicleNameSnapshot ||
+      item.product?.vehicleNameSnapshot ||
+      item.vehicleType ||
+      item.vehicle ||
+      item.product?.vehicleType;
+
+    if (vehicleName) {
+      const vCap = configSnap.masterCapacity || configSnap.vehicleCapacity || item.vehicleCapacitySnapshot;
+      const hasSeatsInName = /\d+\s*[- ]*(seat|seater)/i.test(vehicleName);
+      const capInfo = (!hasSeatsInName && vCap && typeof vCap === 'number') ? ` (${vCap} Seats)` : '';
+      parts.push(`Vehicle: ${vehicleName}${capInfo}`);
+    }
   }
 
   const yachtName =

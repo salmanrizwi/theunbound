@@ -191,11 +191,56 @@ export function recordServerCacheMiss(cacheName: string): void {
 
 const COMPRESSIBLE_CONTENT_TYPES = /^(text\/|application\/javascript|application\/x-javascript|application\/json|application\/xml|image\/svg\+xml)/i;
 const MIN_COMPRESS_BYTES = 1024;
+const MAX_COMPRESS_BYTES = 4 * 1024 * 1024; // 4 MB guard to protect server heap under concurrent load
+
+// Bounded in-memory compressed cache STRICTLY for public content-hashed immutable /assets/* bundles.
+// Never caches /api/*, HTML, or any response with Set-Cookie or non-immutable Cache-Control.
+const MAX_STATIC_CACHE_ENTRIES = 120;
+const MAX_STATIC_CACHE_BYTES = 24 * 1024 * 1024; // 24 MB ceiling
+interface CachedCompressedAsset {
+  buffer: Buffer;
+  contentType: string;
+  etag?: string;
+  cacheControl: string;
+  rawLength: number;
+}
+const staticCompressedCache = new Map<string, CachedCompressedAsset>();
+let staticCompressedCacheBytes = 0;
+
+function setStaticCompressedCache(key: string, entry: CachedCompressedAsset): void {
+  if (entry.buffer.length > 2 * 1024 * 1024) return; // Skip single assets > 2 MB compressed
+  const existing = staticCompressedCache.get(key);
+  if (existing) {
+    staticCompressedCacheBytes -= existing.buffer.length;
+    staticCompressedCache.delete(key);
+  }
+  while (
+    (staticCompressedCache.size >= MAX_STATIC_CACHE_ENTRIES ||
+      staticCompressedCacheBytes + entry.buffer.length > MAX_STATIC_CACHE_BYTES) &&
+    staticCompressedCache.size > 0
+  ) {
+    const oldestKey = staticCompressedCache.keys().next().value;
+    if (!oldestKey) break;
+    const oldest = staticCompressedCache.get(oldestKey);
+    if (oldest) staticCompressedCacheBytes -= oldest.buffer.length;
+    staticCompressedCache.delete(oldestKey);
+  }
+  staticCompressedCache.set(key, entry);
+  staticCompressedCacheBytes += entry.buffer.length;
+}
+
+function isCacheablePublicImmutableAssetPath(req: Request): boolean {
+  if (req.method !== 'GET') return false;
+  if (req.headers.authorization || req.headers.range) return false;
+  const reqPath = req.path || '';
+  // Strictly allow only content-hashed Vite JS/CSS/SVG assets under /assets/
+  return reqPath.startsWith('/assets/') && !reqPath.includes('..') && /\.(js|mjs|css|svg)$/i.test(reqPath);
+}
 
 /**
  * Zero-dependency HTTP Brotli / Gzip response compression middleware using Node's native zlib.
  * Cuts JavaScript, CSS, HTML, and JSON payload transfer sizes by ~70-80% over the wire,
- * dramatically speeding up initial load on slower internet connections and mobile networks.
+ * and caches compressed buffers for immutable /assets/* bundles to save server CPU under multi-user load.
  */
 export function createCompressionMiddleware() {
   return (req: Request, res: Response, next: NextFunction): void => {
@@ -214,9 +259,35 @@ export function createCompressionMiddleware() {
     }
 
     const encoding = useBrotli ? 'br' : 'gzip';
+    const canUseAssetCache = isCacheablePublicImmutableAssetPath(req);
+    const assetCacheKey = canUseAssetCache ? `${encoding}:${req.path}` : null;
+
+    // Fast path: serve pre-compressed immutable public JS/CSS bundle directly from RAM
+    if (assetCacheKey) {
+      const cached = staticCompressedCache.get(assetCacheKey);
+      if (cached) {
+        serverPerformanceTelemetry.recordCacheHit('staticAssetCompression');
+        if (cached.etag && req.headers['if-none-match'] === cached.etag) {
+          res.status(304).end();
+          return;
+        }
+        res.setHeader('Content-Type', cached.contentType);
+        res.setHeader('Cache-Control', cached.cacheControl);
+        if (cached.etag) res.setHeader('ETag', cached.etag);
+        res.setHeader('Content-Encoding', encoding);
+        res.setHeader('Vary', 'Accept-Encoding');
+        res.setHeader('Content-Length', String(cached.buffer.length));
+        serverPerformanceTelemetry.recordCompression(cached.rawLength, cached.buffer.length);
+        res.status(200).end(cached.buffer);
+        return;
+      }
+      serverPerformanceTelemetry.recordCacheMiss('staticAssetCompression');
+    }
+
     const origWrite = res.write.bind(res);
     const origEnd = res.end.bind(res);
     const chunks: Buffer[] = [];
+    let bufferedBytes = 0;
     let bypassed = false;
     let compressing = false;
 
@@ -229,16 +300,31 @@ export function createCompressionMiddleware() {
       return COMPRESSIBLE_CONTENT_TYPES.test(contentType);
     };
 
+    const flushBypassed = () => {
+      bypassed = true;
+      for (let i = 0; i < chunks.length; i++) {
+        origWrite(chunks[i]);
+      }
+      chunks.length = 0;
+    };
+
     (res as any).write = (chunk: any, enc?: any, cb?: any): boolean => {
       if (bypassed || compressing) {
         return origWrite(chunk, enc, cb);
       }
       if (chunk !== undefined && chunk !== null) {
-        chunks.push(
-          Buffer.isBuffer(chunk)
-            ? chunk
-            : Buffer.from(String(chunk), typeof enc === 'string' ? (enc as BufferEncoding) : 'utf8')
-        );
+        const buf = Buffer.isBuffer(chunk)
+          ? chunk
+          : Buffer.from(String(chunk), typeof enc === 'string' ? (enc as BufferEncoding) : 'utf8');
+        bufferedBytes += buf.length;
+        if (bufferedBytes > MAX_COMPRESS_BYTES) {
+          chunks.push(buf);
+          flushBypassed();
+          if (typeof enc === 'function') enc();
+          else if (typeof cb === 'function') cb();
+          return true;
+        }
+        chunks.push(buf);
       }
       if (typeof enc === 'function') enc();
       else if (typeof cb === 'function') cb();
@@ -258,16 +344,21 @@ export function createCompressionMiddleware() {
       }
 
       if (chunk !== undefined && chunk !== null) {
-        chunks.push(
-          Buffer.isBuffer(chunk)
-            ? chunk
-            : Buffer.from(String(chunk), typeof enc === 'string' ? (enc as BufferEncoding) : 'utf8')
-        );
+        const buf = Buffer.isBuffer(chunk)
+          ? chunk
+          : Buffer.from(String(chunk), typeof enc === 'string' ? (enc as BufferEncoding) : 'utf8');
+        bufferedBytes += buf.length;
+        chunks.push(buf);
       }
 
       const body = chunks.length === 1 ? chunks[0] : Buffer.concat(chunks);
 
-      if (body.length < MIN_COMPRESS_BYTES || !shouldCompress() || res.headersSent) {
+      if (
+        body.length < MIN_COMPRESS_BYTES ||
+        body.length > MAX_COMPRESS_BYTES ||
+        !shouldCompress() ||
+        res.headersSent
+      ) {
         bypassed = true;
         return origEnd(body, cb);
       }
@@ -285,6 +376,26 @@ export function createCompressionMiddleware() {
           }
           res.setHeader('Content-Length', String(compressed.length));
           serverPerformanceTelemetry.recordCompression(body.length, compressed.length);
+
+          // Store in bounded RAM cache strictly if response is 200 OK public immutable asset with no Set-Cookie
+          if (
+            assetCacheKey &&
+            (res.statusCode || 200) === 200 &&
+            !res.getHeader('Set-Cookie')
+          ) {
+            const cacheControl = String(res.getHeader('Cache-Control') || '');
+            const contentType = String(res.getHeader('Content-Type') || '');
+            if (cacheControl.toLowerCase().includes('immutable') && contentType) {
+              setStaticCompressedCache(assetCacheKey, {
+                buffer: compressed,
+                contentType,
+                etag: res.getHeader('ETag') ? String(res.getHeader('ETag')) : undefined,
+                cacheControl,
+                rawLength: body.length
+              });
+            }
+          }
+
           origEnd(compressed, cb);
           return;
         }

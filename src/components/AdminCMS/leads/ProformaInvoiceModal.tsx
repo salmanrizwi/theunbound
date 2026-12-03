@@ -333,7 +333,8 @@ export const ProformaInvoiceModal: React.FC<ProformaInvoiceModalProps> = ({
                 <span>Booked Services Scope ({scopeServices.length})</span>
                 <span>Currency: {authoritative.currency}</span>
               </div>
-              <table className="w-full text-xs text-left">
+              <div className="overflow-x-auto">
+              <table className="w-full text-xs text-left min-w-[520px]">
                 <thead className="bg-slate-50 text-slate-500 border-b border-slate-200 uppercase text-[10px]">
                   <tr>
                     <th className="py-2.5 px-4 font-bold">#</th>
@@ -355,6 +356,7 @@ export const ProformaInvoiceModal: React.FC<ProformaInvoiceModalProps> = ({
                   ))}
                 </tbody>
               </table>
+              </div>
             </div>
           )}
 

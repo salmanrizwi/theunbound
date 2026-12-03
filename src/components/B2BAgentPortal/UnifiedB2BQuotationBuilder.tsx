@@ -6342,7 +6342,7 @@ const UnifiedB2BQuotationBuilderBase: React.FC<UnifiedB2BQuotationBuilderProps> 
   return (
     <div 
       id="quote-builder-shell"
-      className="fixed inset-0 z-30 bg-slate-100/95 text-slate-900 flex flex-col font-sans selection:bg-[#00C6A6] selection:text-slate-950 overflow-hidden"
+      className="fixed inset-0 h-[100dvh] z-30 bg-slate-100/95 text-slate-900 flex flex-col font-sans selection:bg-[#00C6A6] selection:text-slate-950 overflow-hidden"
     >
       {/* ========================================================================= */}
       {/* TOP WORKSPACE NAVIGATION & CONTROLS — COMPACT SINGLE-ROW TOOLBAR */}
@@ -6351,9 +6351,9 @@ const UnifiedB2BQuotationBuilderBase: React.FC<UnifiedB2BQuotationBuilderProps> 
         id="quote-builder-fixed-header"
         className="shrink-0 w-full z-40 bg-white border-b border-slate-200 px-3 sm:px-4 lg:px-5 py-1.5 sm:py-2 shadow-xs sticky top-0"
       >
-        <div className="w-full max-w-[1920px] mx-auto flex items-center justify-between gap-2 xl:gap-3 flex-nowrap min-w-0">
+        <div className="w-full max-w-[1920px] mx-auto flex items-center justify-between gap-2 xl:gap-3 flex-wrap xl:flex-nowrap min-w-0">
           {/* Left: Back + Quote Info + Customer + Destination + Dates + Pax + Status */}
-          <div className="flex items-center gap-1.5 xl:gap-2 min-w-0 shrink overflow-hidden flex-nowrap">
+          <div className="flex items-center gap-1.5 xl:gap-2 min-w-0 shrink overflow-x-auto scrollbar-none flex-nowrap">
             {(onBackToDashboard || onViewMyQuotes) && (
               <button
                 type="button"
@@ -6503,13 +6503,13 @@ const UnifiedB2BQuotationBuilderBase: React.FC<UnifiedB2BQuotationBuilderProps> 
           </div>
 
           {/* Right: Single Compact Authoritative Action Group */}
-          <div className="flex items-center gap-1.5 xl:gap-2 shrink-0 flex-nowrap">
+          <div className="flex items-center gap-1.5 xl:gap-2 shrink-0 flex-wrap xl:flex-nowrap max-w-full">
             {/* Currency Selector (105-115px wide) */}
             <select
               value={currency}
               onChange={(e) => setCurrency(e.target.value as CurrencyCode)}
               aria-label="Quotation Currency"
-              className="h-[34px] w-[108px] px-2 rounded-lg bg-slate-100 hover:bg-slate-200 text-xs font-semibold text-slate-700 border border-slate-200 outline-none cursor-pointer shrink-0 transition-colors"
+              className="h-[34px] w-[100px] sm:w-[108px] px-2 rounded-lg bg-slate-100 hover:bg-slate-200 text-xs font-semibold text-slate-700 border border-slate-200 outline-none cursor-pointer shrink-0 transition-colors"
             >
               {SUPPORTED_CURRENCIES.map(curr => (
                 <option key={curr.code} value={curr.code}>{curr.code} ({curr.symbol})</option>

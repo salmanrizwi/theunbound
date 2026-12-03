@@ -305,6 +305,47 @@
   .overflow-x-auto {
     -webkit-overflow-scrolling: touch;
   }
+
+  /* Prevent iOS Safari background rubber-banding when scrolling inside drawers/modals */
+  .modal-body-scroll {
+    overscroll-behavior: contain;
+    -webkit-overflow-scrolling: touch;
+  }
+
+  /* Safe-area inset support for notched iOS/Android mobile browsers */
+  .pb-safe {
+    padding-bottom: max(1rem, env(safe-area-inset-bottom));
+  }
+
+  /* Clean cross-browser hidden scrollbar utility for compact horizontal chip bars */
+  .scrollbar-none {
+    scrollbar-width: none;
+    -ms-overflow-style: none;
+  }
+  .scrollbar-none::-webkit-scrollbar {
+    display: none;
+  }
+
+  /* Accessible keyboard focus indicator across Chrome, Firefox, Safari, and Edge */
+  button:focus-visible,
+  a:focus-visible,
+  select:focus-visible,
+  input:focus-visible,
+  textarea:focus-visible,
+  [role="button"]:focus-visible {
+    outline: 2px solid #00C6A6;
+    outline-offset: 2px;
+  }
+
+  /* Prevent wide CMS rich-text tables from causing horizontal page overflow on narrow mobile screens */
+  @media (max-width: 639px) {
+    .theunbound-rich-text table {
+      display: block;
+      overflow-x: auto;
+      -webkit-overflow-scrolling: touch;
+      max-width: 100%;
+    }
+  }
 }
 
 /* Respect OS-level reduced motion preference across all devices */

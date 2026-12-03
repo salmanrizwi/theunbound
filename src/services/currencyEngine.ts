@@ -49,9 +49,16 @@ const STORAGE_KEY_PAIRS = 'theunbound_currency_pairs_v3';
 const STORAGE_KEY_SETTINGS = 'theunbound_currency_settings_v3';
 const STORAGE_KEY_AUDIT = 'theunbound_currency_audit_logs_v3';
 
-const SUPPORTED_CURRENCY_CODES = new Set<CurrencyCode>(
-  SUPPORTED_CURRENCIES.map(c => c.code)
-);
+let _supportedCurrencyCodes: Set<CurrencyCode> | null = null;
+function getSupportedCurrencyCodes(): Set<CurrencyCode> {
+  if (!_supportedCurrencyCodes) {
+    const codes = (Array.isArray(SUPPORTED_CURRENCIES) && SUPPORTED_CURRENCIES.length > 0)
+      ? SUPPORTED_CURRENCIES.map(c => c.code)
+      : (Object.keys(BASELINE_USD_RATES) as CurrencyCode[]);
+    _supportedCurrencyCodes = new Set<CurrencyCode>(codes);
+  }
+  return _supportedCurrencyCodes;
+}
 
 const CURRENCY_SYMBOL_ALIASES: Record<string, CurrencyCode> = {
   '¥': 'JPY',
@@ -171,7 +178,7 @@ export class CurrencyEngine {
    * Initializes all supported currency pairs with live estimates, formulas, and initial adjustments
    */
   private initDefaultPairs() {
-    const codes = SUPPORTED_CURRENCIES.map(c => c.code);
+    const codes = Object.keys(BASELINE_USD_RATES) as CurrencyCode[];
     const now = new Date().toISOString();
 
     for (const from of codes) {
@@ -466,8 +473,9 @@ export class CurrencyEngine {
     if (raw === undefined || raw === null) {
       return { code: null, rawCode: '', isSupported: false };
     }
+    const supportedCodes = getSupportedCurrencyCodes();
     if (typeof raw === 'string') {
-      if (SUPPORTED_CURRENCY_CODES.has(raw as CurrencyCode)) {
+      if (supportedCodes.has(raw as CurrencyCode)) {
         return { code: raw as CurrencyCode, rawCode: raw, isSupported: true };
       }
     } else if (typeof raw === 'object') {
@@ -478,7 +486,7 @@ export class CurrencyEngine {
       return { code: null, rawCode: '', isSupported: false };
     }
 
-    if (SUPPORTED_CURRENCY_CODES.has(clean as CurrencyCode)) {
+    if (supportedCodes.has(clean as CurrencyCode)) {
       return { code: clean as CurrencyCode, rawCode: clean, isSupported: true };
     }
 
@@ -488,7 +496,7 @@ export class CurrencyEngine {
     }
 
     const upper = clean.toUpperCase();
-    if (SUPPORTED_CURRENCY_CODES.has(upper as CurrencyCode)) {
+    if (supportedCodes.has(upper as CurrencyCode)) {
       return { code: upper as CurrencyCode, rawCode: upper, isSupported: true };
     }
 
@@ -897,7 +905,7 @@ export class CurrencyEngine {
   public format(amount?: number | null, currency: CurrencyCode | string = 'USD', options?: { showCode?: boolean }): string {
     const safeAmount = (typeof amount === 'number' && !isNaN(amount)) ? amount : (Number(amount) || 0);
     const safeCurrency =
-      typeof currency === 'string' && SUPPORTED_CURRENCY_CODES.has(currency as CurrencyCode)
+      typeof currency === 'string' && getSupportedCurrencyCodes().has(currency as CurrencyCode)
         ? currency
         : this.resolveIsoCurrencyCode(currency).code || ((typeof currency === 'string' ? currency.trim() : 'USD') || 'USD').toUpperCase();
     const isZeroDecimal = safeCurrency === 'JPY' || safeCurrency === 'THB';

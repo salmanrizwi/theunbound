@@ -878,7 +878,7 @@ export const PricingConfigurationComponent: React.FC<PricingConfigurationCompone
         </div>
 
         {/* Meal-Specific Pricing Table */}
-        <div className="border border-slate-200 rounded-xl overflow-hidden bg-white shadow-2xs">
+        <div className="border border-slate-200 rounded-xl overflow-x-auto bg-white shadow-2xs">
           <table className="w-full text-left text-xs border-collapse">
             <thead>
               <tr className="bg-slate-50 border-b border-slate-200 text-slate-600 font-bold uppercase text-[9px] tracking-wider">
@@ -1031,7 +1031,7 @@ export const PricingConfigurationComponent: React.FC<PricingConfigurationCompone
         </div>
 
         {/* Ticket Tiers Editor Table */}
-        <div className="border border-slate-200 rounded-xl overflow-hidden bg-white shadow-2xs">
+        <div className="border border-slate-200 rounded-xl overflow-x-auto bg-white shadow-2xs">
           <table className="w-full text-left text-xs border-collapse">
             <thead>
               <tr className="bg-slate-50 border-b border-slate-200 text-slate-600 font-bold uppercase text-[9px] tracking-wider">
@@ -1226,7 +1226,7 @@ export const PricingConfigurationComponent: React.FC<PricingConfigurationCompone
         </div>
 
         {/* Multi-hour Pricing Simulation Table */}
-        <div className="border border-slate-200 rounded-xl overflow-hidden bg-white shadow-2xs">
+        <div className="border border-slate-200 rounded-xl overflow-x-auto bg-white shadow-2xs">
           <table className="w-full text-left text-xs border-collapse">
             <thead>
               <tr className="bg-slate-50 border-b border-slate-200 text-slate-600 font-bold uppercase text-[9px] tracking-wider">
@@ -1346,7 +1346,7 @@ export const PricingConfigurationComponent: React.FC<PricingConfigurationCompone
         </div>
 
         {/* Passenger classifications table */}
-        <div className="border border-slate-200 rounded-xl overflow-hidden bg-white shadow-2xs">
+        <div className="border border-slate-200 rounded-xl overflow-x-auto bg-white shadow-2xs">
           <table className="w-full text-left text-xs border-collapse">
             <thead>
               <tr className="bg-slate-50 border-b border-slate-200 text-slate-600 font-bold uppercase text-[9px] tracking-wider">

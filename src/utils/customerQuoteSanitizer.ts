@@ -482,6 +482,37 @@ export function sanitizePricingResultForAgent(
     isCapacityBased: calc.isCapacityBased,
     pricingMethod: calc.pricingMethod,
     vehicleDetails: safeVehicleDetails,
+    ...(Array.isArray(calc.fleetPricingBreakdown) && calc.fleetPricingBreakdown.length > 0
+      ? {
+          fleetPricingBreakdown: calc.fleetPricingBreakdown.map(line => ({
+            vehicleId: line.vehicleId,
+            vehicleName: line.vehicleName,
+            vehicleType: line.vehicleType,
+            advertisedSeatingCapacity: line.advertisedSeatingCapacity,
+            usablePassengerCapacity: line.usablePassengerCapacity,
+            luggageCapacity: line.luggageCapacity,
+            quantity: line.quantity,
+            assignedPassengers: line.assignedPassengers,
+            productId: line.productId,
+            productName: line.productName,
+            productCategory: line.productCategory,
+            pricingTierId: line.pricingTierId,
+            nativeCurrency: line.nativeCurrency,
+            currency: line.currency,
+            unitSellingPriceNative: line.unitSellingPriceNative,
+            lineSellingPriceNative: line.lineSellingPriceNative,
+            unitSellingPrice: line.unitSellingPrice,
+            lineSellingPrice: line.lineSellingPrice,
+            fxDetails: line.fxDetails
+          }))
+        }
+      : {}),
+    ...(typeof calc.totalVehiclesAllocated === 'number'
+      ? { totalVehiclesAllocated: calc.totalVehiclesAllocated }
+      : {}),
+    ...(typeof calc.totalFleetUsableCapacity === 'number'
+      ? { totalFleetUsableCapacity: calc.totalFleetUsableCapacity }
+      : {}),
     ...(calc.selectedTicketTierId ? { selectedTicketTierId: calc.selectedTicketTierId } : {}),
     ...(calc.selectedTicketTierName ? { selectedTicketTierName: calc.selectedTicketTierName } : {}),
     ...(calc.selectedTicketTierDescription ? { selectedTicketTierDescription: calc.selectedTicketTierDescription } : {}),
@@ -501,6 +532,8 @@ export function sanitizePricingResultForAgent(
       : (calc as PricingCalculationResult).appliedSurcharges,
     surchargeTotal: (calc as PricingCalculationResult).surchargeTotal,
     baseSellingPriceBeforeSurcharges: (calc as PricingCalculationResult).baseSellingPriceBeforeSurcharges,
+    activeMarginMode: (calc as PricingCalculationResult).activeMarginMode,
+    productLevelMarginEnabled: (calc as PricingCalculationResult).productLevelMarginEnabled,
     surchargeValidationMessage: (calc as PricingCalculationResult).surchargeValidationMessage,
     fxDetails: (calc as PricingCalculationResult).fxDetails
   };

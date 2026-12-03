@@ -15,6 +15,7 @@ export interface EligibilityParams {
     infants?: number;
     totalPax?: number;
   };
+  includeAllForMultiVehicle?: boolean;
 }
 
 export interface EligibilityResult {
@@ -102,8 +103,8 @@ export class OperationalAssetEligibilityService {
       eligibleVehicles = [...activeVehicles];
     }
 
-    // Filter by capacity if pax specified
-    if (totalPax && totalPax > 0) {
+    // Filter by capacity if pax specified (skip when multi-vehicle selection is enabled so smaller vehicles remain selectable for mixed fleets)
+    if (totalPax && totalPax > 0 && !params.includeAllForMultiVehicle) {
       // In private tour / transfer, show vehicles that can accommodate the group, or show all for tiered pricing
       const capacityFiltered = eligibleVehicles.filter(v => v.seatingCapacity >= totalPax);
       if (capacityFiltered.length > 0) {

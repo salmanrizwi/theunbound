@@ -2676,24 +2676,28 @@ export class AppDatabase {
 
     if (!user || !fbUser) {
       console.log('[DB] Auth user cleared. Purging private session records from device storage.');
-      this.setItem('bookings', [], true);
-      this.setItem('booking_pricing_snapshots', [], true);
-      this.setItem('booking_manual_discounts', [], true);
-      this.setItem('booking_payment_schedules', [], true);
-      this.setItem('saved_quotes', [], true);
-      this.setItem('leads', [], true);
-      this.setItem('b2b_customers', [], true);
-      this.setItem('b2b_tasks', [], true);
-      this.setItem('calendar_tasks', [], true);
-      this.setItem('invoices', [], true);
-      this.setItem('booking_invoices', [], true);
-      this.setItem('booking_passenger_documents', [], true);
-      this.setItem('uploaded_invoices', [], true);
-      this.setItem('vouchers', [], true);
-      this.setItem('job_sheets', [], true);
-      this.setItem('wishlist_folders', [], true);
-      this.setItem('wishlist_items', [], true);
-      this.setItem('booking_orders', [], true);
+      const sessionKeysToClear = [
+        'bookings',
+        'booking_pricing_snapshots',
+        'booking_manual_discounts',
+        'booking_payment_schedules',
+        'saved_quotes',
+        'leads',
+        'b2b_customers',
+        'b2b_tasks',
+        'calendar_tasks',
+        'invoices',
+        'booking_invoices',
+        'booking_passenger_documents',
+        'uploaded_invoices',
+        'vouchers',
+        'job_sheets',
+        'wishlist_folders',
+        'wishlist_items',
+        'booking_orders'
+      ];
+      sessionKeysToClear.forEach(k => this.setItem(k, [], false));
+      this.notify();
       return;
     }
 
@@ -2756,11 +2760,11 @@ export class AppDatabase {
           }
 
           // Hydrate secondary CMS, automation & rate sub-collections via parallel one-shot getDocs (Admin/Staff only)
+          // Note: 'invoices' is already hydrated via real-time onSnapshot above, avoiding duplicate collection reads.
           void this.hydrateCollectionsOneShot([
             ...catalogSubCollections,
             { collectionName: 'wishlist_folders', storageKey: 'wishlist_folders' },
             { collectionName: 'wishlist_items', storageKey: 'wishlist_items' },
-            { collectionName: 'invoices', storageKey: 'invoices' },
             { collectionName: 'uploaded_invoices', storageKey: 'uploaded_invoices' },
             { collectionName: 'vouchers', storageKey: 'vouchers' },
             { collectionName: 'job_sheets', storageKey: 'job_sheets' },
@@ -3130,65 +3134,32 @@ export class AppDatabase {
     const allowDemo = envService.allowDemoData();
     if (!allowDemo) {
       // IN PRODUCTION MODE: strictly NO demo data, seed records, or mock fixtures.
-      // Initialize only empty collections so the app queries Firestore directly.
-      if (!safeStorage.getItem(STORAGE_KEY_PREFIX + 'master_regions')) this.setItem('master_regions', []);
-      if (!safeStorage.getItem(STORAGE_KEY_PREFIX + 'products')) this.setItem('products', []);
-      if (!safeStorage.getItem(STORAGE_KEY_PREFIX + 'destinations')) this.setItem('destinations', []);
-      if (!safeStorage.getItem(STORAGE_KEY_PREFIX + 'promotions')) this.setItem('promotions', []);
-      if (!safeStorage.getItem(STORAGE_KEY_PREFIX + 'blogs')) this.setItem('blogs', []);
-      if (!safeStorage.getItem(STORAGE_KEY_PREFIX + 'reviews')) this.setItem('reviews', []);
-      if (!safeStorage.getItem(STORAGE_KEY_PREFIX + 'hotels')) this.setItem('hotels', []);
-      if (!safeStorage.getItem(STORAGE_KEY_PREFIX + 'city_hubs')) this.setItem('city_hubs', []);
-      if (!safeStorage.getItem(STORAGE_KEY_PREFIX + 'regions')) this.setItem('regions', []);
-      if (!safeStorage.getItem(STORAGE_KEY_PREFIX + 'destination_faqs')) this.setItem('destination_faqs', []);
-      if (!safeStorage.getItem(STORAGE_KEY_PREFIX + 'gallery')) this.setItem('gallery', []);
+      // Initialize only empty collections silently (shouldNotify=false) so boot does not trigger 55+ re-render cascades.
+      const emptyArrayKeys = [
+        'master_regions', 'products', 'destinations', 'promotions', 'blogs', 'reviews',
+        'hotels', 'city_hubs', 'regions', 'destination_faqs', 'gallery', 'custom_pages',
+        'visas', 'travel_protection_plans', 'vip_ground_services', 'connectivity_plans',
+        'calendar_tasks', 'user_activities', 'leads', 'bookings', 'saved_quotes',
+        'b2b_customers', 'b2b_tasks', 'roster_resources', 'campaigns', 'invoices',
+        'vouchers', 'job_sheets', 'sla_automation_rules', 'sla_automation_audit_logs',
+        'audit_logs', 'seo_redirects', 'suppliers', 'system_users', 'companies',
+        'b2b_packages', 'hotel_rooms', 'hotel_rates', 'hotel_meal_plans',
+        'transfer_routes', 'transfer_rates', 'product_pricing_rates', 'product_capacities',
+        'visa_rates', 'package_items', 'supplier_requests', 'uploaded_invoices',
+        'campaign_events', 'surcharge_masters', 'surcharge_product_mappings', 'surcharge_history'
+      ];
+      for (const k of emptyArrayKeys) {
+        if (!safeStorage.getItem(STORAGE_KEY_PREFIX + k)) {
+          this.setItem(k, [], false);
+        }
+      }
       if (!safeStorage.getItem(STORAGE_KEY_PREFIX + 'homepage_config')) {
         const prodHomepage = { ...INITIAL_HOMEPAGE_CONFIG, homepageHubs: [] };
-        this.setItem('homepage_config', prodHomepage);
+        this.setItem('homepage_config', prodHomepage, false);
       }
-      if (!safeStorage.getItem(STORAGE_KEY_PREFIX + 'menu_items')) this.setItem('menu_items', INITIAL_MENU_ITEMS);
-      if (!safeStorage.getItem(STORAGE_KEY_PREFIX + 'custom_pages')) this.setItem('custom_pages', []);
-      if (!safeStorage.getItem(STORAGE_KEY_PREFIX + 'visas')) this.setItem('visas', []);
-      if (!safeStorage.getItem(STORAGE_KEY_PREFIX + 'travel_protection_plans')) this.setItem('travel_protection_plans', []);
-      if (!safeStorage.getItem(STORAGE_KEY_PREFIX + 'vip_ground_services')) this.setItem('vip_ground_services', []);
-      if (!safeStorage.getItem(STORAGE_KEY_PREFIX + 'connectivity_plans')) this.setItem('connectivity_plans', []);
-      if (!safeStorage.getItem(STORAGE_KEY_PREFIX + 'footer_config')) this.setItem('footer_config', INITIAL_FOOTER_CONFIG);
-      if (!safeStorage.getItem(STORAGE_KEY_PREFIX + 'calendar_tasks')) this.setItem('calendar_tasks', []);
-      if (!safeStorage.getItem(STORAGE_KEY_PREFIX + 'user_activities')) this.setItem('user_activities', []);
-      if (!safeStorage.getItem(STORAGE_KEY_PREFIX + 'leads')) this.setItem('leads', []);
-      if (!safeStorage.getItem(STORAGE_KEY_PREFIX + 'bookings')) this.setItem('bookings', []);
-      if (!safeStorage.getItem(STORAGE_KEY_PREFIX + 'saved_quotes')) this.setItem('saved_quotes', []);
-      if (!safeStorage.getItem(STORAGE_KEY_PREFIX + 'b2b_customers')) this.setItem('b2b_customers', []);
-      if (!safeStorage.getItem(STORAGE_KEY_PREFIX + 'b2b_tasks')) this.setItem('b2b_tasks', []);
-      if (!safeStorage.getItem(STORAGE_KEY_PREFIX + 'roster_resources')) this.setItem('roster_resources', []);
-      if (!safeStorage.getItem(STORAGE_KEY_PREFIX + 'campaigns')) this.setItem('campaigns', []);
-      if (!safeStorage.getItem(STORAGE_KEY_PREFIX + 'invoices')) this.setItem('invoices', []);
-      if (!safeStorage.getItem(STORAGE_KEY_PREFIX + 'vouchers')) this.setItem('vouchers', []);
-      if (!safeStorage.getItem(STORAGE_KEY_PREFIX + 'job_sheets')) this.setItem('job_sheets', []);
-      if (!safeStorage.getItem(STORAGE_KEY_PREFIX + 'sla_automation_rules')) this.setItem('sla_automation_rules', []);
-      if (!safeStorage.getItem(STORAGE_KEY_PREFIX + 'sla_automation_audit_logs')) this.setItem('sla_automation_audit_logs', []);
-      if (!safeStorage.getItem(STORAGE_KEY_PREFIX + 'audit_logs')) this.setItem('audit_logs', []);
-      if (!safeStorage.getItem(STORAGE_KEY_PREFIX + 'seo_redirects')) this.setItem('seo_redirects', []);
-      if (!safeStorage.getItem(STORAGE_KEY_PREFIX + 'seo_settings')) this.setItem('seo_settings', DEFAULT_GLOBAL_SEO_DEFAULTS);
-      if (!safeStorage.getItem(STORAGE_KEY_PREFIX + 'suppliers')) this.setItem('suppliers', []);
-      if (!safeStorage.getItem(STORAGE_KEY_PREFIX + 'system_users')) this.setItem('system_users', []);
-      if (!safeStorage.getItem(STORAGE_KEY_PREFIX + 'companies')) this.setItem('companies', []);
-      if (!safeStorage.getItem(STORAGE_KEY_PREFIX + 'b2b_packages')) this.setItem('b2b_packages', []);
-      if (!safeStorage.getItem(STORAGE_KEY_PREFIX + 'hotel_rooms')) this.setItem('hotel_rooms', []);
-      if (!safeStorage.getItem(STORAGE_KEY_PREFIX + 'hotel_rates')) this.setItem('hotel_rates', []);
-      if (!safeStorage.getItem(STORAGE_KEY_PREFIX + 'hotel_meal_plans')) this.setItem('hotel_meal_plans', []);
-      if (!safeStorage.getItem(STORAGE_KEY_PREFIX + 'transfer_routes')) this.setItem('transfer_routes', []);
-      if (!safeStorage.getItem(STORAGE_KEY_PREFIX + 'transfer_rates')) this.setItem('transfer_rates', []);
-      if (!safeStorage.getItem(STORAGE_KEY_PREFIX + 'product_pricing_rates')) this.setItem('product_pricing_rates', []);
-      if (!safeStorage.getItem(STORAGE_KEY_PREFIX + 'product_capacities')) this.setItem('product_capacities', []);
-      if (!safeStorage.getItem(STORAGE_KEY_PREFIX + 'visa_rates')) this.setItem('visa_rates', []);
-      if (!safeStorage.getItem(STORAGE_KEY_PREFIX + 'package_items')) this.setItem('package_items', []);
-      if (!safeStorage.getItem(STORAGE_KEY_PREFIX + 'supplier_requests')) this.setItem('supplier_requests', []);
-      if (!safeStorage.getItem(STORAGE_KEY_PREFIX + 'uploaded_invoices')) this.setItem('uploaded_invoices', []);
-      if (!safeStorage.getItem(STORAGE_KEY_PREFIX + 'campaign_events')) this.setItem('campaign_events', []);
-      if (!safeStorage.getItem(STORAGE_KEY_PREFIX + 'surcharge_masters')) this.setItem('surcharge_masters', []);
-      if (!safeStorage.getItem(STORAGE_KEY_PREFIX + 'surcharge_product_mappings')) this.setItem('surcharge_product_mappings', []);
-      if (!safeStorage.getItem(STORAGE_KEY_PREFIX + 'surcharge_history')) this.setItem('surcharge_history', []);
+      if (!safeStorage.getItem(STORAGE_KEY_PREFIX + 'menu_items')) this.setItem('menu_items', INITIAL_MENU_ITEMS, false);
+      if (!safeStorage.getItem(STORAGE_KEY_PREFIX + 'footer_config')) this.setItem('footer_config', INITIAL_FOOTER_CONFIG, false);
+      if (!safeStorage.getItem(STORAGE_KEY_PREFIX + 'seo_settings')) this.setItem('seo_settings', DEFAULT_GLOBAL_SEO_DEFAULTS, false);
 
       try {
         this.purgeUnauthorizedDemoAndLegacySurchargesFromLocalState();
@@ -8393,6 +8364,33 @@ export class AppDatabase {
             }
           }
         : {}),
+      ...(() => {
+        const effCat = String(productWithMasterConfig.category || '').trim().toLowerCase();
+        const effMethod = String(productWithMasterConfig.pricingMethod || '').trim().toLowerCase();
+        const effModel = String((productWithMasterConfig as any).pricingModel || '').trim().toUpperCase();
+        const isNonCapacity =
+          effMethod === 'per_person' ||
+          effMethod === 'hourly_based' ||
+          effModel === 'PER_PERSON' ||
+          effModel === 'PER_HOUR' ||
+          effModel === 'MEAL_PASSENGER' ||
+          effCat === 'group tours' ||
+          effCat === 'tickets' ||
+          effCat === 'ticket' ||
+          effCat === 'lunch / dinner restaurant' ||
+          effCat === 'guides';
+        if (!isNonCapacity || !Array.isArray(productWithMasterConfig.tieredPricing) || productWithMasterConfig.tieredPricing.length === 0) {
+          return {};
+        }
+        const sanitizedTiers = productWithMasterConfig.tieredPricing.filter(t => {
+          if (!t) return false;
+          const unitLower = String((t as any).pricingUnit || '').trim().toLowerCase();
+          if (unitLower === 'per vehicle' || unitLower === 'per yacht' || unitLower === 'per boat') return false;
+          const net = t.supplierNett ?? t.nettPrice ?? t.netCostPerPax;
+          return typeof net === 'number' && Number.isFinite(net) && net > 0;
+        });
+        return { tieredPricing: sanitizedTiers };
+      })(),
       ...(canonicalMarginPct !== undefined && Number.isFinite(canonicalMarginPct) ? {
         defaultMarkupPercent: canonicalMarginPct,
         b2bAgentMarkupPercent: canonicalMarginPct

@@ -90,11 +90,54 @@
           fetchpriority="high"
         />
         <p id="tu-boot-label">Loading workspace...</p>
+        <div id="tu-boot-recovery" style="display:none;margin-top:16px;max-width:340px;">
+          <p id="tu-boot-error-msg" style="font-size:13px;line-height:1.5;opacity:0.95;margin:0 0 14px 0;">
+            Startup took longer than expected. Please reload to reconnect to TheUnbound.
+          </p>
+          <button
+            type="button"
+            onclick="window.location.reload()"
+            style="background:#ffffff;color:#008972;border:none;border-radius:12px;padding:10px 22px;font-size:13px;font-weight:700;cursor:pointer;box-shadow:0 4px 12px rgba(0,0,0,0.12);"
+          >
+            Reload Workspace
+          </button>
+        </div>
         <noscript>
           <p style="margin-top:12px;font-size:13px;max-width:320px;">JavaScript is required to run TheUnbound Portal. Please enable JavaScript and reload.</p>
         </noscript>
       </div>
     </div>
+    <script>
+      (function () {
+        var shown = false;
+        function showBootRecovery(detail) {
+          if (shown || window.__THEUNBOUND_MOUNTED__) return;
+          var recovery = document.getElementById('tu-boot-recovery');
+          var label = document.getElementById('tu-boot-label');
+          var msg = document.getElementById('tu-boot-error-msg');
+          if (!recovery) return;
+          shown = true;
+          if (label) label.textContent = 'Unable to finish loading workspace';
+          if (msg && detail) msg.textContent = detail;
+          recovery.style.display = 'block';
+        }
+        window.addEventListener('error', function (ev) {
+          if (!window.__THEUNBOUND_MOUNTED__) {
+            showBootRecovery('A startup script error interrupted loading. Please reload to retry.');
+          }
+        });
+        window.addEventListener('unhandledrejection', function () {
+          if (!window.__THEUNBOUND_MOUNTED__) {
+            showBootRecovery('A connection or module error interrupted loading. Please reload to retry.');
+          }
+        });
+        window.setTimeout(function () {
+          if (!window.__THEUNBOUND_MOUNTED__) {
+            showBootRecovery('Startup took longer than expected. Please check your connection and reload.');
+          }
+        }, 18000);
+      })();
+    </script>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

@@ -1,6 +1,7 @@
 import React, { createContext, useContext, useState, useEffect, useMemo, useCallback, useRef } from 'react';
-import { CurrencyCode, Product, QuoteItem, Quotation, TravelLead, B2BPackage, TripRouteHub, QuoteBuilderHandoffPayload, QuoteItemSource } from '../types';
+import { CurrencyCode, Product, QuoteItem, Quotation, TravelLead, B2BPackage, TripRouteHub, QuoteBuilderHandoffPayload, QuoteItemSource, FleetVehicleAllocationItem, MultiVehicleFleetSnapshot } from '../types';
 import { calculateProductPrice, calculateProductPriceForAgent, resolveInventoryValidity, evaluateInventoryValidity, roundCurrencyAmount, buildQuotationCurrencySnapshot } from '../services/pricingEngine';
+import { toFleetAllocationRequestItems } from '../services/fleetAllocationEngine';
 import { currencyEngine } from '../services/currencyEngine';
 import { displayCurrencyService } from '../services/displayCurrencyService';
 import { sanitizeProductForAgent } from '../utils/customerQuoteSanitizer';
@@ -130,6 +131,8 @@ interface QuotationContextType {
       vehicleNameSnapshot?: string;
       vehicleTypeSnapshot?: string;
       vehicleCapacitySnapshot?: number;
+      fleetAllocations?: FleetVehicleAllocationItem[];
+      fleetSnapshot?: MultiVehicleFleetSnapshot;
       ticketTierId?: string;
       ticketTierName?: string;
       ticketTierDescription?: string;
@@ -192,6 +195,8 @@ interface QuotationContextType {
       vehicleNameSnapshot?: string;
       vehicleTypeSnapshot?: string;
       vehicleCapacitySnapshot?: number;
+      fleetAllocations?: FleetVehicleAllocationItem[];
+      fleetSnapshot?: MultiVehicleFleetSnapshot;
       ticketTierId?: string;
       ticketTierName?: string;
       ticketTierDescription?: string;
@@ -951,6 +956,14 @@ export const QuotationProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       meta.vehicleId ||
       metaPayload.vehicleId ||
       sel.vehicleId;
+    const fleetAllocations = toFleetAllocationRequestItems(
+      item.fleetAllocations ||
+        item.fleetSnapshot?.selectedVehicles ||
+        snap.fleetAllocations ||
+        snap.fleetSnapshot?.selectedVehicles ||
+        meta.fleetAllocations ||
+        sel.fleetAllocations
+    );
     const selectedUpsellIds =
       item.selectedUpsellIds && item.selectedUpsellIds.length > 0
         ? item.selectedUpsellIds
@@ -960,6 +973,7 @@ export const QuotationProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       ...(serviceDurationHours !== undefined ? { serviceDurationHours: Number(serviceDurationHours) } : {}),
       ...(meal ? { meal } : {}),
       ...(vehicleId ? { vehicleId } : {}),
+      ...(fleetAllocations ? { fleetAllocations } : {}),
       selectedUpsellIds
     };
   }, []);
@@ -1065,6 +1079,7 @@ export const QuotationProvider: React.FC<{ children: React.ReactNode }> = ({ chi
             ...(itemCfg.serviceDurationHours !== undefined ? { serviceDurationHours: itemCfg.serviceDurationHours } : {}),
             ...(itemCfg.meal ? { meal: itemCfg.meal } : {}),
             ...(itemCfg.vehicleId ? { vehicleId: itemCfg.vehicleId } : {}),
+            ...(itemCfg.fleetAllocations ? { fleetAllocations: itemCfg.fleetAllocations } : {}),
             ...(tierFields.ticketTierId ? { ticketTierId: tierFields.ticketTierId } : {}),
             ...(tierFields.ticketTierName ? { ticketTierName: tierFields.ticketTierName } : {})
           });
@@ -1159,6 +1174,8 @@ export const QuotationProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       vehicleNameSnapshot?: string;
       vehicleTypeSnapshot?: string;
       vehicleCapacitySnapshot?: number;
+      fleetAllocations?: FleetVehicleAllocationItem[];
+      fleetSnapshot?: MultiVehicleFleetSnapshot;
       ticketTierId?: string;
       ticketTierName?: string;
       ticketTierDescription?: string;
@@ -1247,6 +1264,17 @@ export const QuotationProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       options?.configuration_snapshot?.vehicleId ||
       options?.metadata?.vehicleId ||
       (product as any).vehicleId;
+    const rawFleetAllocations: FleetVehicleAllocationItem[] | undefined =
+      options?.fleetAllocations ||
+      options?.fleetSnapshot?.selectedVehicles ||
+      options?.configuration_snapshot?.fleetAllocations ||
+      options?.configuration_snapshot?.fleetSnapshot?.selectedVehicles ||
+      options?.metadata?.fleetAllocations;
+    const fleetSnapshot: MultiVehicleFleetSnapshot | undefined =
+      options?.fleetSnapshot ||
+      options?.configuration_snapshot?.fleetSnapshot ||
+      options?.metadata?.fleetSnapshot;
+    const reqFleetAllocations = toFleetAllocationRequestItems(rawFleetAllocations);
 
     const calculation = calculateItemPrice(product, {
       productId: product.id,
@@ -1267,6 +1295,7 @@ export const QuotationProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       ...(serviceDurationHours !== undefined ? { serviceDurationHours: Number(serviceDurationHours) } : {}),
       ...(meal ? { meal } : {}),
       ...(vehicleId ? { vehicleId } : {}),
+      ...(reqFleetAllocations ? { fleetAllocations: reqFleetAllocations } : {}),
       ...(requestedTicketTierId ? { ticketTierId: requestedTicketTierId } : {}),
       ...(requestedTicketTierName ? { ticketTierName: requestedTicketTierName } : {})
     });
@@ -1357,6 +1386,8 @@ export const QuotationProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       vehicleNameSnapshot: options?.vehicleNameSnapshot || options?.configuration_snapshot?.vehicleName || options?.metadata?.vehicleName || (effectiveProduct as any).vehicleNameSnapshot,
       vehicleTypeSnapshot: options?.vehicleTypeSnapshot || options?.configuration_snapshot?.vehicleType || options?.metadata?.vehicleType || (effectiveProduct as any).vehicleTypeSnapshot,
       vehicleCapacitySnapshot: options?.vehicleCapacitySnapshot || options?.configuration_snapshot?.masterCapacity || options?.configuration_snapshot?.maxCapacity || (effectiveProduct as any).vehicleCapacitySnapshot,
+      ...(rawFleetAllocations && rawFleetAllocations.length > 0 ? { fleetAllocations: rawFleetAllocations } : {}),
+      ...(fleetSnapshot ? { fleetSnapshot } : {}),
       ...(resolvedTierId ? { ticketTierId: resolvedTierId } : {}),
       ...(resolvedTierName ? { ticketTierName: resolvedTierName } : {}),
       ...(resolvedTierDesc ? { ticketTierDescription: resolvedTierDesc } : {}),
@@ -1576,6 +1607,7 @@ export const QuotationProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         ...(itemCfg.serviceDurationHours !== undefined ? { serviceDurationHours: itemCfg.serviceDurationHours } : {}),
         ...(itemCfg.meal ? { meal: itemCfg.meal } : {}),
         ...(itemCfg.vehicleId ? { vehicleId: itemCfg.vehicleId } : {}),
+        ...(itemCfg.fleetAllocations ? { fleetAllocations: itemCfg.fleetAllocations } : {}),
         ...(tierFields.ticketTierId ? { ticketTierId: tierFields.ticketTierId } : {}),
         ...(tierFields.ticketTierName ? { ticketTierName: tierFields.ticketTierName } : {})
       });
@@ -1641,6 +1673,7 @@ export const QuotationProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         ...(itemCfg.serviceDurationHours !== undefined ? { serviceDurationHours: itemCfg.serviceDurationHours } : {}),
         ...(itemCfg.meal ? { meal: itemCfg.meal } : {}),
         ...(itemCfg.vehicleId ? { vehicleId: itemCfg.vehicleId } : {}),
+        ...(itemCfg.fleetAllocations ? { fleetAllocations: itemCfg.fleetAllocations } : {}),
         ...(tierFields.ticketTierId ? { ticketTierId: tierFields.ticketTierId } : {}),
         ...(tierFields.ticketTierName ? { ticketTierName: tierFields.ticketTierName } : {})
       });
@@ -1751,6 +1784,7 @@ export const QuotationProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         ...(itemCfg.serviceDurationHours !== undefined ? { serviceDurationHours: itemCfg.serviceDurationHours } : {}),
         ...(itemCfg.meal ? { meal: itemCfg.meal } : {}),
         ...(itemCfg.vehicleId ? { vehicleId: itemCfg.vehicleId } : {}),
+        ...(itemCfg.fleetAllocations ? { fleetAllocations: itemCfg.fleetAllocations } : {}),
         ...(nextTierId ? { ticketTierId: nextTierId } : {}),
         ...(nextTierName ? { ticketTierName: nextTierName } : {})
       });
@@ -1835,6 +1869,8 @@ export const QuotationProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       vehicleNameSnapshot?: string;
       vehicleTypeSnapshot?: string;
       vehicleCapacitySnapshot?: number;
+      fleetAllocations?: FleetVehicleAllocationItem[];
+      fleetSnapshot?: MultiVehicleFleetSnapshot;
       ticketTierId?: string;
       ticketTierName?: string;
       ticketTierDescription?: string;
@@ -1907,6 +1943,19 @@ export const QuotationProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         options.configuration_snapshot?.vehicleId ||
         options.metadata?.vehicleId ||
         prevCfg.vehicleId;
+      const nextRawFleetAllocations: FleetVehicleAllocationItem[] | undefined =
+        options.fleetAllocations ||
+        options.fleetSnapshot?.selectedVehicles ||
+        options.configuration_snapshot?.fleetAllocations ||
+        options.configuration_snapshot?.fleetSnapshot?.selectedVehicles ||
+        options.metadata?.fleetAllocations ||
+        item.fleetAllocations;
+      const nextFleetSnapshot: MultiVehicleFleetSnapshot | undefined =
+        options.fleetSnapshot ||
+        options.configuration_snapshot?.fleetSnapshot ||
+        options.metadata?.fleetSnapshot ||
+        item.fleetSnapshot;
+      const nextReqFleetAllocations = toFleetAllocationRequestItems(nextRawFleetAllocations) || prevCfg.fleetAllocations;
 
       const calculation = calculateItemPrice(effectiveProduct, {
         productId: effectiveProduct.id,
@@ -1922,6 +1971,7 @@ export const QuotationProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         ...(nextDurationHours !== undefined ? { serviceDurationHours: Number(nextDurationHours) } : {}),
         ...(nextMeal ? { meal: nextMeal } : {}),
         ...(nextVehicleId ? { vehicleId: nextVehicleId } : {}),
+        ...(nextReqFleetAllocations ? { fleetAllocations: nextReqFleetAllocations } : {}),
         ...(requestedTierId ? { ticketTierId: requestedTierId } : {}),
         ...(requestedTierName ? { ticketTierName: requestedTierName } : {})
       });
@@ -2014,6 +2064,8 @@ export const QuotationProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         vehicleNameSnapshot: options.vehicleNameSnapshot || options.configuration_snapshot?.vehicleName || options.metadata?.vehicleName || item.vehicleNameSnapshot,
         vehicleTypeSnapshot: options.vehicleTypeSnapshot || options.configuration_snapshot?.vehicleType || options.metadata?.vehicleType || item.vehicleTypeSnapshot,
         vehicleCapacitySnapshot: options.vehicleCapacitySnapshot || options.configuration_snapshot?.masterCapacity || options.configuration_snapshot?.maxCapacity || item.vehicleCapacitySnapshot,
+        ...(nextRawFleetAllocations && nextRawFleetAllocations.length > 0 ? { fleetAllocations: nextRawFleetAllocations } : {}),
+        ...(nextFleetSnapshot ? { fleetSnapshot: nextFleetSnapshot } : {}),
         ...(resolvedTierId ? { ticketTierId: resolvedTierId } : {}),
         ...(resolvedTierName ? { ticketTierName: resolvedTierName } : {}),
         ...(resolvedTierDesc ? { ticketTierDescription: resolvedTierDesc } : {}),
@@ -2056,6 +2108,7 @@ export const QuotationProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         ...(itemCfg.serviceDurationHours !== undefined ? { serviceDurationHours: itemCfg.serviceDurationHours } : {}),
         ...(itemCfg.meal ? { meal: itemCfg.meal } : {}),
         ...(itemCfg.vehicleId ? { vehicleId: itemCfg.vehicleId } : {}),
+        ...(itemCfg.fleetAllocations ? { fleetAllocations: itemCfg.fleetAllocations } : {}),
         ...(tierFields.ticketTierId ? { ticketTierId: tierFields.ticketTierId } : {}),
         ...(tierFields.ticketTierName ? { ticketTierName: tierFields.ticketTierName } : {})
       });
@@ -2295,6 +2348,7 @@ export const QuotationProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           ...(itemCfg.serviceDurationHours !== undefined ? { serviceDurationHours: itemCfg.serviceDurationHours } : {}),
           ...(itemCfg.meal ? { meal: itemCfg.meal } : {}),
           ...(itemCfg.vehicleId ? { vehicleId: itemCfg.vehicleId } : {}),
+          ...(itemCfg.fleetAllocations ? { fleetAllocations: itemCfg.fleetAllocations } : {}),
           ...(tierFields.ticketTierId ? { ticketTierId: tierFields.ticketTierId } : {}),
           ...(tierFields.ticketTierName ? { ticketTierName: tierFields.ticketTierName } : {})
         });

@@ -23,6 +23,10 @@ if (typeof window !== 'undefined') {
   });
 }
 
+if (typeof window !== 'undefined') {
+  (window as any).__THEUNBOUND_MOUNTED__ = true;
+}
+
 createRoot(document.getElementById('root')!).render(
   <StrictMode>
     <GlobalErrorBoundary>

@@ -1,30 +1,52 @@
-import React, { useState, useMemo } from 'react';
-import { Product, QuoteItem, CurrencyCode, VehicleMaster } from '../../types';
+import React, { useState, useMemo, useEffect, useCallback } from 'react';
+import {
+  Product,
+  QuoteItem,
+  CurrencyCode,
+  FleetVehicleAllocationItem,
+  FleetVehiclePricingLine
+} from '../../types';
 import { useQuotation } from '../../context/QuotationContext';
 import { useAuth } from '../../context/AuthContext';
-import { formatCurrency, calculateProductPrice, calculateProductPriceForAgent } from '../../services/pricingEngine';
+import {
+  formatCurrency,
+  calculateProductPrice,
+  calculateProductPriceForAgent
+} from '../../services/pricingEngine';
 import { currencyEngine } from '../../services/currencyEngine';
-import { generateConfigurationIdentity, getActiveUpsellsForProduct, createUpsellSnapshot } from '../../services/configuratorRegistry';
+import {
+  generateConfigurationIdentity,
+  getActiveUpsellsForProduct,
+  createUpsellSnapshot
+} from '../../services/configuratorRegistry';
 import { getInventoryDisplayName } from '../../utils/inventoryDisplayHelpers';
-import { operationalMasterInventory } from '../../services/operationalMasterInventoryService';
-import { operationalAssetEligibility } from '../../services/operationalAssetEligibilityService';
-import { 
-  X, 
-  Car, 
-  Calendar, 
-  Clock, 
-  Users, 
-  MapPin, 
-  Plane, 
-  Briefcase, 
-  ShieldCheck, 
-  Check, 
-  Plus, 
-  Minus, 
+import { AppDatabase } from '../../services/db';
+import {
+  buildAllocationItemFromOption,
+  buildMultiVehicleFleetSnapshot,
+  distributePassengersAcrossFleet,
+  EligibleFleetVehicleOption,
+  FleetCombinationCandidate,
+  formatFleetSummaryLabel,
+  getEligibleFleetForConfigurator,
+  recommendFleetCombinations,
+  toFleetAllocationRequestItems,
+  validateFleetAllocation
+} from '../../services/fleetAllocationEngine';
+import { MultiVehicleFleetSelector } from './MultiVehicleFleetSelector';
+import {
+  X,
+  Car,
+  Calendar,
+  Clock,
+  MapPin,
+  Plane,
+  Check,
+  Plus,
+  Minus,
   AlertTriangle,
   ArrowRight,
-  Sparkles,
-  Info
+  Sparkles
 } from 'lucide-react';
 
 export interface TransferConfiguratorProps {
@@ -45,14 +67,9 @@ export interface TransferConfiguratorProps {
 /**
  * ============================================================================
  * THEUNBOUND — TRANSFER CONFIGURATOR (Section 10)
- * Database-Driven Ground Transfer Configuration Engine
+ * Database-Driven Ground Transfer Configuration Engine with Dynamic
+ * Multi-Vehicle Fleet Allocation & Strict Transfers Category Pricing
  * ============================================================================
- * 
- * Rules:
- * - Route is defined by Product Management (from_hub_id ➔ to_hub_id) and is READ-ONLY.
- * - Vehicle & Capacity are loaded from authoritative Product configuration (snapshots).
- * - Agent configures transaction details: Date, Time, Pax, Luggage, and Product Upsells.
- * - Central Pricing Engine calculates final Agent selling price. Zero internal cost leakage.
  */
 export const TransferConfigurator: React.FC<TransferConfiguratorProps> = ({
   isOpen,
@@ -74,19 +91,27 @@ export const TransferConfigurator: React.FC<TransferConfiguratorProps> = ({
   const product: Product = itemOrProduct?.product || itemOrProduct;
   const isEditing = Boolean(existingQuoteItemId);
 
-  const existingConfig = (itemOrProduct as any)?.configuration_payload ||
-    (itemOrProduct as any)?.metadata?.configuration_payload || {};
+  const existingConfig =
+    (itemOrProduct as any)?.configuration_snapshot ||
+    (itemOrProduct as any)?.configuration_payload ||
+    (itemOrProduct as any)?.metadata?.configuration_payload ||
+    {};
 
   // Form State (Layer 3: Transaction-Level Context)
   const [travelDate, setTravelDate] = useState<string>(
-    existingConfig.travelDate || initialTravelDate || (itemOrProduct as QuoteItem)?.travelDate || new Date().toISOString().split('T')[0]
+    existingConfig.travelDate ||
+      initialTravelDate ||
+      (itemOrProduct as QuoteItem)?.travelDate ||
+      new Date().toISOString().split('T')[0]
   );
   const [pickupTime, setPickupTime] = useState<string>(
-    existingConfig.pickupTime || existingConfig.transferTime || initialServiceTime || (itemOrProduct as QuoteItem)?.serviceTime || '10:00 AM'
+    existingConfig.pickupTime ||
+      existingConfig.transferTime ||
+      initialServiceTime ||
+      (itemOrProduct as QuoteItem)?.serviceTime ||
+      '10:00 AM'
   );
-  const [flightNumber, setFlightNumber] = useState<string>(
-    existingConfig.flightNumber || ''
-  );
+  const [flightNumber, setFlightNumber] = useState<string>(existingConfig.flightNumber || '');
   const [pickupAddress, setPickupAddress] = useState<string>(
     existingConfig.pickupAddress || existingConfig.pickupLocation || ''
   );
@@ -118,124 +143,321 @@ export const TransferConfigurator: React.FC<TransferConfiguratorProps> = ({
     existingConfig.specialInstructions || initialNotes || (itemOrProduct as QuoteItem)?.notes || ''
   );
 
+  const totalPax = Math.max(1, adults + children);
+
   // Authoritative Product Information (Layer 1)
-  const originHubName = product?.fromHubName || (product?.fromHubId ? `Hub: ${product.fromHubId}` : `${product?.city || product?.destinationName || 'Origin Hub'}`);
-  const destinationHubName = product?.toHubName || (product?.toHubId ? `Hub: ${product.toHubId}` : 'Destination Hub');
-  
-  // Step 3 pricing tiers is single authoritative configuration
-  const step3Tiers = useMemo(() => {
-    return (product?.tieredPricing || []).filter(t => t.status !== 'INACTIVE');
+  const originHubName =
+    product?.fromHubName ||
+    (product?.fromHubId
+      ? `Hub: ${product.fromHubId}`
+      : `${product?.city || product?.destinationName || 'Origin Hub'}`);
+  const destinationHubName =
+    product?.toHubName || (product?.toHubId ? `Hub: ${product.toHubId}` : 'Destination Hub');
+
+  // Authoritative Master Fleet + Strict Transfers Category Pricing
+  const eligibleResult = useMemo(() => {
+    if (!product) {
+      return {
+        category: 'Transfers' as const,
+        eligibleVehicles: [],
+        pricedVehicles: [],
+        unpricedVehicles: [],
+        orphanVehicleWarnings: [],
+        inactiveVehicleWarnings: []
+      };
+    }
+    const allProducts = AppDatabase.getInstance().getProducts();
+    return getEligibleFleetForConfigurator(product, 'Transfers', { allProducts });
   }, [product]);
 
-  // Extract unique active Master Vehicles from Step 3 pricing tiers & central Master Inventory
-  const availableVehicles = useMemo(() => {
-    // 1. Get eligible active vehicles from central Master Inventory
-    const eligibleMasterVehicles = operationalAssetEligibility.getEligibleVehiclesForTransfer(product, adults + children);
+  // Central Pricing Engine function (role-aware: strips nett for B2B Agents)
+  const pricingFn = user?.role === 'B2B_AGENT' ? calculateProductPriceForAgent : calculateProductPrice;
 
-    // 2. Identify referenced vehicle IDs in product's Step 3 tiers
-    const tierVehicleIds = new Set<string>();
-    for (const t of step3Tiers) {
-      if (t.fleetId) tierVehicleIds.add(t.fleetId);
-      if (t.vehicleId) tierVehicleIds.add(t.vehicleId);
-    }
+  const agencyOverrideParams = useMemo(
+    () => ({
+      ...(agencyPricingOverride?.companyId ? { companyId: agencyPricingOverride.companyId } : {}),
+      ...(agencyPricingOverride?.agencyName ? { agencyName: agencyPricingOverride.agencyName } : {}),
+      ...(agencyPricingOverride?.productLevelMarginEnabled !== undefined
+        ? { productLevelMarginEnabled: agencyPricingOverride.productLevelMarginEnabled }
+        : {}),
+      ...(agencyPricingOverride?.agentLevelMarginPercent !== undefined
+        ? { customAgentMarginPercent: agencyPricingOverride.agentLevelMarginPercent }
+        : {})
+    }),
+    [agencyPricingOverride]
+  );
 
-    if (tierVehicleIds.size > 0) {
-      const matched = eligibleMasterVehicles.filter(v => tierVehicleIds.has(v.id));
-      if (matched.length > 0) {
-        return matched.map(v => ({
-          id: v.id,
-          name: v.name,
-          model: v.model,
-          type: v.classification || v.type,
-          maxCapacity: v.seatingCapacity,
-          luggageCapacity: v.luggageCapacity || 4,
-          supplierId: v.supplierId,
-          supplierName: v.supplierName,
-          masterRecord: v
-        }));
+  // Per-vehicle unit selling price map (Transfers category ONLY)
+  const unitPriceByVehicleId = useMemo(() => {
+    const map: Record<string, number | undefined> = {};
+    if (!product) return map;
+    for (const opt of eligibleResult.pricedVehicles) {
+      try {
+        const calc = pricingFn(product, {
+          productId: product.id,
+          pricingTier: user && user.role !== 'PUBLIC' ? 'B2B' : 'B2C',
+          adults: Math.min(totalPax, opt.capacity.usablePassengerCapacity),
+          children: 0,
+          infants: 0,
+          travelDate,
+          targetCurrency: currency,
+          user,
+          fleetCategory: 'Transfers',
+          fleetAllocations: [
+            {
+              vehicleId: opt.vehicle.id,
+              quantity: 1,
+              assignedPassengers: Math.min(totalPax, opt.capacity.usablePassengerCapacity),
+              productId: opt.pricing.productId,
+              pricingTierId: opt.pricing.pricingTierId
+            }
+          ],
+          ...agencyOverrideParams
+        } as any);
+        if ((calc as any)?.fxDetails?.isValid !== false) {
+          map[opt.vehicle.id] = calc.finalTotalSellingPrice;
+        }
+      } catch {
+        // Leave undefined if unpriceable
       }
     }
+    return map;
+  }, [product, eligibleResult.pricedVehicles, pricingFn, user, totalPax, travelDate, currency, agencyOverrideParams]);
 
-    // If product specifies vehicleId directly
-    if (product?.vehicleId) {
-      const found = operationalMasterInventory.getVehicleById(product.vehicleId);
-      if (found && found.status === 'ACTIVE') {
-        return [{
-          id: found.id,
-          name: found.name,
-          model: found.model,
-          type: found.classification || found.type,
-          maxCapacity: found.seatingCapacity,
-          luggageCapacity: found.luggageCapacity || 4,
-          supplierId: found.supplierId,
-          supplierName: found.supplierName,
-          masterRecord: found
-        }];
+  // Dynamic Recommendation Engine (automatically ranks single, multi-unit, and mixed fleets)
+  const recommendation = useMemo(() => {
+    return recommendFleetCombinations({
+      totalPassengers: totalPax,
+      eligibleResult,
+      totalLuggage: checkedLuggageCount,
+      maxAlternatives: 4,
+      evaluateCandidatePrice: candidateAllocations => {
+        try {
+          const calc = pricingFn(product, {
+            productId: product.id,
+            pricingTier: user && user.role !== 'PUBLIC' ? 'B2B' : 'B2C',
+            adults,
+            children,
+            infants,
+            travelDate,
+            targetCurrency: currency,
+            user,
+            fleetCategory: 'Transfers',
+            fleetAllocations: toFleetAllocationRequestItems(candidateAllocations),
+            ...agencyOverrideParams
+          } as any);
+          if ((calc as any)?.fxDetails?.isValid === false) {
+            return {
+              totalSellingPrice: 0,
+              currency,
+              fxValid: false,
+              error:
+                (calc as any).fxDetails.validationError ||
+                (calc as any).fxDetails.error ||
+                `FX conversion rate unavailable for ${product.currency || 'USD'} → ${currency}.`
+            };
+          }
+          return {
+            totalSellingPrice: calc.finalTotalSellingPrice || 0,
+            currency: calc.currency || currency,
+            fxValid: true
+          };
+        } catch (err: any) {
+          return {
+            totalSellingPrice: 0,
+            currency,
+            fxValid: false,
+            error: err?.message || 'Unable to price candidate fleet combination.'
+          };
+        }
       }
+    });
+  }, [
+    totalPax,
+    eligibleResult,
+    checkedLuggageCount,
+    pricingFn,
+    product,
+    user,
+    adults,
+    children,
+    infants,
+    travelDate,
+    currency,
+    agencyOverrideParams
+  ]);
+
+  // Multi-vehicle fleet state (restores saved fleet allocations when editing, or auto-recommends)
+  const [allocationMode, setAllocationMode] = useState<'AUTO_RECOMMENDED' | 'MANUAL_OVERRIDE'>(() => {
+    const savedFleet =
+      (itemOrProduct as QuoteItem)?.fleetAllocations ||
+      (itemOrProduct as QuoteItem)?.fleetSnapshot?.selectedVehicles ||
+      existingConfig.fleetAllocations ||
+      existingConfig.fleetSnapshot?.selectedVehicles;
+    if (Array.isArray(savedFleet) && savedFleet.length > 0) return 'MANUAL_OVERRIDE';
+    if (isEditing && (existingConfig.vehicleId || (itemOrProduct as QuoteItem)?.vehicleId)) {
+      return 'MANUAL_OVERRIDE';
     }
-
-    // Fall back to all active master vehicles for this destination / fleet
-    return eligibleMasterVehicles.map(v => ({
-      id: v.id,
-      name: v.name,
-      model: v.model,
-      type: v.classification || v.type,
-      maxCapacity: v.seatingCapacity,
-      luggageCapacity: v.luggageCapacity || 4,
-      supplierId: v.supplierId,
-      supplierName: v.supplierName,
-      masterRecord: v
-    }));
-  }, [step3Tiers, product, adults, children]);
-
-  // State for selected vehicle
-  const [selectedVehicleId, setSelectedVehicleId] = useState<string>(() => {
-    if (existingConfig.vehicleId) return existingConfig.vehicleId;
-    if (existingConfig.assetId) return existingConfig.assetId;
-    return availableVehicles[0]?.id || '';
+    return 'AUTO_RECOMMENDED';
   });
 
-  const selectedVehicle = useMemo(() => {
-    return availableVehicles.find(v => v.id === selectedVehicleId) || availableVehicles[0];
-  }, [availableVehicles, selectedVehicleId]);
+  const [allocations, setAllocations] = useState<FleetVehicleAllocationItem[]>(() => {
+    const savedFleet: FleetVehicleAllocationItem[] | undefined =
+      (itemOrProduct as QuoteItem)?.fleetAllocations ||
+      (itemOrProduct as QuoteItem)?.fleetSnapshot?.selectedVehicles ||
+      existingConfig.fleetAllocations ||
+      existingConfig.fleetSnapshot?.selectedVehicles;
 
-  const vehicleName = selectedVehicle?.name || 'Selected Vehicle';
-  const vehicleType = selectedVehicle?.type || product?.vehicleTypeSnapshot || 'Executive MPV';
-  
-  const totalPax = adults + children;
+    if (Array.isArray(savedFleet) && savedFleet.length > 0) {
+      return savedFleet.map(a => {
+        const opt = eligibleResult.eligibleVehicles.find(o => o.vehicle.id === a.vehicleId);
+        if (opt) {
+          return buildAllocationItemFromOption(opt, a.quantity || 1, a.assignedPassengers || 0);
+        }
+        return a;
+      });
+    }
 
-  // Match exact step 3 pricing tier
-  const matchedTier = useMemo(() => {
-    return step3Tiers.find(t => {
-      const vId = t.fleetId || t.vehicleId;
-      const idMatches = !vId || vId === selectedVehicleId || (selectedVehicle && vId === selectedVehicle.id);
-      return idMatches &&
-             totalPax >= t.minPax &&
-             totalPax <= t.maxPax;
-    });
-  }, [step3Tiers, selectedVehicleId, selectedVehicle, totalPax]);
+    const legacyVehicleId =
+      existingConfig.vehicleId ||
+      existingConfig.assetId ||
+      (itemOrProduct as QuoteItem)?.vehicleId;
+    if (legacyVehicleId) {
+      const opt = eligibleResult.eligibleVehicles.find(o => o.vehicle.id === legacyVehicleId);
+      if (opt) {
+        const neededQty = Math.max(1, Math.ceil(totalPax / opt.capacity.usablePassengerCapacity));
+        return distributePassengersAcrossFleet(
+          [buildAllocationItemFromOption(opt, neededQty, totalPax)],
+          totalPax
+        );
+      }
+    }
 
-  // Capacity validation
-  const hasMatchedTier = step3Tiers.length === 0 || Boolean(matchedTier);
-  const masterCapacity = matchedTier ? (matchedTier.maxPax || matchedTier.maxPassengers || selectedVehicle?.maxCapacity || 5) : (selectedVehicle?.maxCapacity || 5);
-  const isCapacityExceeded = !hasMatchedTier || totalPax > masterCapacity;
-  const maxLuggage = Number(selectedVehicle?.luggageCapacity) || Number(product?.vehicleConfig?.maxLuggage) || 4;
-  const isLuggageExceeded = checkedLuggageCount > maxLuggage;
+    if (recommendation.recommended) {
+      return recommendation.recommended.allocations;
+    }
+
+    const firstPriced = eligibleResult.pricedVehicles[0];
+    if (firstPriced) {
+      const qty = Math.max(1, Math.ceil(totalPax / firstPriced.capacity.usablePassengerCapacity));
+      return distributePassengersAcrossFleet(
+        [buildAllocationItemFromOption(firstPriced, qty, totalPax)],
+        totalPax
+      );
+    }
+
+    return [];
+  });
+
+  // Automatic upward AND downward vehicle-tier / fleet-combination switching when pax changes
+  useEffect(() => {
+    if (allocationMode === 'AUTO_RECOMMENDED') {
+      if (recommendation.recommended) {
+        setAllocations(recommendation.recommended.allocations);
+      }
+    } else {
+      // Preserve deliberate manual override, updating passenger distribution cleanly to match new totalPax
+      setAllocations(prev => {
+        if (prev.length === 0) return prev;
+        return distributePassengersAcrossFleet(prev, totalPax);
+      });
+    }
+  }, [totalPax, allocationMode, recommendation.recommended]);
+
+  // Handlers for multi-vehicle management
+  const handleSelectCombination = useCallback(
+    (candidate: FleetCombinationCandidate, mode: 'AUTO_RECOMMENDED' | 'MANUAL_OVERRIDE') => {
+      setAllocationMode(mode);
+      setAllocations(distributePassengersAcrossFleet(candidate.allocations, totalPax));
+    },
+    [totalPax]
+  );
+
+  const handleResetToRecommended = useCallback(() => {
+    setAllocationMode('AUTO_RECOMMENDED');
+    if (recommendation.recommended) {
+      setAllocations(recommendation.recommended.allocations);
+    }
+  }, [recommendation.recommended]);
+
+  const handleAddVehicle = useCallback(
+    (option: EligibleFleetVehicleOption) => {
+      setAllocationMode('MANUAL_OVERRIDE');
+      setAllocations(prev => {
+        const existingIdx = prev.findIndex(a => a.vehicleId === option.vehicle.id);
+        let next: FleetVehicleAllocationItem[];
+        if (existingIdx >= 0) {
+          next = prev.map((a, idx) =>
+            idx === existingIdx ? { ...a, quantity: a.quantity + 1 } : a
+          );
+        } else {
+          next = [...prev, buildAllocationItemFromOption(option, 1, 0)];
+        }
+        return distributePassengersAcrossFleet(next, totalPax);
+      });
+    },
+    [totalPax]
+  );
+
+  const handleUpdateQuantity = useCallback(
+    (vehicleId: string, nextQuantity: number) => {
+      setAllocationMode('MANUAL_OVERRIDE');
+      setAllocations(prev => {
+        if (nextQuantity <= 0) {
+          const filtered = prev.filter(a => a.vehicleId !== vehicleId);
+          return distributePassengersAcrossFleet(filtered, totalPax);
+        }
+        const updated = prev.map(a =>
+          a.vehicleId === vehicleId ? { ...a, quantity: nextQuantity } : a
+        );
+        return distributePassengersAcrossFleet(updated, totalPax);
+      });
+    },
+    [totalPax]
+  );
+
+  const handleRemoveVehicle = useCallback(
+    (vehicleId: string) => {
+      setAllocationMode('MANUAL_OVERRIDE');
+      setAllocations(prev => {
+        const filtered = prev.filter(a => a.vehicleId !== vehicleId);
+        return distributePassengersAcrossFleet(filtered, totalPax);
+      });
+    },
+    [totalPax]
+  );
+
+  const handleUpdateAssignedPassengers = useCallback((vehicleId: string, nextAssigned: number) => {
+    setAllocationMode('MANUAL_OVERRIDE');
+    setAllocations(prev =>
+      prev.map(a =>
+        a.vehicleId === vehicleId
+          ? {
+              ...a,
+              assignedPassengers: Math.max(
+                0,
+                Math.min(a.quantity * a.usablePassengerCapacity, nextAssigned)
+              )
+            }
+          : a
+      )
+    );
+  }, []);
+
+  const handleAutoDistributePassengers = useCallback(() => {
+    setAllocations(prev => distributePassengersAcrossFleet(prev, totalPax));
+  }, [totalPax]);
 
   // Authoritative Product Upsells (Layer 2)
-  const availableUpsells = useMemo(() => {
-    return getActiveUpsellsForProduct(product);
-  }, [product]);
+  const availableUpsells = useMemo(() => getActiveUpsellsForProduct(product), [product]);
 
   const toggleAddon = (addonId: string) => {
-    setSelectedAddons(prev => 
+    setSelectedAddons(prev =>
       prev.includes(addonId) ? prev.filter(id => id !== addonId) : [...prev, addonId]
     );
   };
 
-  // Centralized Authoritative Pricing Calculation via Central Pricing Engine
-  const pricingFn = user?.role === 'B2B_AGENT' ? calculateProductPriceForAgent : calculateProductPrice;
-
+  // Centralized Multi-Vehicle Pricing Calculation via Central Pricing Engine (Transfers ONLY)
   const pricing = useMemo(() => {
     if (!product) {
       return {
@@ -244,31 +466,26 @@ export const TransferConfigurator: React.FC<TransferConfiguratorProps> = ({
         baseSelling: 0,
         addonsCost: 0,
         currency,
-        matchedTier: undefined,
+        fleetPricingBreakdown: [] as FleetVehiclePricingLine[],
+        calcResult: undefined as any,
         pricingError: 'Product record unavailable.' as string | null
       };
     }
 
-    if (step3Tiers.length > 0 && !matchedTier) {
+    if (allocations.length === 0) {
       return {
         grossSellingPrice: 0,
         finalPrice: 0,
         baseSelling: 0,
         addonsCost: 0,
         currency,
-        matchedTier: undefined,
-        pricingError: `No pricing configured for ${vehicleName} for ${totalPax} passengers.`
+        fleetPricingBreakdown: [] as FleetVehiclePricingLine[],
+        calcResult: undefined as any,
+        pricingError: 'Select at least one active vehicle from Authoritative Master Inventory.'
       };
     }
 
     try {
-      const agencyOverrideParams = {
-        ...(agencyPricingOverride?.companyId ? { companyId: agencyPricingOverride.companyId } : {}),
-        ...(agencyPricingOverride?.agencyName ? { agencyName: agencyPricingOverride.agencyName } : {}),
-        ...(agencyPricingOverride?.productLevelMarginEnabled !== undefined ? { productLevelMarginEnabled: agencyPricingOverride.productLevelMarginEnabled } : {}),
-        ...(agencyPricingOverride?.agentLevelMarginPercent !== undefined ? { customAgentMarginPercent: agencyPricingOverride.agentLevelMarginPercent } : {})
-      };
-
       const calc = pricingFn(product, {
         productId: product.id,
         pricingTier: user && user.role !== 'PUBLIC' ? 'B2B' : 'B2C',
@@ -280,7 +497,9 @@ export const TransferConfigurator: React.FC<TransferConfiguratorProps> = ({
         user,
         selectedAddonIds: selectedAddons,
         selectedUpsellIds: selectedAddons,
-        vehicleId: selectedVehicle?.id || selectedVehicleId,
+        fleetCategory: 'Transfers',
+        fleetAllocations: toFleetAllocationRequestItems(allocations),
+        vehicleId: allocations[0]?.vehicleId,
         ...agencyOverrideParams
       } as any);
 
@@ -291,8 +510,12 @@ export const TransferConfigurator: React.FC<TransferConfiguratorProps> = ({
           baseSelling: 0,
           addonsCost: 0,
           currency,
-          matchedTier,
-          pricingError: (calc as any).fxDetails.validationError || `FX conversion rate unavailable for ${product.currency || 'USD'} → ${currency}.`
+          fleetPricingBreakdown: [] as FleetVehiclePricingLine[],
+          calcResult: calc,
+          pricingError:
+            (calc as any).fxDetails.validationError ||
+            (calc as any).fxDetails.error ||
+            `FX conversion rate unavailable for ${product.currency || 'USD'} → ${currency}.`
         };
       }
 
@@ -305,8 +528,8 @@ export const TransferConfigurator: React.FC<TransferConfiguratorProps> = ({
         finalPrice,
         baseSelling,
         addonsCost,
-        currency: calc.currency,
-        matchedTier,
+        currency: calc.currency || currency,
+        fleetPricingBreakdown: (calc.fleetPricingBreakdown || []) as FleetVehiclePricingLine[],
         calcResult: calc,
         pricingError: null as string | null
       };
@@ -317,16 +540,41 @@ export const TransferConfigurator: React.FC<TransferConfiguratorProps> = ({
         baseSelling: 0,
         addonsCost: 0,
         currency,
-        matchedTier,
-        pricingError: err?.message || 'Unable to calculate transfer price.'
+        fleetPricingBreakdown: [] as FleetVehiclePricingLine[],
+        calcResult: undefined as any,
+        pricingError: err?.message || 'Unable to calculate transfer fleet price.'
       };
     }
-  }, [product, pricingFn, step3Tiers.length, matchedTier, vehicleName, totalPax, adults, children, infants, travelDate, selectedAddons, selectedVehicle?.id, selectedVehicleId, currency, user, agencyPricingOverride]);
+  }, [
+    product,
+    allocations,
+    pricingFn,
+    user,
+    adults,
+    children,
+    infants,
+    travelDate,
+    currency,
+    selectedAddons,
+    agencyOverrideParams
+  ]);
+
+  // Real-time multi-vehicle fleet validation
+  const validation = useMemo(
+    () =>
+      validateFleetAllocation(allocations, totalPax, eligibleResult.eligibleVehicles, {
+        totalLuggage: checkedLuggageCount,
+        fxError: pricing.pricingError || undefined
+      }),
+    [allocations, totalPax, eligibleResult.eligibleVehicles, checkedLuggageCount, pricing.pricingError]
+  );
 
   if (!isOpen || !product) return null;
 
+  const isSubmitDisabled = !validation.isValid || Boolean(pricing.pricingError);
+
   const handleSave = () => {
-    if (isCapacityExceeded || pricing.pricingError) return;
+    if (isSubmitDisabled) return;
 
     const configIdentity = generateConfigurationIdentity(
       'Transfers',
@@ -334,28 +582,60 @@ export const TransferConfigurator: React.FC<TransferConfiguratorProps> = ({
       existingConfig.configuration_id
     );
 
-    const selectedUpsellSnapshots = selectedAddons.map(id => {
-      const found = availableUpsells.find(u => u.id === id);
-      if (!found) return null;
-      return createUpsellSnapshot(found, adults + children);
-    }).filter(Boolean);
+    const selectedUpsellSnapshots = selectedAddons
+      .map(id => {
+        const found = availableUpsells.find(u => u.id === id);
+        if (!found) return null;
+        return createUpsellSnapshot(found, totalPax);
+      })
+      .filter(Boolean);
+
+    const fleetSnapshot = buildMultiVehicleFleetSnapshot({
+      configurationId: configIdentity.configuration_id,
+      configuratorType: 'TRANSFER',
+      productCategoryId: 'Transfers',
+      primaryProduct: product,
+      allocations,
+      pricingBreakdown: pricing.fleetPricingBreakdown,
+      totalPassengers: totalPax,
+      combinedFinalSellingPrice: pricing.finalPrice,
+      currency: pricing.currency,
+      nativeCurrency: pricing.calcResult?.nativeCurrency || product.currency,
+      fxDetails: pricing.calcResult?.fxDetails,
+      allocationMode,
+      pricingConfigVersion: (product as any).marginConfigVersion || (product as any).version || 1
+    });
+
+    const fleetLabel = formatFleetSummaryLabel(fleetSnapshot.selectedVehicles);
+    const primaryAlloc = fleetSnapshot.selectedVehicles[0];
+    const primaryVehicleId = primaryAlloc?.vehicleId || '';
+    const vehicleTypeSummary =
+      fleetSnapshot.selectedVehicles.length > 1
+        ? `Mixed Fleet (${fleetSnapshot.selectedVehicles.length} Vehicle Types)`
+        : primaryAlloc?.vehicleTypeSnapshot || product.vehicleTypeSnapshot || 'Executive MPV';
 
     const configurationPayload = {
       ...configIdentity,
       fromHub: originHubName,
       toHub: destinationHubName,
       assetType: 'VEHICLE',
-      assetId: selectedVehicle?.id || selectedVehicleId,
-      assetName: selectedVehicle?.name || vehicleName,
-      assetModel: selectedVehicle?.model || vehicleName,
-      assetClassification: vehicleType,
-      supplierId: selectedVehicle?.supplierId || product.supplierId,
-      supplierName: selectedVehicle?.supplierName || product.supplierName,
-      vehicleId: selectedVehicle?.id || selectedVehicleId,
-      vehicleName: selectedVehicle?.name || vehicleName,
-      vehicleType,
-      masterCapacity,
-      maxLuggage,
+      assetId: primaryVehicleId,
+      assetName: fleetLabel,
+      assetModel: fleetLabel,
+      assetClassification: vehicleTypeSummary,
+      supplierId: product.supplierId,
+      supplierName: product.supplierName,
+      vehicleId: primaryVehicleId,
+      vehicleName: fleetLabel,
+      vehicleType: vehicleTypeSummary,
+      vehicleCount: fleetSnapshot.totalVehicles,
+      masterCapacity: fleetSnapshot.totalFleetCapacity,
+      vehicleSeaterCapacity: fleetSnapshot.totalFleetCapacity,
+      maxLuggage: fleetSnapshot.totalLuggageCapacity,
+      luggageCapacity: `${fleetSnapshot.totalLuggageCapacity} Suitcases`,
+      fleetAllocations: fleetSnapshot.selectedVehicles,
+      fleetSnapshot,
+      allocationMode,
       travelDate,
       pickupTime,
       flightNumber,
@@ -369,74 +649,54 @@ export const TransferConfigurator: React.FC<TransferConfiguratorProps> = ({
       selectedAddons,
       selectedUpsellSnapshots,
       specialInstructions,
-      pricingSummary: pricing,
-      matchedTierId: matchedTier?.id || null
+      pricingSummary: pricing
     };
 
-    const activeVehicleId = selectedVehicle?.id || selectedVehicleId;
-    const activeVehicleName = selectedVehicle?.name || vehicleName;
+    const notesSummary = `${originHubName} ➔ ${destinationHubName} (${fleetLabel} • ${fleetSnapshot.totalVehicles} ${fleetSnapshot.totalVehicles === 1 ? 'Vehicle' : 'Vehicles'} / ${fleetSnapshot.totalFleetCapacity} Usable Seats) ${flightNumber ? `| Flight: ${flightNumber}` : ''}. ${specialInstructions}`.trim();
+
+    const commonPayload = {
+      adults,
+      children,
+      infants,
+      travelDate,
+      serviceTime: pickupTime,
+      notes: notesSummary,
+      selectedAddonIds: selectedAddons,
+      selectedUpsellIds: selectedAddons,
+      selectedUpsellSnapshots: selectedUpsellSnapshots as any,
+      configuration_id: configIdentity.configuration_id,
+      configuration_snapshot: configurationPayload,
+      pricing_snapshot: pricing,
+      currency_snapshot: pricing.currency,
+      category: 'Transfers',
+      service_type: 'TRANSFER_CONFIGURATOR',
+      vehicleId: primaryVehicleId,
+      vehicleNameSnapshot: fleetLabel,
+      vehicleTypeSnapshot: vehicleTypeSummary,
+      vehicleCapacitySnapshot: fleetSnapshot.totalFleetCapacity,
+      fleetAllocations: fleetSnapshot.selectedVehicles,
+      fleetSnapshot,
+      metadata: {
+        configuration_payload: configurationPayload,
+        configurator_type: 'TRANSFER_CONFIGURATOR',
+        vehicleId: primaryVehicleId,
+        vehicleName: fleetLabel,
+        fleetAllocations: fleetSnapshot.selectedVehicles,
+        fleetSnapshot
+      }
+    };
 
     if (isEditing && existingQuoteItemId) {
-      updateQuoteItem(existingQuoteItemId, product, {
-        adults,
-        children,
-        infants,
-        travelDate,
-        serviceTime: pickupTime,
-        notes: `${originHubName} ➔ ${destinationHubName} (${activeVehicleName}) ${flightNumber ? `| Flight: ${flightNumber}` : ''}. ${specialInstructions}`,
-        selectedAddonIds: selectedAddons,
-        selectedUpsellIds: selectedAddons,
-        selectedUpsellSnapshots: selectedUpsellSnapshots as any,
-        configuration_id: configIdentity.configuration_id,
-        configuration_snapshot: configurationPayload,
-        pricing_snapshot: pricing,
-        currency_snapshot: pricing.currency,
-        category: 'Transfers',
-        service_type: 'TRANSFER_CONFIGURATOR',
-        vehicleId: activeVehicleId,
-        vehicleNameSnapshot: activeVehicleName,
-        vehicleTypeSnapshot: vehicleType,
-        vehicleCapacitySnapshot: masterCapacity,
-        metadata: {
-          configuration_payload: configurationPayload,
-          configurator_type: 'TRANSFER_CONFIGURATOR',
-          vehicleId: activeVehicleId,
-          vehicleName: activeVehicleName
-        }
-      });
+      updateQuoteItem(existingQuoteItemId, product, commonPayload);
     } else {
       addProductToQuote(product, {
-        adults,
-        children,
-        infants,
-        travelDate,
-        serviceTime: pickupTime,
-        notes: `${originHubName} ➔ ${destinationHubName} (${activeVehicleName}) ${flightNumber ? `| Flight: ${flightNumber}` : ''}. ${specialInstructions}`,
-        selectedAddonIds: selectedAddons,
-        selectedUpsellIds: selectedAddons,
-        selectedUpsellSnapshots: selectedUpsellSnapshots as any,
-        openDrawer: portalOrigin !== 'B2B_QUOTE_BUILDER' && portalOrigin !== 'ADMIN_CMS',
-        configuration_id: configIdentity.configuration_id,
-        configuration_snapshot: configurationPayload,
-        pricing_snapshot: pricing,
-        currency_snapshot: pricing.currency,
-        category: 'Transfers',
-        service_type: 'TRANSFER_CONFIGURATOR',
-        vehicleId: activeVehicleId,
-        vehicleNameSnapshot: activeVehicleName,
-        vehicleTypeSnapshot: vehicleType,
-        vehicleCapacitySnapshot: masterCapacity,
-        metadata: {
-          configuration_payload: configurationPayload,
-          configurator_type: 'TRANSFER_CONFIGURATOR',
-          vehicleId: activeVehicleId,
-          vehicleName: activeVehicleName
-        }
+        ...commonPayload,
+        openDrawer: portalOrigin !== 'B2B_QUOTE_BUILDER' && portalOrigin !== 'ADMIN_CMS'
       });
     }
 
     if (onSuccess) {
-      onSuccess({ product, configurationPayload, pricing });
+      onSuccess({ product, configurationPayload, fleetSnapshot, pricing });
     }
     onClose();
   };
@@ -444,7 +704,6 @@ export const TransferConfigurator: React.FC<TransferConfiguratorProps> = ({
   return (
     <div className="fixed inset-0 z-50 bg-slate-950/75 backdrop-blur-xs flex items-center justify-center p-3 sm:p-4 overflow-y-auto animate-in fade-in duration-150">
       <div className="bg-white rounded-3xl max-w-2xl w-full overflow-hidden shadow-2xl border border-slate-200 flex flex-col max-h-[92vh] my-auto">
-        
         {/* MODAL HEADER */}
         <div className="bg-slate-900 text-white p-4 sm:p-5 flex items-center justify-between shrink-0 border-b border-slate-800">
           <div className="flex items-center space-x-3 min-w-0">
@@ -476,15 +735,14 @@ export const TransferConfigurator: React.FC<TransferConfiguratorProps> = ({
 
         {/* MODAL BODY (SCROLLABLE) */}
         <div className="p-4 sm:p-6 overflow-y-auto space-y-5">
-          
-          {/* LAYER 1: PRODUCT INFORMATION & VEHICLE SELECTION */}
-          <div className="bg-slate-50 rounded-2xl p-4 border border-slate-200/80 space-y-3">
+          {/* LAYER 1: ROUTE & DYNAMIC MULTI-VEHICLE FLEET SELECTION */}
+          <div className="bg-slate-50 rounded-2xl p-4 border border-slate-200/80 space-y-3.5">
             <div className="flex items-center justify-between">
               <span className="text-[11px] font-bold text-slate-500 uppercase tracking-wider">
-                1. Product Route & Vehicle Selection
+                1. Transfer Route & Fleet Allocation
               </span>
               <span className="text-[10px] text-[#00C6A6] bg-slate-900 px-2 py-0.5 rounded-md border border-slate-800 font-bold uppercase">
-                Step 3 Dynamic Pricing Assets
+                Authoritative Master Inventory
               </span>
             </div>
 
@@ -493,53 +751,44 @@ export const TransferConfigurator: React.FC<TransferConfiguratorProps> = ({
               <div className="flex items-center space-x-2 min-w-0">
                 <MapPin className="w-4 h-4 text-[#00C6A6] shrink-0" />
                 <div className="text-xs font-bold text-slate-800 truncate">
-                  <span className="text-slate-500 font-normal">From: </span>{originHubName}
+                  <span className="text-slate-500 font-normal">From: </span>
+                  {originHubName}
                 </div>
               </div>
               <ArrowRight className="w-4 h-4 text-slate-300 hidden sm:block shrink-0" />
               <div className="flex items-center space-x-2 min-w-0">
                 <MapPin className="w-4 h-4 text-cyan-600 shrink-0" />
                 <div className="text-xs font-bold text-slate-800 truncate">
-                  <span className="text-slate-500 font-normal">To: </span>{destinationHubName}
+                  <span className="text-slate-500 font-normal">To: </span>
+                  {destinationHubName}
                 </div>
               </div>
             </div>
 
-            {/* Dynamic Vehicle Selection Dropdown */}
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
-              <div>
-                <label className="text-xs font-bold text-slate-700 block mb-1">
-                  Select Fleet Vehicle *
-                </label>
-                <select
-                  value={selectedVehicleId}
-                  onChange={e => setSelectedVehicleId(e.target.value)}
-                  className="w-full p-2.5 bg-white border border-slate-200 rounded-xl text-xs font-bold text-[#00C6A6] focus:outline-none focus:border-[#00C6A6]"
-                >
-                  {availableVehicles.map(v => (
-                    <option key={v.id} value={v.id}>
-                      {v.name}
-                    </option>
-                  ))}
-                </select>
-              </div>
-
-              <div className="grid grid-cols-2 gap-2 text-xs">
-                <div className="bg-white p-2.5 rounded-xl border border-slate-200">
-                  <span className="text-[10px] text-slate-400 block uppercase font-bold">Capacity Range</span>
-                  <span className="text-[#00C6A6] font-bold block mt-0.5">
-                    {matchedTier ? `${matchedTier.minPax}–${matchedTier.maxPax} Pax` : `${selectedVehicle?.maxCapacity || masterCapacity} Pax`}
-                  </span>
-                </div>
-                <div className="bg-white p-2.5 rounded-xl border border-slate-200">
-                  <span className="text-[10px] text-slate-400 block uppercase font-bold">Max Luggage</span>
-                  <span className="text-slate-700 font-semibold block mt-0.5">{maxLuggage} Large Bags</span>
-                </div>
-              </div>
-            </div>
+            {/* Multi-Vehicle Fleet Allocator */}
+            <MultiVehicleFleetSelector
+              accentTheme="teal"
+              category="Transfers"
+              totalPassengers={totalPax}
+              eligibleResult={eligibleResult}
+              allocations={allocations}
+              allocationMode={allocationMode}
+              recommendation={recommendation}
+              validation={validation}
+              pricingBreakdown={pricing.fleetPricingBreakdown}
+              unitPriceByVehicleId={unitPriceByVehicleId}
+              currency={pricing.currency}
+              onSelectCombination={handleSelectCombination}
+              onAddVehicle={handleAddVehicle}
+              onUpdateQuantity={handleUpdateQuantity}
+              onRemoveVehicle={handleRemoveVehicle}
+              onUpdateAssignedPassengers={handleUpdateAssignedPassengers}
+              onAutoDistributePassengers={handleAutoDistributePassengers}
+              onResetToRecommended={handleResetToRecommended}
+            />
           </div>
 
-          {/* LAYER 3: TRAVEL / BOOKING DETAILS */}
+          {/* LAYER 2: TRAVEL & TRANSACTION DETAILS */}
           <div className="bg-slate-50 rounded-2xl p-4 border border-slate-200/80 space-y-4">
             <span className="text-[11px] font-bold text-slate-500 uppercase tracking-wider block">
               2. Travel & Transaction Details
@@ -608,20 +857,24 @@ export const TransferConfigurator: React.FC<TransferConfiguratorProps> = ({
             {/* Passenger & Luggage Counts */}
             <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 pt-1">
               <div>
-                <label className="text-[11px] font-semibold text-slate-600 block mb-1">Adults (12+)</label>
+                <label className="text-[11px] font-semibold text-slate-600 block mb-1">
+                  Adults (12+)
+                </label>
                 <div className="flex items-center space-x-1.5 bg-white p-1 rounded-xl border border-slate-200">
                   <button
                     type="button"
                     onClick={() => setAdults(Math.max(1, adults - 1))}
-                    className="p-1 rounded-lg hover:bg-slate-100 text-slate-600"
+                    className="p-1 rounded-lg hover:bg-slate-100 text-slate-600 cursor-pointer"
                   >
                     <Minus className="w-3.5 h-3.5" />
                   </button>
-                  <span className="flex-1 text-center font-bold text-xs text-slate-900">{adults}</span>
+                  <span className="flex-1 text-center font-bold text-xs text-slate-900">
+                    {adults}
+                  </span>
                   <button
                     type="button"
                     onClick={() => setAdults(adults + 1)}
-                    className="p-1 rounded-lg hover:bg-slate-100 text-slate-600"
+                    className="p-1 rounded-lg hover:bg-slate-100 text-slate-600 cursor-pointer"
                   >
                     <Plus className="w-3.5 h-3.5" />
                   </button>
@@ -629,20 +882,24 @@ export const TransferConfigurator: React.FC<TransferConfiguratorProps> = ({
               </div>
 
               <div>
-                <label className="text-[11px] font-semibold text-slate-600 block mb-1">Children (2–11)</label>
+                <label className="text-[11px] font-semibold text-slate-600 block mb-1">
+                  Children (2–11)
+                </label>
                 <div className="flex items-center space-x-1.5 bg-white p-1 rounded-xl border border-slate-200">
                   <button
                     type="button"
                     onClick={() => setChildren(Math.max(0, children - 1))}
-                    className="p-1 rounded-lg hover:bg-slate-100 text-slate-600"
+                    className="p-1 rounded-lg hover:bg-slate-100 text-slate-600 cursor-pointer"
                   >
                     <Minus className="w-3.5 h-3.5" />
                   </button>
-                  <span className="flex-1 text-center font-bold text-xs text-slate-900">{children}</span>
+                  <span className="flex-1 text-center font-bold text-xs text-slate-900">
+                    {children}
+                  </span>
                   <button
                     type="button"
                     onClick={() => setChildren(children + 1)}
-                    className="p-1 rounded-lg hover:bg-slate-100 text-slate-600"
+                    className="p-1 rounded-lg hover:bg-slate-100 text-slate-600 cursor-pointer"
                   >
                     <Plus className="w-3.5 h-3.5" />
                   </button>
@@ -650,20 +907,24 @@ export const TransferConfigurator: React.FC<TransferConfiguratorProps> = ({
               </div>
 
               <div>
-                <label className="text-[11px] font-semibold text-slate-600 block mb-1">Checked Luggage</label>
+                <label className="text-[11px] font-semibold text-slate-600 block mb-1">
+                  Checked Luggage
+                </label>
                 <div className="flex items-center space-x-1.5 bg-white p-1 rounded-xl border border-slate-200">
                   <button
                     type="button"
                     onClick={() => setCheckedLuggageCount(Math.max(0, checkedLuggageCount - 1))}
-                    className="p-1 rounded-lg hover:bg-slate-100 text-slate-600"
+                    className="p-1 rounded-lg hover:bg-slate-100 text-slate-600 cursor-pointer"
                   >
                     <Minus className="w-3.5 h-3.5" />
                   </button>
-                  <span className="flex-1 text-center font-bold text-xs text-slate-900">{checkedLuggageCount}</span>
+                  <span className="flex-1 text-center font-bold text-xs text-slate-900">
+                    {checkedLuggageCount}
+                  </span>
                   <button
                     type="button"
                     onClick={() => setCheckedLuggageCount(checkedLuggageCount + 1)}
-                    className="p-1 rounded-lg hover:bg-slate-100 text-slate-600"
+                    className="p-1 rounded-lg hover:bg-slate-100 text-slate-600 cursor-pointer"
                   >
                     <Plus className="w-3.5 h-3.5" />
                   </button>
@@ -671,54 +932,33 @@ export const TransferConfigurator: React.FC<TransferConfiguratorProps> = ({
               </div>
 
               <div>
-                <label className="text-[11px] font-semibold text-slate-600 block mb-1">Hand Luggage</label>
+                <label className="text-[11px] font-semibold text-slate-600 block mb-1">
+                  Hand Luggage
+                </label>
                 <div className="flex items-center space-x-1.5 bg-white p-1 rounded-xl border border-slate-200">
                   <button
                     type="button"
                     onClick={() => setHandLuggageCount(Math.max(0, handLuggageCount - 1))}
-                    className="p-1 rounded-lg hover:bg-slate-100 text-slate-600"
+                    className="p-1 rounded-lg hover:bg-slate-100 text-slate-600 cursor-pointer"
                   >
                     <Minus className="w-3.5 h-3.5" />
                   </button>
-                  <span className="flex-1 text-center font-bold text-xs text-slate-900">{handLuggageCount}</span>
+                  <span className="flex-1 text-center font-bold text-xs text-slate-900">
+                    {handLuggageCount}
+                  </span>
                   <button
                     type="button"
                     onClick={() => setHandLuggageCount(handLuggageCount + 1)}
-                    className="p-1 rounded-lg hover:bg-slate-100 text-slate-600"
+                    className="p-1 rounded-lg hover:bg-slate-100 text-slate-600 cursor-pointer"
                   >
                     <Plus className="w-3.5 h-3.5" />
                   </button>
                 </div>
               </div>
             </div>
-
-            {/* Capacity Warning Banner */}
-            {isCapacityExceeded && (
-              <div className="bg-rose-50 border border-rose-200 rounded-xl p-3 flex items-start space-x-2.5 text-xs text-rose-800 animate-in fade-in">
-                <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
-                <div>
-                  <span className="font-bold block">Vehicle Capacity Mismatch</span>
-                  <span>
-                    {!hasMatchedTier 
-                      ? `No pricing configured for ${vehicleName} for ${totalPax} passengers.`
-                      : `The total passenger count (${totalPax} Pax) exceeds the maximum capacity (${masterCapacity} Seats) for ${vehicleName}. Please adjust passengers or select an appropriate Transfer Product.`
-                    }
-                  </span>
-                </div>
-              </div>
-            )}
-
-            {isLuggageExceeded && (
-              <div className="bg-amber-50 border border-amber-200 rounded-xl p-2.5 flex items-center space-x-2 text-xs text-amber-800">
-                <Info className="w-4 h-4 text-amber-600 shrink-0" />
-                <span>
-                  Checked luggage count ({checkedLuggageCount}) exceeds vehicle standard boot limit ({maxLuggage} bags).
-                </span>
-              </div>
-            )}
           </div>
 
-          {/* LAYER 2: OPTIONAL EXPERIENCE UPGRADES / UPSELLS */}
+          {/* LAYER 3: OPTIONAL EXPERIENCE UPGRADES / UPSELLS */}
           {availableUpsells.length > 0 && (
             <div className="bg-slate-50 rounded-2xl p-4 border border-slate-200/80 space-y-3">
               <div className="flex items-center justify-between">
@@ -745,9 +985,13 @@ export const TransferConfigurator: React.FC<TransferConfiguratorProps> = ({
                           : 'bg-white border-slate-200 text-slate-700 hover:border-slate-300'
                       }`}
                     >
-                      <div className={`w-4 h-4 rounded-md border flex items-center justify-center shrink-0 mt-0.5 ${
-                        isSelected ? 'bg-[#00C6A6] border-[#00C6A6] text-slate-950' : 'border-slate-300 bg-white'
-                      }`}>
+                      <div
+                        className={`w-4 h-4 rounded-md border flex items-center justify-center shrink-0 mt-0.5 ${
+                          isSelected
+                            ? 'bg-[#00C6A6] border-[#00C6A6] text-slate-950'
+                            : 'border-slate-300 bg-white'
+                        }`}
+                      >
                         {isSelected && <Check className="w-3 h-3 stroke-[3]" />}
                       </div>
                       <div className="flex-1 min-w-0">
@@ -760,9 +1004,13 @@ export const TransferConfigurator: React.FC<TransferConfiguratorProps> = ({
                               currency
                             );
                             if (!upMeta.isValid) {
-                              return <span className="text-rose-600 font-semibold">FX Unavailable</span>;
+                              return (
+                                <span className="text-rose-600 font-semibold">FX Unavailable</span>
+                              );
                             }
-                            return `+${formatCurrency(upMeta.convertedAmount, currency)} ${upsell.priceType === 'PER_BOOKING' ? '(Total)' : '/ person'}`;
+                            return `+${formatCurrency(upMeta.convertedAmount, currency)} ${
+                              upsell.priceType === 'PER_BOOKING' ? '(Total)' : '/ person'
+                            }`;
                           })()}
                         </div>
                       </div>
@@ -787,7 +1035,7 @@ export const TransferConfigurator: React.FC<TransferConfiguratorProps> = ({
             />
           </div>
 
-          {pricing.pricingError && !isCapacityExceeded && (
+          {pricing.pricingError && validation.isValid && (
             <div className="p-3 rounded-xl bg-rose-50 border border-rose-300 text-rose-900 text-xs flex items-start space-x-2">
               <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
               <span>{pricing.pricingError}</span>
@@ -799,16 +1047,18 @@ export const TransferConfigurator: React.FC<TransferConfiguratorProps> = ({
         <div className="bg-slate-900 text-white p-4 sm:p-5 border-t border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-3 shrink-0">
           <div>
             <span className="text-[10px] text-slate-400 uppercase tracking-wider block font-semibold">
-              Final Price
+              Final Fleet Price ({validation.totalVehicles}{' '}
+              {validation.totalVehicles === 1 ? 'Vehicle' : 'Vehicles'})
             </span>
             <div className="text-xl sm:text-2xl font-black text-[#00C6A6]">
-              {formatCurrency(pricing.grossSellingPrice, currency)}
+              {formatCurrency(pricing.grossSellingPrice, pricing.currency)}
             </div>
-            {selectedAddons.length > 0 && (
-              <span className="text-[10px] text-slate-400">
-                Includes {selectedAddons.length} selected upgrade{selectedAddons.length > 1 ? 's' : ''}
-              </span>
-            )}
+            <span className="text-[10px] text-slate-400 block">
+              {formatFleetSummaryLabel(allocations)}
+              {selectedAddons.length > 0
+                ? ` • +${selectedAddons.length} upgrade${selectedAddons.length > 1 ? 's' : ''}`
+                : ''}
+            </span>
           </div>
 
           <div className="flex items-center space-x-2.5 justify-end">
@@ -822,11 +1072,11 @@ export const TransferConfigurator: React.FC<TransferConfiguratorProps> = ({
             <button
               type="button"
               onClick={handleSave}
-              disabled={isCapacityExceeded || Boolean(pricing.pricingError)}
-              className={`px-6 py-2.5 rounded-xl text-xs font-black shadow-lg transition-all cursor-pointer flex items-center space-x-1.5 ${
-                isCapacityExceeded || Boolean(pricing.pricingError)
+              disabled={isSubmitDisabled}
+              className={`px-6 py-2.5 rounded-xl text-xs font-black shadow-lg transition-all flex items-center space-x-1.5 ${
+                isSubmitDisabled
                   ? 'bg-slate-800 text-slate-500 cursor-not-allowed border border-slate-700'
-                  : 'bg-[#00C6A6] text-slate-950 hover:bg-[#008972]'
+                  : 'bg-[#00C6A6] text-slate-950 hover:bg-[#008972] cursor-pointer'
               }`}
             >
               <Check className="w-4 h-4" />
@@ -834,7 +1084,6 @@ export const TransferConfigurator: React.FC<TransferConfiguratorProps> = ({
             </button>
           </div>
         </div>
-
       </div>
     </div>
   );

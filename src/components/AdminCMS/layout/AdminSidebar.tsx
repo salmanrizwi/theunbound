@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { 
   Home,
   LayoutDashboard,
@@ -837,11 +837,20 @@ export const AdminSidebar: React.FC<AdminSidebarProps> = ({
     </div>
   );
 
+  useEffect(() => {
+    if (!isMobileOpen || !onCloseMobile) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onCloseMobile();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [isMobileOpen, onCloseMobile]);
+
   return (
     <>
       {/* Desktop Sidebar (Fixed width, Sticky/Fixed to Viewport, Independent Navigation Scroll) */}
       <aside 
-        className={`hidden lg:flex flex-col bg-white border-r border-slate-200/90 shrink-0 h-screen sticky top-0 overflow-hidden z-30 shadow-2xs transition-all duration-300 ease-in-out ${
+        className={`hidden lg:flex flex-col bg-white border-r border-slate-200/90 shrink-0 h-screen h-[100dvh] sticky top-0 overflow-hidden z-30 shadow-2xs transition-all duration-300 ease-in-out ${
           isCollapsed ? 'w-18' : 'w-60 xl:w-64'
         }`}
       >
@@ -855,7 +864,7 @@ export const AdminSidebar: React.FC<AdminSidebarProps> = ({
             onClick={onCloseMobile}
             className="fixed inset-0 bg-slate-950/60 backdrop-blur-xs transition-opacity animate-in fade-in"
           />
-          <aside className="relative w-64 max-w-[80vw] bg-white h-full shadow-2xl z-50 flex flex-col animate-in slide-in-from-left duration-200">
+          <aside className="relative w-64 max-w-[80vw] bg-white h-full h-[100dvh] shadow-2xl z-50 flex flex-col animate-in slide-in-from-left duration-200 pb-safe">
             {sidebarContent}
           </aside>
         </div>

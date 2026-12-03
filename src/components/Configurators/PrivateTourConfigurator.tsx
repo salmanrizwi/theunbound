@@ -1,32 +1,50 @@
-import React, { useState, useMemo } from 'react';
-import { Product, QuoteItem, CurrencyCode, VehicleMaster } from '../../types';
+import React, { useState, useMemo, useEffect, useCallback } from 'react';
+import {
+  Product,
+  QuoteItem,
+  CurrencyCode,
+  FleetVehicleAllocationItem,
+  FleetVehiclePricingLine
+} from '../../types';
 import { useQuotation } from '../../context/QuotationContext';
 import { useAuth } from '../../context/AuthContext';
-import { formatCurrency, calculateProductPrice, calculateProductPriceForAgent } from '../../services/pricingEngine';
+import {
+  formatCurrency,
+  calculateProductPrice,
+  calculateProductPriceForAgent
+} from '../../services/pricingEngine';
 import { currencyEngine } from '../../services/currencyEngine';
-import { generateConfigurationIdentity, getActiveUpsellsForProduct, createUpsellSnapshot } from '../../services/configuratorRegistry';
-import { operationalMasterInventory } from '../../services/operationalMasterInventoryService';
-import { operationalAssetEligibility } from '../../services/operationalAssetEligibilityService';
+import {
+  generateConfigurationIdentity,
+  getActiveUpsellsForProduct,
+  createUpsellSnapshot
+} from '../../services/configuratorRegistry';
 import { canUserViewInternalCostBreakdown } from '../../services/permissionEngine';
-import { getInventoryDisplayName } from '../../utils/inventoryDisplayHelpers';
-import { 
-  X, 
-  Crown, 
-  Calendar, 
-  Clock, 
-  Users, 
-  MapPin, 
-  Car, 
-  Sparkles, 
-  ShieldCheck, 
-  Check, 
-  Plus, 
-  Minus, 
-  AlertTriangle,
-  Info,
-  Briefcase,
-  CheckCircle2,
-  AlertCircle
+import { AppDatabase } from '../../services/db';
+import {
+  buildAllocationItemFromOption,
+  buildMultiVehicleFleetSnapshot,
+  distributePassengersAcrossFleet,
+  EligibleFleetVehicleOption,
+  FleetCombinationCandidate,
+  formatFleetSummaryLabel,
+  getEligibleFleetForConfigurator,
+  recommendFleetCombinations,
+  toFleetAllocationRequestItems,
+  validateFleetAllocation
+} from '../../services/fleetAllocationEngine';
+import { MultiVehicleFleetSelector } from './MultiVehicleFleetSelector';
+import {
+  X,
+  Crown,
+  Calendar,
+  Clock,
+  MapPin,
+  Sparkles,
+  Check,
+  Plus,
+  Minus,
+  AlertTriangle
 } from 'lucide-react';
 
 export interface PrivateTourConfiguratorProps {
@@ -47,19 +65,9 @@ export interface PrivateTourConfiguratorProps {
 /**
  * ============================================================================
  * THEUNBOUND — PRIVATE TOUR CONFIGURATOR (Section 7)
- * Database-Driven Private Chauffeured Tour Configuration Engine
- * With Reusable Shared Vehicle Master Selection
+ * Database-Driven Private Chauffeured Tour Configuration Engine with Dynamic
+ * Multi-Vehicle Fleet Allocation & Strict Private Tours Category Pricing
  * ============================================================================
- * 
- * Rules:
- * - Product Management defines the Tour, Vehicle and base commercial pricing.
- * - Reuses existing Transfer Vehicle Master Inventory and Eligibility Rules.
- * - Layer 1: Read-only master information (Tour specifications, inclusions).
- * - Layer 2: Vehicle Selection & Capacity Validation (Master Fleet Inventory).
- * - Layer 3: Transaction details (Date, Start Time, Passenger Composition, Pickup).
- * - Layer 4: Genuine selectable options (Addons & Upsells).
- * - Price is calculated strictly via the central Pricing Engine.
- * - External B2B Agents never receive internal nett cost or margin leakage.
  */
 export const PrivateTourConfigurator: React.FC<PrivateTourConfiguratorProps> = ({
   isOpen,
@@ -81,15 +89,24 @@ export const PrivateTourConfigurator: React.FC<PrivateTourConfiguratorProps> = (
   const product: Product = itemOrProduct?.product || itemOrProduct;
   const isEditing = Boolean(existingQuoteItemId);
 
-  const existingConfig = (itemOrProduct as any)?.configuration_payload ||
-    (itemOrProduct as any)?.metadata?.configuration_payload || {};
+  const existingConfig =
+    (itemOrProduct as any)?.configuration_snapshot ||
+    (itemOrProduct as any)?.configuration_payload ||
+    (itemOrProduct as any)?.metadata?.configuration_payload ||
+    {};
 
   // Form State: Travel & Transaction Context
   const [travelDate, setTravelDate] = useState<string>(
-    existingConfig.travelDate || initialTravelDate || (itemOrProduct as QuoteItem)?.travelDate || new Date().toISOString().split('T')[0]
+    existingConfig.travelDate ||
+      initialTravelDate ||
+      (itemOrProduct as QuoteItem)?.travelDate ||
+      new Date().toISOString().split('T')[0]
   );
   const [serviceTime, setServiceTime] = useState<string>(
-    existingConfig.serviceTime || initialServiceTime || (itemOrProduct as QuoteItem)?.serviceTime || '09:00 AM'
+    existingConfig.serviceTime ||
+      initialServiceTime ||
+      (itemOrProduct as QuoteItem)?.serviceTime ||
+      '09:00 AM'
   );
   const [adults, setAdults] = useState<number>(
     existingConfig.adults ?? initialAdults ?? (itemOrProduct as QuoteItem)?.pax?.adults ?? 2
@@ -101,9 +118,7 @@ export const PrivateTourConfigurator: React.FC<PrivateTourConfiguratorProps> = (
     existingConfig.infants ?? initialInfants ?? (itemOrProduct as QuoteItem)?.pax?.infants ?? 0
   );
 
-  const [pickupLocation, setPickupLocation] = useState<string>(
-    existingConfig.pickupLocation || ''
-  );
+  const [pickupLocation, setPickupLocation] = useState<string>(existingConfig.pickupLocation || '');
   const [specialRequirements, setSpecialRequirements] = useState<string>(
     existingConfig.specialRequirements || initialNotes || (itemOrProduct as QuoteItem)?.notes || ''
   );
@@ -112,149 +127,309 @@ export const PrivateTourConfigurator: React.FC<PrivateTourConfiguratorProps> = (
     existingConfig.selectedAddons || (itemOrProduct as QuoteItem)?.selectedAddonIds || []
   );
 
-  const totalPax = adults + children;
+  const totalPax = Math.max(1, adults + children);
 
-  // Step 3 pricing tiers if product defines tiered vehicle pricing
-  const step3Tiers = useMemo(() => {
-    return (product?.tieredPricing || []).filter(t => t.status !== 'INACTIVE');
+  // Authoritative Master Fleet + Strict Private Tours Category Pricing
+  const eligibleResult = useMemo(() => {
+    if (!product) {
+      return {
+        category: 'Private Tours' as const,
+        eligibleVehicles: [],
+        pricedVehicles: [],
+        unpricedVehicles: [],
+        orphanVehicleWarnings: [],
+        inactiveVehicleWarnings: []
+      };
+    }
+    const allProducts = AppDatabase.getInstance().getProducts();
+    return getEligibleFleetForConfigurator(product, 'Private Tours', { allProducts });
   }, [product]);
 
-  // Load eligible active vehicles dynamically from Firestore-backed Master Inventory
-  const availableVehicles = useMemo(() => {
-    // 1. Get eligible active vehicles from central Master Inventory for this product / destination
-    const res = operationalAssetEligibility.getEligibleAssets({
-      product,
-      productType: 'Private Tours',
-      destinationId: product?.destinationId,
-      hubId: product?.hubId
-    });
-    const eligibleMasterVehicles = res.vehicles;
+  // Central Pricing Engine function (role-aware: strips nett for B2B Agents)
+  const pricingFn = user?.role === 'B2B_AGENT' ? calculateProductPriceForAgent : calculateProductPrice;
 
-    // 2. Identify referenced vehicle IDs in product's Step 3 tiers or product config
-    const tierVehicleIds = new Set<string>();
-    for (const t of step3Tiers) {
-      if (t.fleetId) tierVehicleIds.add(t.fleetId);
-      if (t.vehicleId) tierVehicleIds.add(t.vehicleId);
+  const agencyOverrideParams = useMemo(
+    () => ({
+      ...(agencyPricingOverride?.companyId ? { companyId: agencyPricingOverride.companyId } : {}),
+      ...(agencyPricingOverride?.agencyName ? { agencyName: agencyPricingOverride.agencyName } : {}),
+      ...(agencyPricingOverride?.productLevelMarginEnabled !== undefined
+        ? { productLevelMarginEnabled: agencyPricingOverride.productLevelMarginEnabled }
+        : {}),
+      ...(agencyPricingOverride?.agentLevelMarginPercent !== undefined
+        ? { customAgentMarginPercent: agencyPricingOverride.agentLevelMarginPercent }
+        : {})
+    }),
+    [agencyPricingOverride]
+  );
+
+  // Per-vehicle unit selling price map (Private Tours category ONLY)
+  const unitPriceByVehicleId = useMemo(() => {
+    const map: Record<string, number | undefined> = {};
+    if (!product) return map;
+    for (const opt of eligibleResult.pricedVehicles) {
+      try {
+        const calc = pricingFn(product, {
+          productId: product.id,
+          pricingTier: user && user.role !== 'PUBLIC' ? 'B2B' : 'B2C',
+          adults: Math.min(totalPax, opt.capacity.usablePassengerCapacity),
+          children: 0,
+          infants: 0,
+          travelDate,
+          targetCurrency: currency,
+          user,
+          fleetCategory: 'Private Tours',
+          fleetAllocations: [
+            {
+              vehicleId: opt.vehicle.id,
+              quantity: 1,
+              assignedPassengers: Math.min(totalPax, opt.capacity.usablePassengerCapacity),
+              productId: opt.pricing.productId,
+              pricingTierId: opt.pricing.pricingTierId
+            }
+          ],
+          ...agencyOverrideParams
+        } as any);
+        if ((calc as any)?.fxDetails?.isValid !== false) {
+          map[opt.vehicle.id] = calc.finalTotalSellingPrice;
+        }
+      } catch {
+        // Leave undefined if unpriceable
+      }
     }
-    if (product?.vehicleId) tierVehicleIds.add(product.vehicleId);
-    if (product?.vehicleConfig?.vehicleId) tierVehicleIds.add(product.vehicleConfig.vehicleId);
+    return map;
+  }, [product, eligibleResult.pricedVehicles, pricingFn, user, totalPax, travelDate, currency, agencyOverrideParams]);
 
-    let list = eligibleMasterVehicles.map(v => ({
-      id: v.id,
-      name: v.name,
-      model: v.model,
-      type: v.classification || v.type,
-      maxCapacity: v.seatingCapacity,
-      luggageCapacity: v.luggageCapacity || 4,
-      manufacturer: v.manufacturer,
-      supplierId: v.supplierId,
-      supplierName: v.supplierName,
-      isReferencedInProduct: tierVehicleIds.has(v.id),
-      status: v.status,
-      masterRecord: v
-    }));
-
-    if (list.length === 0) {
-      // Fallback to all active vehicles in operational inventory
-      list = operationalMasterInventory.getActiveVehicles().map(v => ({
-        id: v.id,
-        name: v.name,
-        model: v.model,
-        type: v.classification || v.type,
-        maxCapacity: v.seatingCapacity,
-        luggageCapacity: v.luggageCapacity || 4,
-        manufacturer: v.manufacturer,
-        supplierId: v.supplierId,
-        supplierName: v.supplierName,
-        isReferencedInProduct: tierVehicleIds.has(v.id),
-        status: v.status,
-        masterRecord: v
-      }));
-    }
-
-    // Sort: referenced in product first, then by ascending capacity
-    list.sort((a, b) => {
-      if (a.isReferencedInProduct && !b.isReferencedInProduct) return -1;
-      if (!a.isReferencedInProduct && b.isReferencedInProduct) return 1;
-      return a.maxCapacity - b.maxCapacity;
+  // Dynamic Recommendation Engine (automatically ranks single, multi-unit, and mixed fleets)
+  const recommendation = useMemo(() => {
+    return recommendFleetCombinations({
+      totalPassengers: totalPax,
+      eligibleResult,
+      maxAlternatives: 4,
+      evaluateCandidatePrice: candidateAllocations => {
+        try {
+          const calc = pricingFn(product, {
+            productId: product.id,
+            pricingTier: user && user.role !== 'PUBLIC' ? 'B2B' : 'B2C',
+            adults,
+            children,
+            infants,
+            travelDate,
+            targetCurrency: currency,
+            user,
+            fleetCategory: 'Private Tours',
+            fleetAllocations: toFleetAllocationRequestItems(candidateAllocations),
+            ...agencyOverrideParams
+          } as any);
+          if ((calc as any)?.fxDetails?.isValid === false) {
+            return {
+              totalSellingPrice: 0,
+              currency,
+              fxValid: false,
+              error:
+                (calc as any).fxDetails.validationError ||
+                (calc as any).fxDetails.error ||
+                `FX conversion rate unavailable for ${product.currency || 'USD'} → ${currency}.`
+            };
+          }
+          return {
+            totalSellingPrice: calc.finalTotalSellingPrice || 0,
+            currency: calc.currency || currency,
+            fxValid: true
+          };
+        } catch (err: any) {
+          return {
+            totalSellingPrice: 0,
+            currency,
+            fxValid: false,
+            error: err?.message || 'Unable to price candidate private tour fleet combination.'
+          };
+        }
+      }
     });
+  }, [
+    totalPax,
+    eligibleResult,
+    pricingFn,
+    product,
+    user,
+    adults,
+    children,
+    infants,
+    travelDate,
+    currency,
+    agencyOverrideParams
+  ]);
 
-    return list;
-  }, [step3Tiers, product]);
-
-  // State for selected vehicle (restores from draft or finds best fit)
-  const [selectedVehicleId, setSelectedVehicleId] = useState<string>(() => {
-    // 1. Existing configuration when editing or reopening a saved quote
-    if (existingConfig.vehicleId) return existingConfig.vehicleId;
-    if (existingConfig.assetId) return existingConfig.assetId;
-    if ((itemOrProduct as QuoteItem)?.vehicleId) return (itemOrProduct as QuoteItem).vehicleId!;
-    // 2. Product configured vehicle
-    if (product?.vehicleId) return product.vehicleId;
-    if (product?.vehicleConfig?.vehicleId) return product.vehicleConfig.vehicleId;
-    // 3. Match by tier if tier exists for initial pax
-    const initPax = (existingConfig.adults ?? initialAdults ?? (itemOrProduct as QuoteItem)?.pax?.adults ?? 2) +
-                    (existingConfig.children ?? initialChildren ?? (itemOrProduct as QuoteItem)?.pax?.children ?? 0);
-    const tierMatch = step3Tiers.find(t => initPax >= t.minPax && initPax <= t.maxPax && (t.fleetId || t.vehicleId));
-    if (tierMatch) return tierMatch.fleetId || tierMatch.vehicleId!;
-    // 4. Best-fit vehicle from available vehicles
-    const fit = availableVehicles.find(v => v.maxCapacity >= initPax);
-    return fit?.id || availableVehicles[0]?.id || '';
+  // Multi-vehicle fleet state (restores saved fleet allocations when editing, or auto-recommends)
+  const [allocationMode, setAllocationMode] = useState<'AUTO_RECOMMENDED' | 'MANUAL_OVERRIDE'>(() => {
+    const savedFleet =
+      (itemOrProduct as QuoteItem)?.fleetAllocations ||
+      (itemOrProduct as QuoteItem)?.fleetSnapshot?.selectedVehicles ||
+      existingConfig.fleetAllocations ||
+      existingConfig.fleetSnapshot?.selectedVehicles;
+    if (Array.isArray(savedFleet) && savedFleet.length > 0) return 'MANUAL_OVERRIDE';
+    if (isEditing && (existingConfig.vehicleId || (itemOrProduct as QuoteItem)?.vehicleId)) {
+      return 'MANUAL_OVERRIDE';
+    }
+    return 'AUTO_RECOMMENDED';
   });
 
-  // Check if restored vehicle is inactive or archived
-  const isSelectedVehicleInactive = useMemo(() => {
-    if (!selectedVehicleId) return false;
-    const v = operationalMasterInventory.getVehicleById(selectedVehicleId);
-    return v ? v.status !== 'ACTIVE' : false;
-  }, [selectedVehicleId]);
+  const [allocations, setAllocations] = useState<FleetVehicleAllocationItem[]>(() => {
+    const savedFleet: FleetVehicleAllocationItem[] | undefined =
+      (itemOrProduct as QuoteItem)?.fleetAllocations ||
+      (itemOrProduct as QuoteItem)?.fleetSnapshot?.selectedVehicles ||
+      existingConfig.fleetAllocations ||
+      existingConfig.fleetSnapshot?.selectedVehicles;
 
-  const selectedVehicle = useMemo(() => {
-    return availableVehicles.find(v => v.id === selectedVehicleId) || availableVehicles[0];
-  }, [availableVehicles, selectedVehicleId]);
+    if (Array.isArray(savedFleet) && savedFleet.length > 0) {
+      return savedFleet.map(a => {
+        const opt = eligibleResult.eligibleVehicles.find(o => o.vehicle.id === a.vehicleId);
+        if (opt) {
+          return buildAllocationItemFromOption(opt, a.quantity || 1, a.assignedPassengers || 0);
+        }
+        return a;
+      });
+    }
 
-  const vehicleName = selectedVehicle?.name || product?.vehicleNameSnapshot || product?.vehicleConfig?.vehicleModel || 'Executive Vehicle';
-  const vehicleType = selectedVehicle?.type || product?.vehicleTypeSnapshot || product?.vehicleConfig?.vehicleType || 'Executive MPV';
-  const masterCapacity = Number(selectedVehicle?.maxCapacity) || Number(product?.capacitySnapshot) || Number(product?.vehicleConfig?.maxSeats) || Number(product?.maxPax) || 7;
-  const luggageCapacity = Number(selectedVehicle?.luggageCapacity) || Number(product?.vehicleConfig?.maxLuggage) || 4;
+    const legacyVehicleId =
+      existingConfig.vehicleId ||
+      existingConfig.assetId ||
+      (itemOrProduct as QuoteItem)?.vehicleId;
+    if (legacyVehicleId) {
+      const opt = eligibleResult.eligibleVehicles.find(o => o.vehicle.id === legacyVehicleId);
+      if (opt) {
+        const neededQty = Math.max(1, Math.ceil(totalPax / opt.capacity.usablePassengerCapacity));
+        return distributePassengersAcrossFleet(
+          [buildAllocationItemFromOption(opt, neededQty, totalPax)],
+          totalPax
+        );
+      }
+    }
 
-  // Passenger capacity validation against authoritative vehicle master
-  const isCapacityExceeded = totalPax > masterCapacity;
+    if (recommendation.recommended) {
+      return recommendation.recommended.allocations;
+    }
 
-  // Check if any vehicle in fleet can accommodate the group
-  const maxFleetCapacity = useMemo(() => {
-    return availableVehicles.reduce((max, v) => Math.max(max, v.maxCapacity), 0);
-  }, [availableVehicles]);
-  const isExceedingAllFleetCapacity = totalPax > maxFleetCapacity && maxFleetCapacity > 0;
+    const firstPriced = eligibleResult.pricedVehicles[0];
+    if (firstPriced) {
+      const qty = Math.max(1, Math.ceil(totalPax / firstPriced.capacity.usablePassengerCapacity));
+      return distributePassengersAcrossFleet(
+        [buildAllocationItemFromOption(firstPriced, qty, totalPax)],
+        totalPax
+      );
+    }
 
-  // Suggest higher capacity vehicles if current is undersized
-  const higherCapacityVehicles = useMemo(() => {
-    if (!isCapacityExceeded) return [];
-    return availableVehicles.filter(v => v.maxCapacity >= totalPax && v.id !== selectedVehicleId);
-  }, [isCapacityExceeded, availableVehicles, totalPax, selectedVehicleId]);
+    return [];
+  });
 
-  // Match exact step 3 pricing tier if product defines tiered pricing
-  const matchedTier = useMemo(() => {
-    return step3Tiers.find(t => {
-      const vId = t.fleetId || t.vehicleId;
-      const idMatches = !vId || vId === selectedVehicleId || (selectedVehicle && vId === selectedVehicle.id);
-      return idMatches && totalPax >= t.minPax && totalPax <= t.maxPax;
-    }) || step3Tiers.find(t => totalPax >= t.minPax && totalPax <= t.maxPax);
-  }, [step3Tiers, selectedVehicleId, selectedVehicle, totalPax]);
+  // Automatic upward AND downward vehicle-tier / fleet-combination switching when pax changes
+  useEffect(() => {
+    if (allocationMode === 'AUTO_RECOMMENDED') {
+      if (recommendation.recommended) {
+        setAllocations(recommendation.recommended.allocations);
+      }
+    } else {
+      setAllocations(prev => {
+        if (prev.length === 0) return prev;
+        return distributePassengersAcrossFleet(prev, totalPax);
+      });
+    }
+  }, [totalPax, allocationMode, recommendation.recommended]);
+
+  // Handlers for multi-vehicle management
+  const handleSelectCombination = useCallback(
+    (candidate: FleetCombinationCandidate, mode: 'AUTO_RECOMMENDED' | 'MANUAL_OVERRIDE') => {
+      setAllocationMode(mode);
+      setAllocations(distributePassengersAcrossFleet(candidate.allocations, totalPax));
+    },
+    [totalPax]
+  );
+
+  const handleResetToRecommended = useCallback(() => {
+    setAllocationMode('AUTO_RECOMMENDED');
+    if (recommendation.recommended) {
+      setAllocations(recommendation.recommended.allocations);
+    }
+  }, [recommendation.recommended]);
+
+  const handleAddVehicle = useCallback(
+    (option: EligibleFleetVehicleOption) => {
+      setAllocationMode('MANUAL_OVERRIDE');
+      setAllocations(prev => {
+        const existingIdx = prev.findIndex(a => a.vehicleId === option.vehicle.id);
+        let next: FleetVehicleAllocationItem[];
+        if (existingIdx >= 0) {
+          next = prev.map((a, idx) =>
+            idx === existingIdx ? { ...a, quantity: a.quantity + 1 } : a
+          );
+        } else {
+          next = [...prev, buildAllocationItemFromOption(option, 1, 0)];
+        }
+        return distributePassengersAcrossFleet(next, totalPax);
+      });
+    },
+    [totalPax]
+  );
+
+  const handleUpdateQuantity = useCallback(
+    (vehicleId: string, nextQuantity: number) => {
+      setAllocationMode('MANUAL_OVERRIDE');
+      setAllocations(prev => {
+        if (nextQuantity <= 0) {
+          const filtered = prev.filter(a => a.vehicleId !== vehicleId);
+          return distributePassengersAcrossFleet(filtered, totalPax);
+        }
+        const updated = prev.map(a =>
+          a.vehicleId === vehicleId ? { ...a, quantity: nextQuantity } : a
+        );
+        return distributePassengersAcrossFleet(updated, totalPax);
+      });
+    },
+    [totalPax]
+  );
+
+  const handleRemoveVehicle = useCallback(
+    (vehicleId: string) => {
+      setAllocationMode('MANUAL_OVERRIDE');
+      setAllocations(prev => {
+        const filtered = prev.filter(a => a.vehicleId !== vehicleId);
+        return distributePassengersAcrossFleet(filtered, totalPax);
+      });
+    },
+    [totalPax]
+  );
+
+  const handleUpdateAssignedPassengers = useCallback((vehicleId: string, nextAssigned: number) => {
+    setAllocationMode('MANUAL_OVERRIDE');
+    setAllocations(prev =>
+      prev.map(a =>
+        a.vehicleId === vehicleId
+          ? {
+              ...a,
+              assignedPassengers: Math.max(
+                0,
+                Math.min(a.quantity * a.usablePassengerCapacity, nextAssigned)
+              )
+            }
+          : a
+      )
+    );
+  }, []);
+
+  const handleAutoDistributePassengers = useCallback(() => {
+    setAllocations(prev => distributePassengersAcrossFleet(prev, totalPax));
+  }, [totalPax]);
 
   // Authoritative Product Upsells (Layer 4)
-  const availableUpsells = useMemo(() => {
-    return getActiveUpsellsForProduct(product);
-  }, [product]);
+  const availableUpsells = useMemo(() => getActiveUpsellsForProduct(product), [product]);
 
   const toggleAddon = (id: string) => {
-    setSelectedAddons(prev => 
+    setSelectedAddons(prev =>
       prev.includes(id) ? prev.filter(x => x !== id) : [...prev, id]
     );
   };
 
-  // Centralized Authoritative Pricing Calculation
-  const pricingFn = user?.role === 'B2B_AGENT' ? calculateProductPriceForAgent : calculateProductPrice;
-
+  // Centralized Multi-Vehicle Pricing Calculation via Central Pricing Engine (Private Tours ONLY)
   const pricing = useMemo(() => {
     if (!product) {
       return {
@@ -262,21 +437,29 @@ export const PrivateTourConfigurator: React.FC<PrivateTourConfiguratorProps> = (
         finalPrice: 0,
         baseSelling: 0,
         addonsCost: 0,
-        currency,
         netCost: 0,
-        matchedTier,
+        currency,
+        fleetPricingBreakdown: [] as FleetVehiclePricingLine[],
+        calcResult: undefined as any,
         pricingError: 'Product record unavailable.' as string | null
       };
     }
 
-    try {
-      const agencyOverrideParams = {
-        ...(agencyPricingOverride?.companyId ? { companyId: agencyPricingOverride.companyId } : {}),
-        ...(agencyPricingOverride?.agencyName ? { agencyName: agencyPricingOverride.agencyName } : {}),
-        ...(agencyPricingOverride?.productLevelMarginEnabled !== undefined ? { productLevelMarginEnabled: agencyPricingOverride.productLevelMarginEnabled } : {}),
-        ...(agencyPricingOverride?.agentLevelMarginPercent !== undefined ? { customAgentMarginPercent: agencyPricingOverride.agentLevelMarginPercent } : {})
+    if (allocations.length === 0) {
+      return {
+        grossSellingPrice: 0,
+        finalPrice: 0,
+        baseSelling: 0,
+        addonsCost: 0,
+        netCost: 0,
+        currency,
+        fleetPricingBreakdown: [] as FleetVehiclePricingLine[],
+        calcResult: undefined as any,
+        pricingError: 'Select at least one active vehicle from Authoritative Master Inventory.'
       };
+    }
 
+    try {
       const calc = pricingFn(product, {
         productId: product.id,
         pricingTier: user && user.role !== 'PUBLIC' ? 'B2B' : 'B2C',
@@ -288,7 +471,9 @@ export const PrivateTourConfigurator: React.FC<PrivateTourConfiguratorProps> = (
         user,
         selectedAddonIds: selectedAddons,
         selectedUpsellIds: selectedAddons,
-        vehicleId: selectedVehicle?.id || selectedVehicleId,
+        fleetCategory: 'Private Tours',
+        fleetAllocations: toFleetAllocationRequestItems(allocations),
+        vehicleId: allocations[0]?.vehicleId,
         ...agencyOverrideParams
       } as any);
 
@@ -298,10 +483,14 @@ export const PrivateTourConfigurator: React.FC<PrivateTourConfiguratorProps> = (
           finalPrice: 0,
           baseSelling: 0,
           addonsCost: 0,
-          currency,
           netCost: 0,
-          matchedTier,
-          pricingError: (calc as any).fxDetails.validationError || `FX conversion rate unavailable for ${product.currency || 'USD'} → ${currency}.`
+          currency,
+          fleetPricingBreakdown: [] as FleetVehiclePricingLine[],
+          calcResult: calc,
+          pricingError:
+            (calc as any).fxDetails.validationError ||
+            (calc as any).fxDetails.error ||
+            `FX conversion rate unavailable for ${product.currency || 'USD'} → ${currency}.`
         };
       }
 
@@ -315,8 +504,8 @@ export const PrivateTourConfigurator: React.FC<PrivateTourConfiguratorProps> = (
         baseSelling,
         addonsCost,
         netCost: (calc as any).totalNetCost || 0,
-        currency: calc.currency,
-        matchedTier,
+        currency: calc.currency || currency,
+        fleetPricingBreakdown: (calc.fleetPricingBreakdown || []) as FleetVehiclePricingLine[],
         calcResult: calc,
         pricingError: null as string | null
       };
@@ -326,20 +515,44 @@ export const PrivateTourConfigurator: React.FC<PrivateTourConfiguratorProps> = (
         finalPrice: 0,
         baseSelling: 0,
         addonsCost: 0,
-        currency,
         netCost: 0,
-        matchedTier,
-        pricingError: err?.message || 'Unable to calculate price via central pricing engine.'
+        currency,
+        fleetPricingBreakdown: [] as FleetVehiclePricingLine[],
+        calcResult: undefined as any,
+        pricingError: err?.message || 'Unable to calculate private tour fleet price.'
       };
     }
-  }, [product, pricingFn, adults, children, infants, travelDate, selectedAddons, selectedVehicle?.id, selectedVehicleId, matchedTier, currency, user, agencyPricingOverride]);
+  }, [
+    product,
+    allocations,
+    pricingFn,
+    user,
+    adults,
+    children,
+    infants,
+    travelDate,
+    currency,
+    selectedAddons,
+    agencyOverrideParams
+  ]);
+
+  // Real-time multi-vehicle fleet validation
+  const validation = useMemo(
+    () =>
+      validateFleetAllocation(allocations, totalPax, eligibleResult.eligibleVehicles, {
+        fxError: pricing.pricingError || undefined
+      }),
+    [allocations, totalPax, eligibleResult.eligibleVehicles, pricing.pricingError]
+  );
 
   const canViewInternalCosts = canUserViewInternalCostBreakdown(user);
 
   if (!isOpen || !product) return null;
 
+  const isSubmitDisabled = !validation.isValid || Boolean(pricing.pricingError);
+
   const handleSave = () => {
-    if (isCapacityExceeded || isSelectedVehicleInactive || pricing.pricingError) return;
+    if (isSubmitDisabled) return;
 
     const configIdentity = generateConfigurationIdentity(
       'Private Tours',
@@ -347,26 +560,57 @@ export const PrivateTourConfigurator: React.FC<PrivateTourConfiguratorProps> = (
       existingConfig.configuration_id
     );
 
-    const selectedUpsellSnapshots = selectedAddons.map(id => {
-      const found = availableUpsells.find(u => u.id === id);
-      if (!found) return null;
-      return createUpsellSnapshot(found, adults + children);
-    }).filter(Boolean);
+    const selectedUpsellSnapshots = selectedAddons
+      .map(id => {
+        const found = availableUpsells.find(u => u.id === id);
+        if (!found) return null;
+        return createUpsellSnapshot(found, totalPax);
+      })
+      .filter(Boolean);
+
+    const fleetSnapshot = buildMultiVehicleFleetSnapshot({
+      configurationId: configIdentity.configuration_id,
+      configuratorType: 'PRIVATE_TOUR',
+      productCategoryId: 'Private Tours',
+      primaryProduct: product,
+      allocations,
+      pricingBreakdown: pricing.fleetPricingBreakdown,
+      totalPassengers: totalPax,
+      combinedFinalSellingPrice: pricing.finalPrice,
+      currency: pricing.currency,
+      nativeCurrency: pricing.calcResult?.nativeCurrency || product.currency,
+      fxDetails: pricing.calcResult?.fxDetails,
+      allocationMode,
+      pricingConfigVersion: (product as any).marginConfigVersion || (product as any).version || 1
+    });
+
+    const fleetLabel = formatFleetSummaryLabel(fleetSnapshot.selectedVehicles);
+    const primaryAlloc = fleetSnapshot.selectedVehicles[0];
+    const primaryVehicleId = primaryAlloc?.vehicleId || '';
+    const vehicleTypeSummary =
+      fleetSnapshot.selectedVehicles.length > 1
+        ? `Mixed Fleet (${fleetSnapshot.selectedVehicles.length} Vehicle Types)`
+        : primaryAlloc?.vehicleTypeSnapshot || product.vehicleTypeSnapshot || 'Executive MPV';
 
     const configurationPayload = {
       ...configIdentity,
       assetType: 'VEHICLE',
-      assetId: selectedVehicle?.id || product.vehicleId || null,
-      assetName: vehicleName,
-      assetModel: selectedVehicle?.model || vehicleName,
-      assetClassification: vehicleType,
-      supplierId: selectedVehicle?.supplierId || product.supplierId,
-      supplierName: selectedVehicle?.supplierName || product.supplierName,
-      vehicleId: selectedVehicle?.id || product.vehicleId,
-      vehicleName,
-      vehicleType,
-      masterCapacity,
-      luggageCapacity,
+      assetId: primaryVehicleId,
+      assetName: fleetLabel,
+      assetModel: fleetLabel,
+      assetClassification: vehicleTypeSummary,
+      supplierId: product.supplierId,
+      supplierName: product.supplierName,
+      vehicleId: primaryVehicleId,
+      vehicleName: fleetLabel,
+      vehicleType: vehicleTypeSummary,
+      vehicleCount: fleetSnapshot.totalVehicles,
+      masterCapacity: fleetSnapshot.totalFleetCapacity,
+      vehicleSeaterCapacity: fleetSnapshot.totalFleetCapacity,
+      luggageCapacity: `${fleetSnapshot.totalLuggageCapacity} Suitcases`,
+      fleetAllocations: fleetSnapshot.selectedVehicles,
+      fleetSnapshot,
+      allocationMode,
       travelDate,
       serviceTime,
       duration: product.duration || 'Full Day (8 Hours)',
@@ -380,69 +624,51 @@ export const PrivateTourConfigurator: React.FC<PrivateTourConfiguratorProps> = (
       pricingSummary: pricing
     };
 
-    const notesSummary = `${product.name} (${vehicleName} • ${masterCapacity} Seats) ${pickupLocation ? `| Pickup: ${pickupLocation}` : ''}. ${specialRequirements}`.trim();
+    const notesSummary = `${product.name} (${fleetLabel} • ${fleetSnapshot.totalVehicles} ${fleetSnapshot.totalVehicles === 1 ? 'Vehicle' : 'Vehicles'} / ${fleetSnapshot.totalFleetCapacity} Usable Seats) ${pickupLocation ? `| Pickup: ${pickupLocation}` : ''}. ${specialRequirements}`.trim();
+
+    const commonPayload = {
+      adults,
+      children,
+      infants,
+      travelDate,
+      serviceTime,
+      notes: notesSummary,
+      selectedAddonIds: selectedAddons,
+      selectedUpsellIds: selectedAddons,
+      selectedUpsellSnapshots: selectedUpsellSnapshots as any,
+      configuration_id: configIdentity.configuration_id,
+      configuration_snapshot: configurationPayload,
+      pricing_snapshot: pricing,
+      currency_snapshot: pricing.currency,
+      category: 'Private Tours',
+      service_type: 'PRIVATE_TOUR_CONFIGURATOR',
+      vehicleId: primaryVehicleId,
+      vehicleNameSnapshot: fleetLabel,
+      vehicleTypeSnapshot: vehicleTypeSummary,
+      vehicleCapacitySnapshot: fleetSnapshot.totalFleetCapacity,
+      fleetAllocations: fleetSnapshot.selectedVehicles,
+      fleetSnapshot,
+      metadata: {
+        configuration_payload: configurationPayload,
+        configurator_type: 'PRIVATE_TOUR_CONFIGURATOR',
+        vehicleId: primaryVehicleId,
+        vehicleName: fleetLabel,
+        fleetAllocations: fleetSnapshot.selectedVehicles,
+        fleetSnapshot
+      }
+    };
 
     if (isEditing && existingQuoteItemId) {
-      updateQuoteItem(existingQuoteItemId, product, {
-        adults,
-        children,
-        infants,
-        travelDate,
-        serviceTime,
-        notes: notesSummary,
-        selectedAddonIds: selectedAddons,
-        selectedUpsellIds: selectedAddons,
-        selectedUpsellSnapshots: selectedUpsellSnapshots as any,
-        configuration_id: configIdentity.configuration_id,
-        configuration_snapshot: configurationPayload,
-        pricing_snapshot: pricing,
-        currency_snapshot: pricing.currency,
-        category: 'Private Tours',
-        service_type: 'PRIVATE_TOUR_CONFIGURATOR',
-        vehicleId: selectedVehicle?.id || selectedVehicleId,
-        vehicleNameSnapshot: vehicleName,
-        vehicleTypeSnapshot: vehicleType,
-        vehicleCapacitySnapshot: masterCapacity,
-        metadata: {
-          configuration_payload: configurationPayload,
-          configurator_type: 'PRIVATE_TOUR_CONFIGURATOR',
-          vehicleId: selectedVehicle?.id || selectedVehicleId,
-          vehicleName
-        }
-      });
+      updateQuoteItem(existingQuoteItemId, product, commonPayload);
     } else {
       addProductToQuote(product, {
-        adults,
-        children,
-        infants,
-        travelDate,
-        serviceTime,
-        notes: notesSummary,
-        selectedAddonIds: selectedAddons,
-        selectedUpsellIds: selectedAddons,
-        selectedUpsellSnapshots: selectedUpsellSnapshots as any,
-        openDrawer: portalOrigin !== 'B2B_QUOTE_BUILDER' && portalOrigin !== 'ADMIN_CMS',
-        configuration_id: configIdentity.configuration_id,
-        configuration_snapshot: configurationPayload,
-        pricing_snapshot: pricing,
-        currency_snapshot: pricing.currency,
-        category: 'Private Tours',
-        service_type: 'PRIVATE_TOUR_CONFIGURATOR',
-        vehicleId: selectedVehicle?.id || selectedVehicleId,
-        vehicleNameSnapshot: vehicleName,
-        vehicleTypeSnapshot: vehicleType,
-        vehicleCapacitySnapshot: masterCapacity,
-        metadata: {
-          configuration_payload: configurationPayload,
-          configurator_type: 'PRIVATE_TOUR_CONFIGURATOR',
-          vehicleId: selectedVehicle?.id || selectedVehicleId,
-          vehicleName
-        }
+        ...commonPayload,
+        openDrawer: portalOrigin !== 'B2B_QUOTE_BUILDER' && portalOrigin !== 'ADMIN_CMS'
       });
     }
 
     if (onSuccess) {
-      onSuccess({ product, configurationPayload, pricing });
+      onSuccess({ product, configurationPayload, fleetSnapshot, pricing });
     }
     onClose();
   };
@@ -450,7 +676,6 @@ export const PrivateTourConfigurator: React.FC<PrivateTourConfiguratorProps> = (
   return (
     <div className="fixed inset-0 z-50 bg-slate-950/75 backdrop-blur-xs flex items-center justify-center p-3 sm:p-4 overflow-y-auto animate-in fade-in duration-150">
       <div className="bg-white rounded-3xl max-w-2xl w-full overflow-hidden shadow-2xl border border-slate-200 flex flex-col max-h-[92vh] my-auto">
-        
         {/* MODAL HEADER */}
         <div className="bg-slate-900 text-white p-4 sm:p-5 flex items-center justify-between shrink-0 border-b border-slate-800">
           <div className="flex items-center space-x-3 min-w-0">
@@ -482,7 +707,6 @@ export const PrivateTourConfigurator: React.FC<PrivateTourConfiguratorProps> = (
 
         {/* MODAL BODY */}
         <div className="p-4 sm:p-6 overflow-y-auto space-y-5">
-          
           {/* LAYER 1: PRODUCT INFORMATION (READ-ONLY) */}
           <div className="bg-slate-50 rounded-2xl p-4 border border-slate-200/80 space-y-3">
             <div className="flex items-center justify-between">
@@ -494,20 +718,23 @@ export const PrivateTourConfigurator: React.FC<PrivateTourConfiguratorProps> = (
               </span>
             </div>
 
-            {/* Tour Overview Snippet */}
             {product.shortDescription && (
               <p className="text-xs text-slate-600 leading-relaxed bg-white p-3 rounded-xl border border-slate-200">
                 {product.shortDescription}
               </p>
             )}
 
-            {/* Inclusions Tag Cloud */}
             {product.inclusions && product.inclusions.length > 0 && (
               <div>
-                <span className="text-[10px] text-slate-400 uppercase font-bold block mb-1.5">Included in Service</span>
+                <span className="text-[10px] text-slate-400 uppercase font-bold block mb-1.5">
+                  Included in Service
+                </span>
                 <div className="flex flex-wrap gap-1.5">
                   {product.inclusions.map((inc, i) => (
-                    <span key={i} className="inline-flex items-center gap-1 text-[11px] font-medium bg-white text-slate-700 px-2 py-0.5 rounded-md border border-slate-200">
+                    <span
+                      key={i}
+                      className="inline-flex items-center gap-1 text-[11px] font-medium bg-white text-slate-700 px-2 py-0.5 rounded-md border border-slate-200"
+                    >
                       <Check className="w-3 h-3 text-emerald-600 shrink-0" />
                       <span>{inc}</span>
                     </span>
@@ -517,210 +744,42 @@ export const PrivateTourConfigurator: React.FC<PrivateTourConfiguratorProps> = (
             )}
           </div>
 
-          {/* ========================================================================= */}
-          {/* LAYER 2: VEHICLE SELECTION (REUSES TRANSFER MASTER INVENTORY) */}
-          {/* ========================================================================= */}
+          {/* LAYER 2: DYNAMIC MULTI-VEHICLE FLEET ALLOCATION */}
           <div className="bg-slate-50 rounded-2xl p-4 border border-slate-200/80 space-y-3.5">
-            <div className="flex items-center justify-between">
-              <span className="text-[11px] font-bold text-slate-500 uppercase tracking-wider flex items-center gap-1.5">
-                <Car className="w-3.5 h-3.5 text-amber-500" />
-                <span>2. Vehicle Selection</span>
-              </span>
-              <span className="text-[10px] text-amber-600 bg-amber-50 px-2 py-0.5 rounded-md border border-amber-200 font-bold uppercase">
-                Master Fleet Inventory
-              </span>
-            </div>
+            <MultiVehicleFleetSelector
+              accentTheme="amber"
+              category="Private Tours"
+              totalPassengers={totalPax}
+              eligibleResult={eligibleResult}
+              allocations={allocations}
+              allocationMode={allocationMode}
+              recommendation={recommendation}
+              validation={validation}
+              pricingBreakdown={pricing.fleetPricingBreakdown}
+              unitPriceByVehicleId={unitPriceByVehicleId}
+              currency={pricing.currency}
+              onSelectCombination={handleSelectCombination}
+              onAddVehicle={handleAddVehicle}
+              onUpdateQuantity={handleUpdateQuantity}
+              onRemoveVehicle={handleRemoveVehicle}
+              onUpdateAssignedPassengers={handleUpdateAssignedPassengers}
+              onAutoDistributePassengers={handleAutoDistributePassengers}
+              onResetToRecommended={handleResetToRecommended}
+            />
 
-            <p className="text-xs text-slate-600">
-              Select an authorized fleet vehicle for this Private Tour. Supported passenger capacities and luggage allowances are validated against the authoritative vehicle master inventory.
-            </p>
-
-            {/* Vehicle Selection Dropdown */}
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
-              <div>
-                <label className="text-xs font-bold text-slate-700 block mb-1">
-                  Select Fleet Vehicle *
-                </label>
-                <select
-                  value={selectedVehicleId}
-                  onChange={e => setSelectedVehicleId(e.target.value)}
-                  className="w-full p-2.5 bg-white border border-slate-200 rounded-xl text-xs font-bold text-slate-900 focus:outline-none focus:border-amber-500 cursor-pointer"
-                >
-                  {availableVehicles.map(v => (
-                    <option key={v.id} value={v.id}>
-                      {v.name} ({v.maxCapacity} Seats) {v.isReferencedInProduct ? '• Product Preferred' : ''}
-                    </option>
-                  ))}
-                </select>
-              </div>
-
-              {/* Capacity & Luggage Badges */}
-              <div className="grid grid-cols-2 gap-2 text-xs">
-                <div className={`p-2.5 rounded-xl border ${
-                  isCapacityExceeded 
-                    ? 'bg-rose-50 border-rose-300 text-rose-800' 
-                    : 'bg-white border-slate-200 text-slate-800'
-                }`}>
-                  <span className="text-[10px] text-slate-400 block uppercase font-bold">Max Passenger Seats</span>
-                  <span className={`font-bold block mt-0.5 ${isCapacityExceeded ? 'text-rose-600' : 'text-emerald-700'}`}>
-                    {masterCapacity} Seats
-                  </span>
+            {canViewInternalCosts && pricing.netCost > 0 && (
+              <div className="pt-2 border-t border-slate-200/70 flex justify-end">
+                <div className="text-[11px] font-mono text-slate-500 bg-white px-2.5 py-1 rounded-lg border border-slate-200">
+                  Internal Combined Fleet Nett:{' '}
+                  <strong className="text-slate-700">
+                    {formatCurrency(pricing.netCost, pricing.currency)}
+                  </strong>
                 </div>
-                <div className="bg-white p-2.5 rounded-xl border border-slate-200 text-slate-800">
-                  <span className="text-[10px] text-slate-400 block uppercase font-bold">Luggage Allowance</span>
-                  <span className="text-slate-700 font-semibold block mt-0.5 flex items-center gap-1">
-                    <Briefcase className="w-3 h-3 text-slate-400" />
-                    <span>{luggageCapacity} Large Bags</span>
-                  </span>
-                </div>
-              </div>
-            </div>
-
-            {/* Detailed Selected Vehicle Information Card */}
-            {selectedVehicle && (
-              <div className="bg-white p-3.5 rounded-xl border border-slate-200 space-y-2">
-                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-                  <div className="space-y-0.5">
-                    <div className="flex items-center space-x-2">
-                      <span className="text-xs font-bold text-slate-900">{selectedVehicle.name}</span>
-                      <span className="text-[10px] px-2 py-0.2 rounded-full font-bold bg-slate-100 text-slate-600 border border-slate-200">
-                        {selectedVehicle.type}
-                      </span>
-                    </div>
-                    {selectedVehicle.model && selectedVehicle.model !== selectedVehicle.name && (
-                      <span className="text-[11px] text-slate-500 block">{selectedVehicle.model}</span>
-                    )}
-                  </div>
-
-                  <div className="flex items-center gap-2">
-                    <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[10px] font-bold bg-emerald-50 text-emerald-700 border border-emerald-200">
-                      <CheckCircle2 className="w-3 h-3" />
-                      <span>Active Master Fleet</span>
-                    </span>
-                    {matchedTier && (
-                      <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[10px] font-bold bg-blue-50 text-blue-700 border border-blue-200">
-                        Tiered Rate Applied
-                      </span>
-                    )}
-                  </div>
-                </div>
-
-                {/* Role-Based Vehicle Pricing Visibility */}
-                <div className="pt-2 border-t border-slate-100 flex flex-wrap items-center justify-between text-xs text-slate-500 gap-2">
-                  <div className="flex items-center gap-1.5">
-                    <span className="text-slate-400 font-semibold">Pricing Model:</span>
-                    <span className="font-medium text-slate-700">
-                      {matchedTier 
-                        ? `Configured Capacity Tier (${matchedTier.minPax}–${matchedTier.maxPax} Pax)` 
-                        : 'Private Tour Chauffeured Package Included'}
-                    </span>
-                  </div>
-
-                  {canViewInternalCosts && pricing.netCost > 0 && (
-                    <div className="text-[11px] font-mono text-slate-500 bg-slate-50 px-2 py-0.5 rounded border border-slate-200">
-                      Internal Cost Snapshot: <strong className="text-slate-700">{formatCurrency(pricing.netCost, pricing.currency)}</strong>
-                    </div>
-                  )}
-                </div>
-              </div>
-            )}
-
-            {/* Alternate Quick-Select Vehicle Chips */}
-            {availableVehicles.length > 1 && (
-              <div className="pt-1">
-                <span className="text-[10px] text-slate-400 uppercase font-bold block mb-1.5">
-                  Available Fleet Options ({availableVehicles.length} Registered)
-                </span>
-                <div className="flex flex-wrap gap-1.5">
-                  {availableVehicles.map(v => {
-                    const isSelected = v.id === selectedVehicleId;
-                    const accommodates = v.maxCapacity >= totalPax;
-                    return (
-                      <button
-                        key={v.id}
-                        type="button"
-                        onClick={() => setSelectedVehicleId(v.id)}
-                        className={`text-[11px] px-2.5 py-1 rounded-lg border font-medium flex items-center space-x-1.5 transition-all cursor-pointer ${
-                          isSelected
-                            ? 'bg-amber-400 border-amber-500 text-slate-950 font-bold shadow-xs'
-                            : accommodates
-                            ? 'bg-white border-slate-200 text-slate-700 hover:border-slate-300'
-                            : 'bg-slate-100 border-slate-200 text-slate-400 hover:border-rose-200'
-                        }`}
-                      >
-                        <span>{v.name.split('(')[0].trim()}</span>
-                        <span className={`text-[10px] px-1 py-0.2 rounded ${
-                          isSelected 
-                            ? 'bg-slate-900 text-white' 
-                            : accommodates 
-                            ? 'bg-emerald-50 text-emerald-700 font-semibold' 
-                            : 'bg-rose-50 text-rose-600'
-                        }`}>
-                          {v.maxCapacity} Pax
-                        </span>
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-            )}
-
-            {/* Inactive Vehicle Warning Banner */}
-            {isSelectedVehicleInactive && (
-              <div className="bg-amber-50 border border-amber-300 rounded-xl p-3 flex items-start space-x-2.5 text-xs text-amber-900 animate-in fade-in">
-                <AlertCircle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
-                <div>
-                  <span className="font-bold block">Vehicle Inactive in Master Inventory</span>
-                  <span>
-                    The selected vehicle ({vehicleName}) is currently marked as inactive or under maintenance. Please select an active fleet vehicle before continuing.
-                  </span>
-                </div>
-              </div>
-            )}
-
-            {/* Real-Time Capacity Validation Banners */}
-            {isCapacityExceeded ? (
-              <div className="bg-rose-50 border border-rose-300 rounded-xl p-3 flex items-start space-x-2.5 text-xs text-rose-900 animate-in fade-in">
-                <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
-                <div className="space-y-1">
-                  <span className="font-bold block">Vehicle Capacity Exceeded</span>
-                  <p>
-                    Configured passenger count (<strong>{totalPax} Pax</strong>) exceeds the maximum capacity of <strong>{vehicleName}</strong> (<strong>{masterCapacity} Seats</strong>).
-                  </p>
-                  {higherCapacityVehicles.length > 0 ? (
-                    <div className="pt-1 flex flex-wrap items-center gap-1.5">
-                      <span className="text-[11px] text-rose-700">Recommended upgrade:</span>
-                      {higherCapacityVehicles.slice(0, 2).map(hv => (
-                        <button
-                          key={hv.id}
-                          type="button"
-                          onClick={() => setSelectedVehicleId(hv.id)}
-                          className="px-2 py-0.5 bg-white border border-rose-300 rounded-md text-[11px] font-bold text-rose-800 hover:bg-rose-100 cursor-pointer"
-                        >
-                          Switch to {hv.name} ({hv.maxCapacity} Seats)
-                        </button>
-                      ))}
-                    </div>
-                  ) : isExceedingAllFleetCapacity ? (
-                    <p className="text-[11px] text-rose-700">
-                      Total group size exceeds single-vehicle inventory limit ({maxFleetCapacity} Seats). Please adjust passenger count or contact operations for multi-coach charter.
-                    </p>
-                  ) : null}
-                </div>
-              </div>
-            ) : (
-              <div className="bg-emerald-50/70 border border-emerald-200 rounded-xl p-2.5 flex items-center space-x-2 text-xs text-emerald-800">
-                <Check className="w-4 h-4 text-emerald-600 shrink-0" />
-                <span>
-                  <strong>Capacity Validated:</strong> {vehicleName} accommodates {totalPax} passenger{totalPax > 1 ? 's' : ''} (up to {masterCapacity} seats).
-                </span>
               </div>
             )}
           </div>
 
-          {/* ========================================================================= */}
           {/* LAYER 3: TRAVEL / BOOKING DETAILS */}
-          {/* ========================================================================= */}
           <div className="bg-slate-50 rounded-2xl p-4 border border-slate-200/80 space-y-4">
             <span className="text-[11px] font-bold text-slate-500 uppercase tracking-wider block">
               3. Booking & Travel Details
@@ -773,7 +832,9 @@ export const PrivateTourConfigurator: React.FC<PrivateTourConfiguratorProps> = (
             {/* Passenger Composition */}
             <div className="grid grid-cols-3 gap-3 pt-1">
               <div>
-                <label className="text-[11px] font-semibold text-slate-600 block mb-1">Adults (12+)</label>
+                <label className="text-[11px] font-semibold text-slate-600 block mb-1">
+                  Adults (12+)
+                </label>
                 <div className="flex items-center space-x-1.5 bg-white p-1 rounded-xl border border-slate-200">
                   <button
                     type="button"
@@ -782,7 +843,9 @@ export const PrivateTourConfigurator: React.FC<PrivateTourConfiguratorProps> = (
                   >
                     <Minus className="w-3.5 h-3.5" />
                   </button>
-                  <span className="flex-1 text-center font-bold text-xs text-slate-900">{adults}</span>
+                  <span className="flex-1 text-center font-bold text-xs text-slate-900">
+                    {adults}
+                  </span>
                   <button
                     type="button"
                     onClick={() => setAdults(adults + 1)}
@@ -794,7 +857,9 @@ export const PrivateTourConfigurator: React.FC<PrivateTourConfiguratorProps> = (
               </div>
 
               <div>
-                <label className="text-[11px] font-semibold text-slate-600 block mb-1">Children (2–11)</label>
+                <label className="text-[11px] font-semibold text-slate-600 block mb-1">
+                  Children (2–11)
+                </label>
                 <div className="flex items-center space-x-1.5 bg-white p-1 rounded-xl border border-slate-200">
                   <button
                     type="button"
@@ -803,7 +868,9 @@ export const PrivateTourConfigurator: React.FC<PrivateTourConfiguratorProps> = (
                   >
                     <Minus className="w-3.5 h-3.5" />
                   </button>
-                  <span className="flex-1 text-center font-bold text-xs text-slate-900">{children}</span>
+                  <span className="flex-1 text-center font-bold text-xs text-slate-900">
+                    {children}
+                  </span>
                   <button
                     type="button"
                     onClick={() => setChildren(children + 1)}
@@ -815,7 +882,9 @@ export const PrivateTourConfigurator: React.FC<PrivateTourConfiguratorProps> = (
               </div>
 
               <div>
-                <label className="text-[11px] font-semibold text-slate-600 block mb-1">Infants (0–1)</label>
+                <label className="text-[11px] font-semibold text-slate-600 block mb-1">
+                  Infants (0–1)
+                </label>
                 <div className="flex items-center space-x-1.5 bg-white p-1 rounded-xl border border-slate-200">
                   <button
                     type="button"
@@ -824,7 +893,9 @@ export const PrivateTourConfigurator: React.FC<PrivateTourConfiguratorProps> = (
                   >
                     <Minus className="w-3.5 h-3.5" />
                   </button>
-                  <span className="flex-1 text-center font-bold text-xs text-slate-900">{infants}</span>
+                  <span className="flex-1 text-center font-bold text-xs text-slate-900">
+                    {infants}
+                  </span>
                   <button
                     type="button"
                     onClick={() => setInfants(infants + 1)}
@@ -837,9 +908,7 @@ export const PrivateTourConfigurator: React.FC<PrivateTourConfiguratorProps> = (
             </div>
           </div>
 
-          {/* ========================================================================= */}
           {/* LAYER 4: OPTIONAL EXPERIENCE UPGRADES / UPSELLS */}
-          {/* ========================================================================= */}
           {availableUpsells.length > 0 && (
             <div className="bg-slate-50 rounded-2xl p-4 border border-slate-200/80 space-y-3">
               <div className="flex items-center justify-between">
@@ -866,9 +935,13 @@ export const PrivateTourConfigurator: React.FC<PrivateTourConfiguratorProps> = (
                           : 'bg-white border-slate-200 text-slate-700 hover:border-slate-300'
                       }`}
                     >
-                      <div className={`w-4 h-4 rounded-md border flex items-center justify-center shrink-0 mt-0.5 ${
-                        isSelected ? 'bg-amber-500 border-amber-500 text-slate-950' : 'border-slate-300 bg-white'
-                      }`}>
+                      <div
+                        className={`w-4 h-4 rounded-md border flex items-center justify-center shrink-0 mt-0.5 ${
+                          isSelected
+                            ? 'bg-amber-500 border-amber-500 text-slate-950'
+                            : 'border-slate-300 bg-white'
+                        }`}
+                      >
                         {isSelected && <Check className="w-3 h-3 stroke-[3]" />}
                       </div>
                       <div className="flex-1 min-w-0">
@@ -881,9 +954,13 @@ export const PrivateTourConfigurator: React.FC<PrivateTourConfiguratorProps> = (
                               currency
                             );
                             if (!upMeta.isValid) {
-                              return <span className="text-rose-600 font-semibold">FX Unavailable</span>;
+                              return (
+                                <span className="text-rose-600 font-semibold">FX Unavailable</span>
+                              );
                             }
-                            return `+${formatCurrency(upMeta.convertedAmount, currency)} ${upsell.priceType === 'PER_BOOKING' ? '(Total)' : '/ person'}`;
+                            return `+${formatCurrency(upMeta.convertedAmount, currency)} ${
+                              upsell.priceType === 'PER_BOOKING' ? '(Total)' : '/ person'
+                            }`;
                           })()}
                         </div>
                       </div>
@@ -908,7 +985,7 @@ export const PrivateTourConfigurator: React.FC<PrivateTourConfiguratorProps> = (
             />
           </div>
 
-          {pricing.pricingError && (
+          {pricing.pricingError && validation.isValid && (
             <div className="p-3 rounded-xl bg-rose-50 border border-rose-300 text-rose-900 text-xs flex items-start space-x-2">
               <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
               <span>{pricing.pricingError}</span>
@@ -920,16 +997,18 @@ export const PrivateTourConfigurator: React.FC<PrivateTourConfiguratorProps> = (
         <div className="bg-slate-900 text-white p-4 sm:p-5 border-t border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-3 shrink-0">
           <div>
             <span className="text-[10px] text-slate-400 uppercase tracking-wider block font-semibold">
-              Final Wholesale Price
+              Final Wholesale Fleet Price ({validation.totalVehicles}{' '}
+              {validation.totalVehicles === 1 ? 'Vehicle' : 'Vehicles'})
             </span>
             <div className="text-xl sm:text-2xl font-black text-amber-400">
               {formatCurrency(pricing.grossSellingPrice, pricing.currency)}
             </div>
-            {selectedAddons.length > 0 && (
-              <span className="text-[10px] text-slate-400">
-                Includes {selectedAddons.length} selected upgrade{selectedAddons.length > 1 ? 's' : ''}
-              </span>
-            )}
+            <span className="text-[10px] text-slate-400 block">
+              {formatFleetSummaryLabel(allocations)}
+              {selectedAddons.length > 0
+                ? ` • +${selectedAddons.length} upgrade${selectedAddons.length > 1 ? 's' : ''}`
+                : ''}
+            </span>
             {canViewInternalCosts && pricing.netCost > 0 && (
               <span className="text-[10px] text-slate-400 block mt-0.5 font-mono">
                 DMC Net: {formatCurrency(pricing.netCost, pricing.currency)}
@@ -945,12 +1024,12 @@ export const PrivateTourConfigurator: React.FC<PrivateTourConfiguratorProps> = (
             >
               Cancel
             </button>
-              <button
+            <button
               type="button"
               onClick={handleSave}
-              disabled={isCapacityExceeded || isSelectedVehicleInactive || Boolean(pricing.pricingError)}
+              disabled={isSubmitDisabled}
               className={`px-6 py-2.5 rounded-xl text-xs font-black shadow-lg transition-all flex items-center space-x-1.5 ${
-                isCapacityExceeded || isSelectedVehicleInactive || Boolean(pricing.pricingError)
+                isSubmitDisabled
                   ? 'bg-slate-800 text-slate-500 cursor-not-allowed border border-slate-700'
                   : 'bg-amber-400 text-slate-950 hover:bg-amber-300 cursor-pointer'
               }`}
@@ -960,7 +1039,6 @@ export const PrivateTourConfigurator: React.FC<PrivateTourConfiguratorProps> = (
             </button>
           </div>
         </div>
-
       </div>
     </div>
   );

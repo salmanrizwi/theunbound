@@ -8,7 +8,13 @@ export const GLOBAL_DISPLAY_CURRENCY_STORAGE_KEY = 'theunbound_global_display_cu
 export const GLOBAL_DISPLAY_CURRENCY_COLLECTION = 'systemSettings';
 export const GLOBAL_DISPLAY_CURRENCY_DOC_ID = 'globalDisplayCurrency';
 
-const VALID_CURRENCY_CODES = new Set<string>(SUPPORTED_CURRENCIES.map(c => c.code));
+let _validCurrencyCodes: Set<string> | null = null;
+function getValidCurrencyCodes(): Set<string> {
+  if (!_validCurrencyCodes) {
+    _validCurrencyCodes = new Set<string>(SUPPORTED_CURRENCIES.map(c => c.code));
+  }
+  return _validCurrencyCodes;
+}
 
 export const MASTER_ADMIN_EMAILS = [
   'business@theunbound.in',
@@ -54,7 +60,7 @@ export interface AggregatedDisplayAmount {
 }
 
 export function isSupportedDisplayCurrency(code: any): code is CurrencyCode {
-  return typeof code === 'string' && VALID_CURRENCY_CODES.has(code.trim().toUpperCase());
+  return typeof code === 'string' && getValidCurrencyCodes().has(code.trim().toUpperCase());
 }
 
 export function canUserEditDisplayCurrency(user: User | null | undefined): boolean {

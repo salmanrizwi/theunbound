@@ -1,4 +1,4 @@
-import React, { useState, useMemo, useEffect } from 'react';
+import React, { useState, useMemo, useEffect, Suspense } from 'react';
 import { useQuotation } from '../context/QuotationContext';
 import { useAuth } from '../context/AuthContext';
 import { useRoster } from '../context/RosterContext';
@@ -7,10 +7,12 @@ import { canUserAccessB2BInventory } from '../services/permissionEngine';
 import { RosterCalendarPicker } from './RosterCalendarPicker';
 import { Quotation, Product, Hotel, CurrencyCode, SUPPORTED_CURRENCIES, Booking } from '../types';
 import { db } from '../services/db';
-import { GlobalConfiguratorRouter } from './Configurators/GlobalConfiguratorRouter';
-import { BookingSubmissionModal } from './B2BAgentPortal/BookingSubmissionModal';
-import { BookingConfirmationModal } from './BookingConfirmationModal';
+import { lazyWithRetry } from '../utils/lazyWithRetry';
 import { isRailQuoteItem, isRailProduct } from '../services/rail/JapanRailJourneyDataService';
+
+const GlobalConfiguratorRouter = lazyWithRetry(() => import('./Configurators/GlobalConfiguratorRouter').then(m => ({ default: m.GlobalConfiguratorRouter })));
+const BookingSubmissionModal = lazyWithRetry(() => import('./B2BAgentPortal/BookingSubmissionModal').then(m => ({ default: m.BookingSubmissionModal })));
+const BookingConfirmationModal = lazyWithRetry(() => import('./BookingConfirmationModal').then(m => ({ default: m.BookingConfirmationModal })));
 import { 
   X, 
   Trash2, 
@@ -289,7 +291,7 @@ export const QuoteBuilderDrawer: React.FC<QuoteBuilderDrawerProps> = ({
           }
         }}
       >
-        <div className="w-full max-w-md bg-white h-full shadow-2xl flex flex-col justify-between p-6 sm:p-8 animate-in slide-in-from-left duration-300">
+        <div className="w-full max-w-md bg-white h-full h-[100dvh] shadow-2xl flex flex-col justify-between p-6 sm:p-8 animate-in slide-in-from-left duration-300">
           <div className="flex items-center justify-between pb-4 border-b border-slate-100">
             <h3 className="text-base font-bold text-slate-900">B2B Quotation Cart</h3>
             <button 
@@ -346,31 +348,35 @@ export const QuoteBuilderDrawer: React.FC<QuoteBuilderDrawerProps> = ({
     <>
       {/* Global Booking Submission Wizard Modal */}
       {isSubmissionModalOpen && (
-        <BookingSubmissionModal
-          isOpen={true}
-          onClose={() => setIsSubmissionModalOpen(false)}
-          onBackToCart={() => {
-            setIsSubmissionModalOpen(false);
-            setIsQuoteDrawerOpen(true, { explicitFromQuoteBuilder: true });
-          }}
-          onBookingSuccess={(booking) => {
-            setIsSubmissionModalOpen(false);
-            if (onBookQuote) {
-              onBookQuote(booking);
-            } else {
-              setConfirmedBooking(booking);
-            }
-          }}
-        />
+        <Suspense fallback={null}>
+          <BookingSubmissionModal
+            isOpen={true}
+            onClose={() => setIsSubmissionModalOpen(false)}
+            onBackToCart={() => {
+              setIsSubmissionModalOpen(false);
+              setIsQuoteDrawerOpen(true, { explicitFromQuoteBuilder: true });
+            }}
+            onBookingSuccess={(booking) => {
+              setIsSubmissionModalOpen(false);
+              if (onBookQuote) {
+                onBookQuote(booking);
+              } else {
+                setConfirmedBooking(booking);
+              }
+            }}
+          />
+        </Suspense>
       )}
 
       {/* Global Booking Confirmation Modal */}
       {confirmedBooking && (
-        <BookingConfirmationModal
-          isOpen={true}
-          onClose={() => setConfirmedBooking(null)}
-          booking={confirmedBooking}
-        />
+        <Suspense fallback={null}>
+          <BookingConfirmationModal
+            isOpen={true}
+            onClose={() => setConfirmedBooking(null)}
+            booking={confirmedBooking}
+          />
+        </Suspense>
       )}
 
       {/* Cart Drawer Panel (Left-Side) */}
@@ -385,7 +391,7 @@ export const QuoteBuilderDrawer: React.FC<QuoteBuilderDrawerProps> = ({
         >
           <div 
             id="b2b-cart-drawer-left-panel"
-            className="w-full max-w-2xl bg-white h-full shadow-2xl flex flex-col justify-between overflow-hidden animate-in slide-in-from-left duration-300 border-r border-slate-200"
+            className="w-full max-w-2xl bg-white h-full h-[100dvh] shadow-2xl flex flex-col justify-between overflow-hidden animate-in slide-in-from-left duration-300 border-r border-slate-200"
           >
             {/* Drawer Header (Fixed at top) */}
             <div className="bg-slate-900 text-white p-4 sm:p-5 flex items-center justify-between border-b border-slate-800 shrink-0">
@@ -729,6 +735,8 @@ export const QuoteBuilderDrawer: React.FC<QuoteBuilderDrawerProps> = ({
                                 <img
                                   src={item.product.images[0]}
                                   alt={item.customTitle || item.title || item.product.name}
+                                  loading="lazy"
+                                  decoding="async"
                                   className="w-11 h-11 rounded-xl object-cover border border-slate-200 shrink-0 bg-slate-100"
                                   onError={(e) => {
                                     (e.currentTarget as HTMLImageElement).style.display = 'none';
@@ -1156,26 +1164,28 @@ export const QuoteBuilderDrawer: React.FC<QuoteBuilderDrawerProps> = ({
 
       {/* Authoritative Category Configurator Router */}
       {editingItem && (
-        <GlobalConfiguratorRouter
-          isOpen={true}
-          itemOrProduct={editingItem}
-          portalOrigin="B2B_QUOTE_BUILDER"
-          existingQuoteItemId={editingItemId || editingItem.id}
-          initialTravelDate={editingItem.travelDate}
-          initialAdults={editingItem.pax?.adults}
-          initialChildren={editingItem.pax?.children}
-          initialInfants={editingItem.pax?.infants}
-          initialServiceTime={editingItem.serviceTime}
-          initialNotes={editingItem.notes || editingItem.specialRequests}
-          onClose={() => {
-            setEditingItem(null);
-            setEditingItemId(undefined);
-          }}
-          onSuccess={() => {
-            setEditingItem(null);
-            setEditingItemId(undefined);
-          }}
-        />
+        <Suspense fallback={null}>
+          <GlobalConfiguratorRouter
+            isOpen={true}
+            itemOrProduct={editingItem}
+            portalOrigin="B2B_QUOTE_BUILDER"
+            existingQuoteItemId={editingItemId || editingItem.id}
+            initialTravelDate={editingItem.travelDate}
+            initialAdults={editingItem.pax?.adults}
+            initialChildren={editingItem.pax?.children}
+            initialInfants={editingItem.pax?.infants}
+            initialServiceTime={editingItem.serviceTime}
+            initialNotes={editingItem.notes || editingItem.specialRequests}
+            onClose={() => {
+              setEditingItem(null);
+              setEditingItemId(undefined);
+            }}
+            onSuccess={() => {
+              setEditingItem(null);
+              setEditingItemId(undefined);
+            }}
+          />
+        </Suspense>
       )}
     </>
   );

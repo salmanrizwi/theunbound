@@ -20,11 +20,11 @@ import { AppDatabase } from './db';
  */
 export class OperationalMasterInventoryService {
   private static instance: OperationalMasterInventoryService;
-  private db: AppDatabase;
-
-  private constructor() {
-    this.db = AppDatabase.getInstance();
+  private get db(): AppDatabase {
+    return AppDatabase.getInstance();
   }
+
+  private constructor() {}
 
   public static getInstance(): OperationalMasterInventoryService {
     if (!OperationalMasterInventoryService.instance) {

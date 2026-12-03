@@ -93,25 +93,8 @@ export default defineConfig({
             }
             return undefined;
           }
-          if (
-            /[/\\]src[/\\]services[/\\](pricingEngine|surchargeEngine|promotionEngine)\.ts$/.test(id)
-          ) {
-            return 'pricing-engines';
-          }
-          if (
-            /[/\\]src[/\\]services[/\\](bookingManualDiscountEngine|bookingOperationsSyncService|bookingStatusEngine|supplierAllocationEngine)\.ts$/.test(
-              id
-            )
-          ) {
-            return 'booking-ops-engines';
-          }
-          if (
-            /[/\\]src[/\\]services[/\\](crmOperationsEngine|seoEngine|cashbackEngine)\.ts$/.test(
-              id
-            )
-          ) {
-            return 'crm-seo-engines';
-          }
+          // Let Rollup place internal application services in topological order to prevent
+          // cross-chunk circular ES module TDZ initialization errors (e.g., pricing-engines <-> booking-ops-engines).
           return undefined;
         }
       }

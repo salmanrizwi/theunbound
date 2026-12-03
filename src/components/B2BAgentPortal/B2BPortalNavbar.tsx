@@ -128,6 +128,7 @@ export const B2BPortalSidebar: React.FC<B2BPortalSidebarProps> = ({
       'b2b_customers',
       'wishlist_items',
       'leads',
+      'b2b_tasks',
       'inventory_tombstones',
       'cashback_wallets',
       'cashback_transactions',
@@ -136,6 +137,15 @@ export const B2BPortalSidebar: React.FC<B2BPortalSidebarProps> = ({
       setDataVersion(v => v + 1);
     });
   }, [db]);
+
+  useEffect(() => {
+    if (!isMobileOpen || !onCloseMobile) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onCloseMobile();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [isMobileOpen, onCloseMobile]);
 
   const handleToggleCollapse = () => {
     setIsCollapsed(prev => {
@@ -156,29 +166,63 @@ export const B2BPortalSidebar: React.FC<B2BPortalSidebarProps> = ({
     }));
   };
 
-  // Live Database Counts for B2B Navigation (strictly scoped to ACTIVE destinations)
-  const packagesCount = inventoryVisibilityService.getB2BActivePackages().length;
-  const productsCount = inventoryVisibilityService.getB2BActiveProducts().length;
-  const hotelsCount = inventoryVisibilityService.getB2BActiveHotels().length;
-  const visasCount = inventoryVisibilityService.getB2BActiveVisas().length + 
-    inventoryVisibilityService.getB2BActiveTravelProtectionPlans().length + 
-    inventoryVisibilityService.getB2BActiveVipGroundServices().length + 
-    inventoryVisibilityService.getB2BActiveConnectivityPlans().length;
-  const quotesCount = user ? db.getQuotesForUser(user).length : db.getAllSavedQuotes().length;
-  const authorizedBookings = user ? db.getBookingsForUser(user) : [];
-  const bookingsCount = authorizedBookings.length;
-  const pendingBookingsCount = authorizedBookings.filter(b => b.status === 'NEW' || b.status === 'TO_BE_PROCESSED' || b.status === 'PROCESSING' || b.status === 'WAITING_FOR_UPDATE' || b.status === 'PENDING_CONFIRMATION').length;
-  
-  const authorizedLeads = user ? db.getLeadsAuthorized(user) : [];
-  const leadsCount = authorizedLeads.length;
-  const wishlistCount = user ? db.getWishlistItems(user.id).length : 0;
-
-  const allTasks = db.getB2BTasks(user?.id);
-  const pendingTasksCount = allTasks.filter(t => t.status !== 'COMPLETED').length;
-  const overdueTasksCount = useMemo(() => {
+  // Memoized Live Database Counts for B2B Navigation (strictly scoped to ACTIVE destinations)
+  const {
+    packagesCount,
+    productsCount,
+    hotelsCount,
+    visasCount,
+    quotesCount,
+    bookingsCount,
+    pendingBookingsCount,
+    leadsCount,
+    wishlistCount,
+    pendingTasksCount,
+    overdueTasksCount
+  } = useMemo(() => {
+    const pkgCount = inventoryVisibilityService.getB2BActivePackages().length;
+    const prodCount = inventoryVisibilityService.getB2BActiveProducts().length;
+    const htlCount = inventoryVisibilityService.getB2BActiveHotels().length;
+    const vCount =
+      inventoryVisibilityService.getB2BActiveVisas().length +
+      inventoryVisibilityService.getB2BActiveTravelProtectionPlans().length +
+      inventoryVisibilityService.getB2BActiveVipGroundServices().length +
+      inventoryVisibilityService.getB2BActiveConnectivityPlans().length;
+    const qCount = user ? db.getQuotesForUser(user).length : db.getAllSavedQuotes().length;
+    const authorizedBookings = user ? db.getBookingsForUser(user) : [];
+    const bCount = authorizedBookings.length;
+    const pendingBCount = authorizedBookings.filter(
+      b =>
+        b.status === 'NEW' ||
+        b.status === 'TO_BE_PROCESSED' ||
+        b.status === 'PROCESSING' ||
+        b.status === 'WAITING_FOR_UPDATE' ||
+        b.status === 'PENDING_CONFIRMATION'
+    ).length;
+    const authorizedLeads = user ? db.getLeadsAuthorized(user) : [];
+    const lCount = authorizedLeads.length;
+    const wCount = user ? db.getWishlistItems(user.id).length : 0;
+    const allTasks = db.getB2BTasks(user?.id);
+    const pendingTCount = allTasks.filter(t => t.status !== 'COMPLETED').length;
     const today = new Date().toISOString().split('T')[0];
-    return allTasks.filter(t => t.status !== 'COMPLETED' && t.dueDate && t.dueDate < today).length;
-  }, [allTasks]);
+    const overdueTCount = allTasks.filter(
+      t => t.status !== 'COMPLETED' && t.dueDate && t.dueDate < today
+    ).length;
+
+    return {
+      packagesCount: pkgCount,
+      productsCount: prodCount,
+      hotelsCount: htlCount,
+      visasCount: vCount,
+      quotesCount: qCount,
+      bookingsCount: bCount,
+      pendingBookingsCount: pendingBCount,
+      leadsCount: lCount,
+      wishlistCount: wCount,
+      pendingTasksCount: pendingTCount,
+      overdueTasksCount: overdueTCount
+    };
+  }, [db, user, dataVersion]);
 
   // Grouped Navigation Definition as in Reference Design
   const navGroups: SidebarNavGroup[] = [
@@ -518,7 +562,7 @@ export const B2BPortalSidebar: React.FC<B2BPortalSidebarProps> = ({
     <>
       {/* Desktop Persistent Fixed Sidebar with Smooth Collapse Transition */}
       <aside 
-        className={`hidden lg:flex flex-col bg-white border-r border-slate-200/90 shrink-0 h-screen sticky top-0 overflow-y-auto z-30 shadow-2xs transition-all duration-300 ease-in-out ${
+        className={`hidden lg:flex flex-col bg-white border-r border-slate-200/90 shrink-0 h-screen h-[100dvh] sticky top-0 overflow-y-auto modal-body-scroll z-30 shadow-2xs transition-all duration-300 ease-in-out ${
           isCollapsed ? 'w-16 xl:w-18' : 'w-60 xl:w-64'
         }`}
       >
@@ -532,7 +576,7 @@ export const B2BPortalSidebar: React.FC<B2BPortalSidebarProps> = ({
             className="fixed inset-0 bg-slate-950/60 backdrop-blur-xs transition-opacity animate-in fade-in"
             onClick={onCloseMobile}
           />
-          <aside className="relative w-64 max-w-[80vw] bg-white h-full shadow-2xl z-50 flex flex-col animate-in slide-in-from-left duration-200">
+          <aside className="relative w-64 max-w-[80vw] bg-white h-full h-[100dvh] shadow-2xl z-50 flex flex-col animate-in slide-in-from-left duration-200 pb-safe">
             {renderNavContent()}
           </aside>
         </div>

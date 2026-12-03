@@ -521,6 +521,8 @@ export const MeetOurTeamSection: React.FC<MeetOurTeamSectionProps> = ({
                   <img
                     src={selectedMember.imageUrl || selectedMember.thumbnailUrl}
                     alt={`${selectedMember.fullName} — ${selectedMember.designation}`}
+                    loading="lazy"
+                    decoding="async"
                     referrerPolicy="no-referrer"
                     className="w-full h-full object-cover object-top"
                   />
