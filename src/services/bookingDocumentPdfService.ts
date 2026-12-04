@@ -20,6 +20,7 @@ import {
   resolveAuthoritativeProformaAmount,
   resolveVoucherActivityDisplayContent,
   sanitizeVerifiedGoogleMapsUrl,
+  sortBookingItemsByItineraryOrder,
   sortBookingItemsChronologically
 } from './bookingOperationsSyncService';
 import { groupItemsByItineraryDay, sortItemsByQuotationSequence } from './supplierAllocationEngine';
@@ -668,12 +669,55 @@ export function generateActivityVoucherPDF(
   booking?: Booking | null,
   companyProfile?: CentralCompanyProfile | null
 ): GeneratedPdfResult {
-  // Resolve authoritative service item if booking provided
-  const matchingRawItem: BookingItem | undefined = booking?.items?.find(
-    it => it.id === voucher.serviceItemId
+  const isFrozenHistoricalVoucher = Boolean(
+    voucher.isOutdated || voucher.status === 'OUTDATED' || voucher.status === 'CANCELLED'
   );
+  const hasSnapshotItems =
+    Array.isArray(voucher.serviceItemsSnapshot) && voucher.serviceItemsSnapshot.length > 0;
+  const effectiveBooking: Booking | null | undefined =
+    isFrozenHistoricalVoucher && booking
+      ? {
+          ...booking,
+          items: hasSnapshotItems ? (voucher.serviceItemsSnapshot as BookingItem[]) : booking.items,
+          itineraryDays:
+            Array.isArray(voucher.itineraryDaysSnapshot) && voucher.itineraryDaysSnapshot.length > 0
+              ? voucher.itineraryDaysSnapshot
+              : booking.itineraryDays
+        }
+      : booking;
+
+  // Resolve authoritative service item (strictly frozen snapshot when historical/outdated)
+  const isGroupedSnapshot =
+    Array.isArray(voucher.serviceItemsSnapshot) && voucher.serviceItemsSnapshot.length > 1;
+  const matchingRawItem: BookingItem | undefined = isGroupedSnapshot
+    ? undefined
+    : isFrozenHistoricalVoucher && hasSnapshotItems
+    ? ({
+        ...(voucher.serviceItemsSnapshot![0] as BookingItem),
+        itineraryDayId:
+          (voucher.serviceItemsSnapshot![0] as BookingItem).itineraryDayId ?? voucher.itineraryDayId,
+        dayId: (voucher.serviceItemsSnapshot![0] as BookingItem).dayId ?? voucher.dayId,
+        dayNumber:
+          (voucher.serviceItemsSnapshot![0] as BookingItem).dayNumber ?? voucher.dayNumber,
+        dayTheme: (voucher.serviceItemsSnapshot![0] as BookingItem).dayTheme ?? voucher.dayTheme
+      } as BookingItem)
+    : (() => {
+        const live = booking?.items?.find(it => it.id === voucher.serviceItemId);
+        if (!live) return undefined;
+        return isFrozenHistoricalVoucher
+          ? {
+              ...live,
+              itineraryDayId: voucher.itineraryDayId ?? live.itineraryDayId,
+              dayId: voucher.dayId ?? live.dayId,
+              dayNumber: voucher.dayNumber ?? live.dayNumber,
+              daySequence: voucher.dayNumber ?? live.daySequence,
+              dayTheme: voucher.dayTheme ?? live.dayTheme,
+              serviceDate: voucher.serviceDate ?? live.serviceDate
+            }
+          : live;
+      })();
   const hydrated: HydratedBookingServiceItem | null = matchingRawItem
-    ? hydrateBookingServiceItem(matchingRawItem, booking)
+    ? hydrateBookingServiceItem(matchingRawItem, effectiveBooking)
     : null;
 
   const isTransport = hydrated
@@ -742,11 +786,15 @@ export function generateActivityVoucherPDF(
     if (hydrated || !Array.isArray(voucher.serviceItemsSnapshot) || voucher.serviceItemsSnapshot.length <= 1) {
       return [];
     }
-    return sortBookingItemsChronologically(
+    return sortBookingItemsByItineraryOrder(
       voucher.serviceItemsSnapshot.map((snap: any) => {
-        const matched = booking?.items?.find(it => it.id === (snap.itemId || snap.id));
-        return hydrateBookingServiceItem(matched || (snap as BookingItem), booking);
-      })
+        const matched = !isFrozenHistoricalVoucher
+          ? booking?.items?.find(it => it.id === (snap.itemId || snap.id))
+          : undefined;
+        return hydrateBookingServiceItem(matched || (snap as BookingItem), effectiveBooking);
+      }),
+      effectiveBooking,
+      voucher.itineraryDaysSnapshot
     );
   })();
 
@@ -764,8 +812,8 @@ export function generateActivityVoucherPDF(
 
     const groupedDayGroups = groupBookingItemsByDay(
       groupedSnapshotItems,
-      booking?.travelStartDate,
-      booking,
+      effectiveBooking?.travelStartDate,
+      effectiveBooking,
       voucher.itineraryDaysSnapshot
     );
     let actIdx = 1;
@@ -794,7 +842,7 @@ export function generateActivityVoucherPDF(
       fallbackDestination: destination,
       fallbackHub: hub,
       fallbackTheme: hydrated?.resolvedDayTheme || voucher.dayTheme,
-      booking,
+      booking: effectiveBooking,
       itineraryDaysSnapshot: voucher.itineraryDaysSnapshot,
       legacyFallbackTexts: [
         hydrated?.dayNarrativeOverview,
@@ -957,21 +1005,43 @@ export function generateCompleteVoucherPDF(
   const voucherRef = voucher.voucherNumber || voucher.id;
   const issueDate = formatReadableDate((voucher.issuedAt || new Date().toISOString()).slice(0, 10));
 
-  // Hydrate all active (non-cancelled) booking service items from authoritative booking record
+  const isFrozenHistoricalVoucher = Boolean(
+    voucher.isOutdated || voucher.status === 'OUTDATED' || voucher.status === 'CANCELLED'
+  );
+  const hasSnapshotItems =
+    Array.isArray(voucher.serviceItemsSnapshot) && voucher.serviceItemsSnapshot.length > 0;
+  const effectiveBooking: Booking = isFrozenHistoricalVoucher
+    ? {
+        ...booking,
+        items: hasSnapshotItems ? (voucher.serviceItemsSnapshot as BookingItem[]) : booking.items,
+        itineraryDays:
+          Array.isArray(voucher.itineraryDaysSnapshot) && voucher.itineraryDaysSnapshot.length > 0
+            ? voucher.itineraryDaysSnapshot
+            : booking.itineraryDays
+      }
+    : booking;
+
+  // Hydrate all active (non-cancelled) booking service items (frozen snapshot for historical/outdated vouchers)
   const rawItems: BookingItem[] =
-    booking.items && booking.items.length > 0
+    isFrozenHistoricalVoucher && hasSnapshotItems
+      ? ((voucher.serviceItemsSnapshot || []) as BookingItem[])
+      : booking.items && booking.items.length > 0
       ? booking.items
       : ((voucher.serviceItemsSnapshot || []) as BookingItem[]);
 
   const hydratedAll = rawItems
     .filter(it => !it.isCancelled && it.operationalStatus !== 'Cancelled')
-    .map(it => hydrateBookingServiceItem(it, booking));
+    .map(it => hydrateBookingServiceItem(it, effectiveBooking));
 
-  const confirmedItems = sortBookingItemsChronologically(
-    hydratedAll.filter(it => it.isConfirmedForVoucher)
+  const confirmedItems = sortBookingItemsByItineraryOrder(
+    hydratedAll.filter(it => it.isConfirmedForVoucher),
+    effectiveBooking,
+    voucher.itineraryDaysSnapshot
   );
-  const pendingItems = sortBookingItemsChronologically(
-    hydratedAll.filter(it => !it.isConfirmedForVoucher)
+  const pendingItems = sortBookingItemsByItineraryOrder(
+    hydratedAll.filter(it => !it.isConfirmedForVoucher),
+    effectiveBooking,
+    voucher.itineraryDaysSnapshot
   );
 
   const engine = new PdfLayoutEngine('Complete Booking Voucher', voucherRef, bookingRef);
@@ -1209,8 +1279,8 @@ export function generateCompleteVoucherPDF(
     engine.drawSectionTitle('Confirmed Services -- Day-Wise Itinerary');
     const dayGroups = groupBookingItemsByDay(
       confirmedItems,
-      booking.travelStartDate,
-      booking,
+      effectiveBooking.travelStartDate,
+      effectiveBooking,
       voucher.itineraryDaysSnapshot
     );
     let globalIdx = 1;
@@ -1238,8 +1308,8 @@ export function generateCompleteVoucherPDF(
     engine.drawSectionTitle('Services Pending Supplier Confirmation', 'NOT YET CONFIRMED');
     const pendingDayGroups = groupBookingItemsByDay(
       pendingItems,
-      booking.travelStartDate,
-      booking,
+      effectiveBooking.travelStartDate,
+      effectiveBooking,
       voucher.itineraryDaysSnapshot
     );
     let pendingIdx = 1;

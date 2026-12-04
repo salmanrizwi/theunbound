@@ -161,7 +161,12 @@ export function getDefaultPermissionsForRole(role: UserRole): UserPermissionAcce
           edit_booking_order: true,
           send_booking_order_email: true,
           cancel_booking_order: true,
-          confirm_booking_order: true
+          confirm_booking_order: true,
+          view_service_item_tickets: true,
+          upload_service_item_tickets: true,
+          edit_service_item_tickets: true,
+          replace_service_item_tickets: true,
+          delete_service_item_tickets: true
         }
       };
 
@@ -307,7 +312,12 @@ export function getDefaultPermissionsForRole(role: UserRole): UserPermissionAcce
           edit_booking_order: true,
           send_booking_order_email: true,
           cancel_booking_order: true,
-          confirm_booking_order: true
+          confirm_booking_order: true,
+          view_service_item_tickets: true,
+          upload_service_item_tickets: true,
+          edit_service_item_tickets: true,
+          replace_service_item_tickets: true,
+          delete_service_item_tickets: false
         }
       };
 
@@ -1014,7 +1024,21 @@ export function hasBookingOperationsPermission(
   if (!user) return false;
   if ((user.approvalStatus || 'APPROVED') !== 'APPROVED') return false;
   if (isMasterAdmin(user)) return true;
-  if (user.role === 'ADMIN') return true;
+
+  // Normalize prefix if present: "booking_operations.allocate_supplier" -> "allocate_supplier"
+  const cleanKey = permission.replace(/^booking_operations\./, '') as keyof BookingOperationsPermissions;
+
+  // Regular ADMIN accounts have full default access unless explicitly revoked in their permissions profile
+  if (user.role === 'ADMIN') {
+    if (user.permissions?.cmsOperations?.enabled === false) {
+      return false;
+    }
+    const adminOpsPerms = user.permissions?.bookingOperations;
+    if (adminOpsPerms && (cleanKey in adminOpsPerms)) {
+      return Boolean(adminOpsPerms[cleanKey]);
+    }
+    return true;
+  }
 
   // External users strictly have NO access to operational supplier allocation or costs
   if (
@@ -1029,11 +1053,11 @@ export function hasBookingOperationsPermission(
     return false;
   }
 
-  // Normalize prefix if present: "booking_operations.allocate_supplier" -> "allocate_supplier"
-  const cleanKey = permission.replace(/^booking_operations\./, '') as keyof BookingOperationsPermissions;
-
   // Internal users (TEAM_MEMBER, DMC_STAFF)
   if (user.role === 'TEAM_MEMBER' || user.role === 'DMC_STAFF' || user.userType === 'TEAM_MEMBER') {
+    if (user.permissions?.cmsOperations?.enabled === false) {
+      return false;
+    }
     const opsPerms = user.permissions?.bookingOperations;
     if (opsPerms && (cleanKey in opsPerms)) {
       return Boolean(opsPerms[cleanKey]);
@@ -1060,7 +1084,11 @@ export function hasBookingOperationsPermission(
       cleanKey === 'edit_booking_order' ||
       cleanKey === 'send_booking_order_email' ||
       cleanKey === 'cancel_booking_order' ||
-      cleanKey === 'confirm_booking_order'
+      cleanKey === 'confirm_booking_order' ||
+      cleanKey === 'view_service_item_tickets' ||
+      cleanKey === 'upload_service_item_tickets' ||
+      cleanKey === 'edit_service_item_tickets' ||
+      cleanKey === 'replace_service_item_tickets'
     ) {
       return true;
     }
@@ -1068,6 +1096,94 @@ export function hasBookingOperationsPermission(
   }
 
   return false;
+}
+
+/**
+ * Evaluates booking-level access for internal Service Item Ticket operations.
+ * - Super Admin / Master Admin: always authorized for all bookings.
+ * - External users (B2B_AGENT, BUYER, VIEWER, PUBLIC) or unapproved accounts: strictly denied.
+ * - Admin / Team Member / DMC Staff:
+ *   - If booking scope is restricted (`assigned_bookings_only === true` or `allowedBookingIds` is set),
+ *     the user must be assigned to the target booking (by UID, user ID, or email) or explicitly listed.
+ */
+export function canUserAccessBookingForTickets(
+  user: User | null | undefined,
+  booking: {
+    id?: string;
+    assignedTeamMemberId?: string;
+    assignedTeamMemberEmailSnapshot?: string;
+    assignedStaffId?: string;
+    assignedStaffEmail?: string;
+  } | null | undefined
+): { allowed: boolean; reason?: string } {
+  if (!user) {
+    return { allowed: false, reason: 'Authentication required.' };
+  }
+  if (isExternalUser(user)) {
+    return {
+      allowed: false,
+      reason: 'Permission denied: external B2B Agents and Buyers cannot access internal service item tickets.'
+    };
+  }
+  if ((user.approvalStatus || 'APPROVED') !== 'APPROVED') {
+    return {
+      allowed: false,
+      reason: `Permission denied: account approval status is "${user.approvalStatus}".`
+    };
+  }
+  if (isMasterAdmin(user)) {
+    return { allowed: true };
+  }
+
+  if (user.permissions?.cmsOperations?.enabled === false) {
+    return {
+      allowed: false,
+      reason: 'Permission denied: CMS Operations access is disabled for your account.'
+    };
+  }
+
+  if (!booking) {
+    return { allowed: true };
+  }
+
+  const bookingOps = user.permissions?.bookingOperations;
+  const assignedBookingsOnly = Boolean(bookingOps?.assigned_bookings_only);
+  const explicitAllowedBookingIds = Array.isArray((user.permissions as any)?.allowedBookingIds)
+    ? ((user.permissions as any).allowedBookingIds as string[])
+    : null;
+
+  if (!assignedBookingsOnly && !explicitAllowedBookingIds) {
+    return { allowed: true };
+  }
+
+  const normalizedEmail = String(user.email || '').trim().toLowerCase();
+  const userIds = new Set(
+    [user.id, (user as any).uid]
+      .map(v => String(v || '').trim())
+      .filter(Boolean)
+  );
+
+  if (explicitAllowedBookingIds && booking.id && explicitAllowedBookingIds.includes(booking.id)) {
+    return { allowed: true };
+  }
+
+  const assignedIdMatches =
+    (booking.assignedTeamMemberId && userIds.has(String(booking.assignedTeamMemberId).trim())) ||
+    (booking.assignedStaffId && userIds.has(String(booking.assignedStaffId).trim()));
+
+  const assignedEmailMatches =
+    Boolean(normalizedEmail) &&
+    (String(booking.assignedTeamMemberEmailSnapshot || '').trim().toLowerCase() === normalizedEmail ||
+      String(booking.assignedStaffEmail || '').trim().toLowerCase() === normalizedEmail);
+
+  if (assignedIdMatches || assignedEmailMatches) {
+    return { allowed: true };
+  }
+
+  return {
+    allowed: false,
+    reason: 'Permission denied: your account is restricted to assigned bookings only, and this booking is not assigned to you.'
+  };
 }
 
 export function resolveBookingOrderPermissions(user: User | null | undefined): {
@@ -1098,6 +1214,59 @@ export function resolveBookingOrderPermissions(user: User | null | undefined): {
     canCancel: hasBookingOperationsPermission(user, 'cancel_booking_order'),
     canConfirm: hasBookingOperationsPermission(user, 'confirm_booking_order'),
     canViewNettPrices: canUserViewInternalCostBreakdown(user) || hasBookingOperationsPermission(user, 'view_supplier_prices')
+  };
+}
+
+/**
+ * Evaluates strictly internal-only permissions for Service Item Tickets & Attachments.
+ * External users (B2B_AGENT, BUYER, AGENT, VIEWER, PUBLIC) and unapproved accounts are ALWAYS denied.
+ * When `booking` is provided, booking-level assignment scope restrictions are also enforced.
+ */
+export function resolveServiceItemTicketPermissions(
+  user: User | null | undefined,
+  booking?: {
+    id?: string;
+    assignedTeamMemberId?: string;
+    assignedTeamMemberEmailSnapshot?: string;
+    assignedStaffId?: string;
+    assignedStaffEmail?: string;
+  } | null
+): {
+  canView: boolean;
+  canUpload: boolean;
+  canEdit: boolean;
+  canReplace: boolean;
+  canDelete: boolean;
+} {
+  if (!user || isExternalUser(user) || (user.approvalStatus || 'APPROVED') !== 'APPROVED') {
+    return {
+      canView: false,
+      canUpload: false,
+      canEdit: false,
+      canReplace: false,
+      canDelete: false
+    };
+  }
+  if (booking) {
+    const bookingAccess = canUserAccessBookingForTickets(user, booking);
+    if (!bookingAccess.allowed) {
+      return {
+        canView: false,
+        canUpload: false,
+        canEdit: false,
+        canReplace: false,
+        canDelete: false
+      };
+    }
+  }
+  return {
+    canView: hasBookingOperationsPermission(user, 'view_service_item_tickets'),
+    canUpload: hasBookingOperationsPermission(user, 'upload_service_item_tickets'),
+    canEdit: hasBookingOperationsPermission(user, 'edit_service_item_tickets'),
+    canReplace: hasBookingOperationsPermission(user, 'replace_service_item_tickets'),
+    canDelete:
+      hasBookingOperationsPermission(user, 'delete_service_item_tickets') ||
+      (user.permissions?.cmsOperations?.enabled !== false && Boolean(user.permissions?.canDeleteRecords))
   };
 }
 

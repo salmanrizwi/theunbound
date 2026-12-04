@@ -1858,6 +1858,57 @@
         "updatedByName": { "type": "string", "required": true, "maxLength": 160 },
         "updatedAt": { "type": "string", "required": true, "maxLength": 64 }
       }
+    },
+    "ServiceItemTicketDocument": {
+      "collection": "bookings/{bookingId}/service_item_tickets",
+      "description": "Metadata for internal tickets and supporting attachments uploaded against individual confirmed Booking Service Items. Binary bytes live exclusively in Firebase Storage at bookings/{bookingId}/serviceItems/{serviceItemId}/tickets/{documentId}/{filename}.",
+      "fields": {
+        "id": { "type": "string", "required": true, "maxLength": 128 },
+        "documentId": { "type": "string", "required": true, "maxLength": 128 },
+        "bookingId": { "type": "string", "required": true, "maxLength": 128 },
+        "bookingReference": { "type": "string", "required": false, "maxLength": 80 },
+        "serviceItemId": { "type": "string", "required": true, "maxLength": 128 },
+        "serviceItemNameSnapshot": { "type": "string", "required": false, "maxLength": 240 },
+        "quotationItemId": { "type": "string", "required": false, "maxLength": 128 },
+        "itineraryDayId": { "type": "string", "required": false, "maxLength": 128 },
+        "title": { "type": "string", "required": true, "maxLength": 160 },
+        "description": { "type": "string", "required": false, "maxLength": 1000 },
+        "originalFilename": { "type": "string", "required": true, "maxLength": 255 },
+        "storagePath": { "type": "string", "required": true, "maxLength": 512 },
+        "fileExtension": { "type": "string", "required": true, "enum": ["jpg", "jpeg", "pdf", "xlsx"] },
+        "mimeType": {
+          "type": "string",
+          "required": true,
+          "enum": [
+            "image/jpeg",
+            "application/pdf",
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+          ]
+        },
+        "fileSize": { "type": "number", "required": true },
+        "checksumSha256": { "type": "string", "required": false, "maxLength": 128 },
+        "uploadedByUid": { "type": "string", "required": true, "maxLength": 128 },
+        "uploadedByName": { "type": "string", "required": true, "maxLength": 160 },
+        "uploadedByRole": { "type": "string", "required": true, "maxLength": 64 },
+        "uploadedAt": { "type": "string", "required": true, "maxLength": 64 },
+        "updatedAt": { "type": "string", "required": true, "maxLength": 64 },
+        "updatedByUid": { "type": "string", "required": false, "maxLength": 128 },
+        "updatedByName": { "type": "string", "required": false, "maxLength": 160 },
+        "status": { "type": "string", "required": true, "enum": ["ACTIVE", "REPLACED", "DELETED"] },
+        "version": { "type": "number", "required": true },
+        "replacedByDocumentId": { "type": "string", "required": false, "maxLength": 128 },
+        "replacesDocumentId": { "type": "string", "required": false, "maxLength": 128 },
+        "replaceReason": { "type": "string", "required": false, "maxLength": 400 },
+        "replacedAt": { "type": "string", "required": false, "maxLength": 64 },
+        "replacedByUid": { "type": "string", "required": false, "maxLength": 128 },
+        "replacedByName": { "type": "string", "required": false, "maxLength": 160 },
+        "deletedAt": { "type": "string", "required": false, "maxLength": 64 },
+        "deletedByUid": { "type": "string", "required": false, "maxLength": 128 },
+        "deletedByName": { "type": "string", "required": false, "maxLength": 160 },
+        "deleteReason": { "type": "string", "required": false, "maxLength": 400 },
+        "idempotencyKey": { "type": "string", "required": false, "maxLength": 256 },
+        "isInternalOnly": { "type": "boolean", "required": true }
+      }
     }
   }
 }

@@ -184,7 +184,8 @@ import {
   QuotationSurchargeOverride,
   SurchargeDashboardMetrics,
   ConsolidatedPriceAllocationMethod,
-  ConsolidatedAllocationDocument
+  ConsolidatedAllocationDocument,
+  ServiceItemItineraryChangeRecord
 } from '../types';
 import {
   distributeConsolidatedCommercialPrice,
@@ -255,12 +256,18 @@ import { pricingCache } from './pricingCache';
 import { performanceMonitor } from './performanceMonitor';
 import { calculateEligibleBookingComponents } from './cashbackEngine';
 import { withBoundedTimeout } from './quotationOperationsService';
-import { fetchWithTimeout, withBoundedTimeout as withNetworkTimeout } from '../utils/networkTimeout';
+import {
+  fetchWithTimeout,
+  isTimeoutOrAbortError,
+  withBoundedTimeout as withNetworkTimeout
+} from '../utils/networkTimeout';
 import { isConstrainedNetwork, isLowSpecDevice } from '../utils/deviceCapabilities';
 import { displayCurrencyService } from './displayCurrencyService';
 import { currencyEngine } from './currencyEngine';
 import {
   CanonicalAllocationStatus,
+  ServiceItemDayMoveWarning,
+  applyBookingServiceItemArrangement,
   buildBookingItemFromQuoteItem,
   buildDocumentIdempotencyKey,
   buildVoucherItineraryDaysSnapshot,
@@ -274,6 +281,7 @@ import {
   mapCanonicalAllocationStatusToItemFields,
   resolveAuthoritativeProformaAmount,
   resolveCanonicalAllocationStatus,
+  sortBookingItemsByItineraryOrder,
   sortBookingItemsChronologically,
   syncMissingServiceContentFromQuotation,
   validateCompleteVoucherReadiness
@@ -390,6 +398,7 @@ import {
   isMasterAdmin,
   isExternalUser,
   isInternalStaff,
+  hasBookingOperationsPermission,
   canEditSubmittedBooking,
   canEditPassengerDetails,
   canUploadPassengerDocuments,
@@ -2281,18 +2290,24 @@ export class AppDatabase {
     entries: Array<{ collectionName: string; storageKey: string }>
   ): Promise<void> {
     const deletedSet = this.getDeletedEntityIds();
-    await Promise.allSettled(
-      entries.map(async ({ collectionName, storageKey }) => {
-        if (masterDataCache.isFresh(collectionName)) return;
+    const hydrateSingle = async ({ collectionName, storageKey }: { collectionName: string; storageKey: string }) => {
+      if (masterDataCache.isFresh(collectionName)) return;
+      const isOperationalAsset =
+        collectionName === 'master_vehicles' ||
+        collectionName === 'master_yachts' ||
+        collectionName === 'master_ferries';
+      const maxAttempts = isOperationalAsset ? 2 : 1;
+
+      for (let attempt = 1; attempt <= maxAttempts; attempt++) {
         try {
           const snap = await withNetworkTimeout(
             () => getDocs(collection(firestoreDb, collectionName)),
-            10000,
-            `Firestore read (${collectionName})`
+            20000,
+            `Firestore read (${collectionName}) timed out`
           );
           performanceMonitor.recordFirestoreRead(snap.size || 1);
           masterDataCache.markHydrated(collectionName);
-          if (collectionName === 'master_vehicles' || collectionName === 'master_yachts' || collectionName === 'master_ferries') {
+          if (isOperationalAsset) {
             this.operationalAssetSyncErrors[collectionName] = null;
             this.hydratedAssetCollections.add(collectionName);
           }
@@ -2318,18 +2333,36 @@ export class AppDatabase {
             list.push({ ...raw, id });
           });
           this.setItem(storageKey, list, true);
+          return;
         } catch (err: any) {
-          if (collectionName === 'master_vehicles' || collectionName === 'master_yachts' || collectionName === 'master_ferries') {
-            const errInfo = buildFirestoreErrorInfo(err, FirestoreOperationType.LIST, collectionName);
-            console.error('Firestore Error: ', JSON.stringify(errInfo));
-            this.operationalAssetSyncErrors[collectionName] = err?.message || `Failed to load ${collectionName}`;
-            this.notify();
+          const isTransientTimeout = isTimeoutOrAbortError(err);
+          if (isTransientTimeout && attempt < maxAttempts) {
+            await new Promise(resolve => setTimeout(resolve, 600));
+            continue;
+          }
+          if (isOperationalAsset) {
+            if (isTransientTimeout) {
+              // Background cold-start timeout is transient; keep cached data and retry on next access
+              console.warn(`[DB] Background hydration timed out for ${collectionName}; will retry on demand.`);
+            } else {
+              const errInfo = buildFirestoreErrorInfo(err, FirestoreOperationType.LIST, collectionName);
+              console.error('Firestore Error: ', JSON.stringify(errInfo));
+              this.operationalAssetSyncErrors[collectionName] = err?.message || `Failed to load ${collectionName}`;
+              this.notify();
+            }
           } else {
             console.debug(`[DB] One-shot hydration note (${collectionName}):`, err);
           }
+          return;
         }
-      })
-    );
+      }
+    };
+
+    // Process in bounded batches of 3 to avoid saturating Firestore's multiplexed connection on cold boot
+    const batchSize = 3;
+    for (let i = 0; i < entries.length; i += batchSize) {
+      await Promise.allSettled(entries.slice(i, i + batchSize).map(hydrateSingle));
+    }
   }
 
   public getOperationalAssetSyncError(collectionName: 'master_vehicles' | 'master_yachts' | 'master_ferries'): string | null {
@@ -2347,8 +2380,8 @@ export class AppDatabase {
     try {
       const snap = await withNetworkTimeout(
         getDocsFromServer(collection(firestoreDb, collectionName)),
-        12000,
-        `Firestore server read (${collectionName})`
+        20000,
+        `Firestore server read (${collectionName}) timed out`
       );
       performanceMonitor.recordFirestoreRead(snap.size || 1);
       masterDataCache.markHydrated(collectionName);
@@ -14595,6 +14628,59 @@ export class AppDatabase {
   }
 
   // ----------------------------------------------------
+  // SERVICE ITEM TICKETS & ATTACHMENTS (INTERNAL CACHE MIRROR)
+  // Authoritative source of truth is Firestore `bookings/{bookingId}/service_item_tickets/{docId}`
+  // and Firebase Storage `bookings/{bookingId}/serviceItems/{serviceItemId}/tickets/{docId}/{filename}`.
+  // ----------------------------------------------------
+  private serviceItemTicketsMemoryCache: Map<string, import('../types').ServiceItemTicketDocument[]> = new Map();
+
+  public getServiceItemTicketDocumentsLocal(
+    bookingId: string,
+    serviceItemId?: string,
+    options?: { includeReplaced?: boolean; includeDeleted?: boolean }
+  ): import('../types').ServiceItemTicketDocument[] {
+    const list = this.serviceItemTicketsMemoryCache.get(bookingId) || [];
+    return list
+      .filter(d => {
+        if (serviceItemId && d.serviceItemId !== serviceItemId) return false;
+        if (!options?.includeDeleted && d.status === 'DELETED') return false;
+        if (!options?.includeReplaced && d.status === 'REPLACED') return false;
+        return true;
+      })
+      .sort((a, b) => new Date(b.uploadedAt || 0).getTime() - new Date(a.uploadedAt || 0).getTime());
+  }
+
+  public upsertServiceItemTicketDocumentLocal(docRecord: import('../types').ServiceItemTicketDocument): void {
+    const current = [...(this.serviceItemTicketsMemoryCache.get(docRecord.bookingId) || [])];
+    const idx = current.findIndex(d => d.id === docRecord.id);
+    if (idx >= 0) {
+      current[idx] = docRecord;
+    } else {
+      current.unshift(docRecord);
+    }
+    this.serviceItemTicketsMemoryCache.set(docRecord.bookingId, current);
+  }
+
+  public mergeServiceItemTicketDocumentsLocal(
+    bookingId: string,
+    remoteDocs: import('../types').ServiceItemTicketDocument[]
+  ): void {
+    const dedup = new Map<string, import('../types').ServiceItemTicketDocument>();
+    remoteDocs.forEach(d => {
+      if (d?.id) dedup.set(d.id, d);
+    });
+    this.serviceItemTicketsMemoryCache.set(bookingId, Array.from(dedup.values()));
+  }
+
+  public clearServiceItemTicketDocumentsCache(bookingId?: string): void {
+    if (bookingId) {
+      this.serviceItemTicketsMemoryCache.delete(bookingId);
+    } else {
+      this.serviceItemTicketsMemoryCache.clear();
+    }
+  }
+
+  // ----------------------------------------------------
   // MULTI-TRANCHE PAYMENT MANAGEMENT & VERIFICATION
   // ----------------------------------------------------
   public addBookingPaymentTranche(bookingId: string, proofData: Omit<BookingPaymentProof, 'id' | 'uploadedAt' | 'verificationStatus'>, user: User | null): BookingPaymentProof {
@@ -14862,7 +14948,7 @@ export class AppDatabase {
       if (p?.id) productMap.set(p.id, p);
     }
 
-    return (items || []).map((rawItem) => {
+    const normalizedItems = (items || []).map((rawItem) => {
       const linkedProduct = rawItem.productId ? productMap.get(rawItem.productId) || null : null;
       const hydrated = hydrateBookingServiceItem(rawItem, booking, linkedProduct);
       const canonicalStatus = hydrated.resolvedCanonicalAllocationStatus;
@@ -14905,6 +14991,7 @@ export class AppDatabase {
         invoiceStatus: hydrated.invoiceStatus || 'Not Uploaded'
       };
     });
+    return sortBookingItemsByItineraryOrder(normalizedItems, booking);
   }
 
   /**
@@ -16080,6 +16167,408 @@ export class AppDatabase {
     return { success: true, item: updatedItem };
   }
 
+  private inFlightServiceItemArrangements = new Set<string>();
+  private completedArrangementIdempotency = new Map<
+    string,
+    {
+      success: boolean;
+      changed: boolean;
+      booking?: Booking;
+      auditRecords: ServiceItemItineraryChangeRecord[];
+      warnings: ServiceItemDayMoveWarning[];
+      affectedVoucherIds: string[];
+      persistedToFirestore: boolean;
+    }
+  >();
+
+  /**
+   * Concurrency-safe, RBAC-enforced, Firestore-transactional commit for Service Item reordering
+   * and moving between itinerary days.
+   *
+   * Guarantees:
+   * - Authorised internal Admin/Operations with `manage_service_items` ONLY.
+   * - Double-click / in-flight concurrency guard & idempotency deduplication.
+   * - Optimistic concurrency check (`expectedUpdatedAt`) via Firestore `runTransaction`.
+   * - Does NOT claim success or mutate local cache until Firestore confirms persistence.
+   * - Safe rollback if any validation or Firestore write error occurs.
+   * - Zero mutation to pricing, totals, FX, margins, payment schedules, or supplier allocations.
+   * - Preserves historical issued vouchers' snapshots while marking affected active vouchers outdated.
+   */
+  public async commitBookingServiceItemArrangementAsync(
+    bookingId: string,
+    proposedItems: BookingItem[],
+    user: User | null,
+    options?: {
+      expectedUpdatedAt?: string;
+      reason?: string;
+      idempotencyKey?: string;
+      firestoreCommitOverride?: (payload: {
+        bookingId: string;
+        expectedUpdatedAt?: string;
+        candidateBooking: Booking;
+      }) => Promise<{ serverBooking?: Booking } | void>;
+    }
+  ): Promise<{
+    success: boolean;
+    changed: boolean;
+    booking?: Booking;
+    auditRecords: ServiceItemItineraryChangeRecord[];
+    warnings: ServiceItemDayMoveWarning[];
+    affectedVoucherIds: string[];
+    persistedToFirestore: boolean;
+    code?: 'FORBIDDEN' | 'NOT_FOUND' | 'IN_FLIGHT' | 'CONCURRENT_MODIFICATION' | 'VALIDATION_ERROR' | 'FIRESTORE_ERROR';
+    error?: string;
+  }> {
+    // 1. Strict RBAC Enforcement
+    if (!user || !isInternalStaff(user) || !hasBookingOperationsPermission(user, 'manage_service_items')) {
+      return {
+        success: false,
+        changed: false,
+        auditRecords: [],
+        warnings: [],
+        affectedVoucherIds: [],
+        persistedToFirestore: false,
+        code: 'FORBIDDEN',
+        error: 'Forbidden: Only authorised internal Admin / Operations users can reorder or move booking service items.'
+      };
+    }
+
+    // 2. Idempotency deduplication (prevents duplicate updates from retries / double-clicks)
+    const idemKey = options?.idempotencyKey ? `${bookingId}::${options.idempotencyKey}` : '';
+    if (idemKey && this.completedArrangementIdempotency.has(idemKey)) {
+      return this.completedArrangementIdempotency.get(idemKey)!;
+    }
+
+    // 3. In-flight concurrency lock per booking
+    if (this.inFlightServiceItemArrangements.has(bookingId)) {
+      return {
+        success: false,
+        changed: false,
+        auditRecords: [],
+        warnings: [],
+        affectedVoucherIds: [],
+        persistedToFirestore: false,
+        code: 'IN_FLIGHT',
+        error: 'An itinerary ordering update is already being saved for this booking. Please wait for it to finish.'
+      };
+    }
+
+    this.inFlightServiceItemArrangements.add(bookingId);
+    try {
+      const all = this.getAllBookingsRaw();
+      const idx = all.findIndex(b => b.id === bookingId || b.bookingReference === bookingId);
+      if (idx < 0) {
+        return {
+          success: false,
+          changed: false,
+          auditRecords: [],
+          warnings: [],
+          affectedVoucherIds: [],
+          persistedToFirestore: false,
+          code: 'NOT_FOUND',
+          error: `Booking "${bookingId}" not found.`
+        };
+      }
+
+      const currentBooking = all[idx];
+
+      // 4. Local optimistic concurrency check
+      if (
+        options?.expectedUpdatedAt &&
+        currentBooking.updatedAt &&
+        currentBooking.updatedAt !== options.expectedUpdatedAt
+      ) {
+        const expectedMs = Date.parse(options.expectedUpdatedAt);
+        const currentMs = Date.parse(currentBooking.updatedAt);
+        if (!Number.isNaN(expectedMs) && !Number.isNaN(currentMs) && currentMs > expectedMs) {
+          return {
+            success: false,
+            changed: false,
+            auditRecords: [],
+            warnings: [],
+            affectedVoucherIds: [],
+            persistedToFirestore: false,
+            code: 'CONCURRENT_MODIFICATION',
+            error: 'This booking was updated by another Admin while you were editing. Please reload the latest booking arrangement and retry.'
+          };
+        }
+      }
+
+      // 5. Pure integrity validation & arrangement calculation
+      const applied = applyBookingServiceItemArrangement(currentBooking, proposedItems, user, {
+        reason: options?.reason
+      });
+      if (!applied.success || !applied.updatedBooking) {
+        return {
+          success: false,
+          changed: false,
+          auditRecords: [],
+          warnings: [],
+          affectedVoucherIds: [],
+          persistedToFirestore: false,
+          code: 'VALIDATION_ERROR',
+          error: applied.error || 'Failed to validate service item arrangement.'
+        };
+      }
+      if (!applied.changed) {
+        return {
+          success: true,
+          changed: false,
+          booking: currentBooking,
+          auditRecords: [],
+          warnings: [],
+          affectedVoucherIds: [],
+          persistedToFirestore: false
+        };
+      }
+
+      const actorName = user.displayName || user.name || 'Operations Admin';
+      const nowIso = applied.updatedBooking.updatedAt;
+      const activityEvents: BookingActivityTimelineEvent[] = applied.auditRecords.map((rec, i) => ({
+        eventId: `act-seq-${Date.now()}-${i}-${Math.floor(Math.random() * 1000)}`,
+        bookingId: currentBooking.id,
+        bookingItemId: rec.serviceItemId,
+        serviceItemName: rec.serviceItemName,
+        eventType: rec.changeType === 'MOVE_DAY' ? 'SERVICE_ITEM_MOVED_DAY' : 'SERVICE_ITEM_REORDERED',
+        previousValue: `Day ${rec.previousDayNumber ?? '?'} (#${rec.previousSequence ?? '?'})`,
+        newValue: `Day ${rec.newDayNumber ?? '?'} (#${rec.newSequence})`,
+        actorId: user.id || 'admin',
+        actorRole: user.role || 'ADMIN',
+        actorName,
+        timestamp: nowIso,
+        metadata: {
+          previousItineraryDayId: rec.previousItineraryDayId,
+          newItineraryDayId: rec.newItineraryDayId,
+          previousSequence: rec.previousSequence,
+          newSequence: rec.newSequence,
+          reason: rec.reason,
+          warnings: rec.warnings
+        },
+        description:
+          rec.changeType === 'MOVE_DAY'
+            ? `Moved "${rec.serviceItemName}" from Day ${rec.previousDayNumber ?? '?'} (#${rec.previousSequence ?? '?'}) to Day ${rec.newDayNumber ?? '?'} (#${rec.newSequence})${rec.reason ? ` — ${rec.reason}` : ''}`
+            : `Reordered "${rec.serviceItemName}" within Day ${rec.newDayNumber ?? '?'} from #${rec.previousSequence ?? '?'} to #${rec.newSequence}${rec.reason ? ` — ${rec.reason}` : ''}`
+      }));
+
+      const timelineAdditions = activityEvents.map(ev => ({
+        id: ev.eventId,
+        title: ev.description || 'Service Item Arrangement Updated',
+        description: ev.description || 'Service item sequence updated.',
+        timestamp: ev.timestamp,
+        actor: ev.actorName || ev.actorId,
+        type: 'OPERATIONAL' as const
+      }));
+
+      let committedBooking: Booking = {
+        ...applied.updatedBooking,
+        serviceItemActivities: [
+          ...activityEvents,
+          ...(applied.updatedBooking.serviceItemActivities || [])
+        ],
+        timeline: [
+          ...timelineAdditions,
+          ...(applied.updatedBooking.timeline || [])
+        ]
+      };
+
+      const effectiveEmail = auth.currentUser?.email || user.email || 'business@theunbound.in';
+      const effectiveUid = auth.currentUser?.uid || user.id || 'usr-admin-business';
+      const effectiveRole = user.role || 'ADMIN';
+
+      // 6. Atomic Firestore Transaction (never mutates local cache until confirmed)
+      let persistedToFirestore = false;
+      if (options?.firestoreCommitOverride) {
+        try {
+          const overrideRes = await options.firestoreCommitOverride({
+            bookingId: currentBooking.id,
+            expectedUpdatedAt: options.expectedUpdatedAt,
+            candidateBooking: committedBooking
+          });
+          if (overrideRes && overrideRes.serverBooking) {
+            committedBooking = overrideRes.serverBooking;
+          }
+          persistedToFirestore = true;
+        } catch (err: any) {
+          const isConflict = err?.code === 'CONCURRENT_MODIFICATION';
+          return {
+            success: false,
+            changed: false,
+            auditRecords: [],
+            warnings: [],
+            affectedVoucherIds: [],
+            persistedToFirestore: false,
+            code: isConflict ? 'CONCURRENT_MODIFICATION' : 'FIRESTORE_ERROR',
+            error: err?.message || 'Firestore transaction failed. All pending changes have been safely rolled back.'
+          };
+        }
+      } else if (typeof window !== 'undefined') {
+        try {
+          const bookingRef = doc(firestoreDb, 'bookings', currentBooking.id);
+          const txResult = await withBoundedTimeout(
+            runTransaction(firestoreDb, async (tx) => {
+              const snap = await tx.get(bookingRef);
+              let finalForWrite = committedBooking;
+
+              if (snap.exists()) {
+                const serverData = snap.data() as Booking;
+                const serverUpdatedAt = serverData?.updatedAt;
+                if (
+                  options?.expectedUpdatedAt &&
+                  serverUpdatedAt &&
+                  serverUpdatedAt !== options.expectedUpdatedAt
+                ) {
+                  const expMs = Date.parse(options.expectedUpdatedAt);
+                  const srvMs = Date.parse(serverUpdatedAt);
+                  if (!Number.isNaN(expMs) && !Number.isNaN(srvMs) && srvMs > expMs) {
+                    throw Object.assign(
+                      new Error('Another Admin updated this booking in Firestore while you were editing. Reload the booking to review the latest order before saving.'),
+                      { code: 'CONCURRENT_MODIFICATION' }
+                    );
+                  }
+                }
+
+                // Re-apply cleanly onto latest server booking so untouched fields on server are preserved
+                const mergedBase: Booking = {
+                  ...currentBooking,
+                  ...serverData,
+                  id: currentBooking.id
+                };
+                const reApplied = applyBookingServiceItemArrangement(mergedBase, proposedItems, user, {
+                  reason: options?.reason,
+                  timestamp: nowIso
+                });
+                if (!reApplied.success || !reApplied.updatedBooking) {
+                  throw Object.assign(
+                    new Error(reApplied.error || 'Server state conflict during booking item reorder.'),
+                    { code: 'VALIDATION_ERROR' }
+                  );
+                }
+                finalForWrite = {
+                  ...reApplied.updatedBooking,
+                  serviceItemActivities: [
+                    ...activityEvents,
+                    ...(reApplied.updatedBooking.serviceItemActivities || [])
+                  ],
+                  timeline: [
+                    ...timelineAdditions,
+                    ...(reApplied.updatedBooking.timeline || [])
+                  ]
+                };
+              }
+
+              const firestorePayload = cleanForFirestore({
+                ...finalForWrite,
+                updatedBy: effectiveUid,
+                updatedByRole: effectiveRole,
+                updatedByEmail: effectiveEmail,
+                isDeleted: false
+              });
+              tx.set(bookingRef, firestorePayload, { merge: true });
+              return finalForWrite;
+            }),
+            12000,
+            `Firestore transaction (bookings/${currentBooking.id})`,
+            'FIRESTORE_TX_TIMEOUT'
+          );
+
+          committedBooking = txResult;
+          persistedToFirestore = true;
+          performanceMonitor.recordFirestoreWrite(1);
+        } catch (err: any) {
+          const code =
+            err?.code === 'CONCURRENT_MODIFICATION'
+              ? 'CONCURRENT_MODIFICATION'
+              : err?.code === 'VALIDATION_ERROR'
+              ? 'VALIDATION_ERROR'
+              : 'FIRESTORE_ERROR';
+          console.error(`[DB] Service item arrangement transaction failed (${currentBooking.id}):`, err);
+          return {
+            success: false,
+            changed: false,
+            auditRecords: [],
+            warnings: [],
+            affectedVoucherIds: [],
+            persistedToFirestore: false,
+            code,
+            error:
+              code === 'CONCURRENT_MODIFICATION'
+                ? err.message
+                : `Unable to persist service item arrangement to Firestore (${err?.message || 'transaction failed'}). No changes were saved.`
+          };
+        }
+      }
+
+      // 7. Commit locally ONLY AFTER Firestore confirmation (or deterministic server/Node test mode)
+      const latestAll = this.getAllBookingsRaw();
+      const latestIdx = latestAll.findIndex(b => b.id === committedBooking.id);
+      if (latestIdx >= 0) {
+        latestAll[latestIdx] = committedBooking;
+      } else {
+        latestAll.unshift(committedBooking);
+      }
+      this.setItem('bookings', latestAll);
+
+      // Update affected standalone voucher documents' outdated markers ONLY (never overwrite snapshots)
+      if (applied.affectedVoucherIds.length > 0) {
+        const allVouchers = this.getItem<BookingVoucher[]>('vouchers', []);
+        let vouchersMutated = false;
+        const updatedVouchers = allVouchers.map(v => {
+          if (!applied.affectedVoucherIds.includes(v.id)) return v;
+          const matchingOnBooking = (committedBooking.vouchersList || []).find(bv => bv.id === v.id);
+          if (!matchingOnBooking) return v;
+          vouchersMutated = true;
+          const nextV: BookingVoucher = {
+            ...v,
+            isOutdated: true,
+            outdatedReason: matchingOnBooking.outdatedReason
+          };
+          this.syncFirestoreDoc('vouchers', nextV.id, {
+            isOutdated: true,
+            outdatedReason: nextV.outdatedReason
+          });
+          return nextV;
+        });
+        if (vouchersMutated) {
+          this.setItem('vouchers', updatedVouchers);
+        }
+      }
+
+      // 8. Global System Audit Log
+      const hasDayMove = applied.auditRecords.some(r => r.changeType === 'MOVE_DAY');
+      const summaryLines = applied.auditRecords
+        .slice(0, 6)
+        .map(r =>
+          r.changeType === 'MOVE_DAY'
+            ? `${r.serviceItemName}: Day ${r.previousDayNumber ?? '?'} #${r.previousSequence ?? '?'} -> Day ${r.newDayNumber ?? '?'} #${r.newSequence}`
+            : `${r.serviceItemName}: Day ${r.newDayNumber ?? '?'} #${r.previousSequence ?? '?'} -> #${r.newSequence}`
+        )
+        .join('; ');
+      this.logAudit(
+        user,
+        hasDayMove ? 'SERVICE_ITEM_MOVED_DAY' : 'SERVICE_ITEM_REORDERED',
+        'Booking',
+        committedBooking.id,
+        `Updated service item arrangement on booking ${committedBooking.bookingReference}: ${summaryLines}${options?.reason ? ` (Reason: ${options.reason})` : ''}`
+      );
+
+      const finalResult = {
+        success: true,
+        changed: true,
+        booking: committedBooking,
+        auditRecords: applied.auditRecords,
+        warnings: applied.warnings,
+        affectedVoucherIds: applied.affectedVoucherIds,
+        persistedToFirestore
+      };
+      if (idemKey) {
+        this.completedArrangementIdempotency.set(idemKey, finalResult);
+      }
+      return finalResult;
+    } finally {
+      this.inFlightServiceItemArrangements.delete(bookingId);
+    }
+  }
+
   /**
    * Duplicate a Service Item
    */
@@ -16789,10 +17278,10 @@ export class AppDatabase {
     const now = new Date().toISOString();
     const voucherNumber = `TUB-CVOU-${new Date().getFullYear()}-${Math.floor(1000 + Math.random() * 9000)}`;
 
-    // Strictly chronological confirmed services (never creation order, never duplicate items)
-    const confirmedItems = sortBookingItemsChronologically(readiness.confirmedItems);
-    const pendingItems = sortBookingItemsChronologically(readiness.pendingItems);
-    const activeOrderedItems = sortBookingItemsChronologically([...confirmedItems, ...pendingItems]);
+    // Authoritative saved itinerary day & itemSequence order (never original quotation timestamp or creation order)
+    const confirmedItems = sortBookingItemsByItineraryOrder(readiness.confirmedItems, b);
+    const pendingItems = sortBookingItemsByItineraryOrder(readiness.pendingItems, b);
+    const activeOrderedItems = sortBookingItemsByItineraryOrder([...confirmedItems, ...pendingItems], b);
     const primaryItem = confirmedItems[0] || activeOrderedItems[0];
 
     const bTravelers = (b as any).travelers;
@@ -16836,6 +17325,7 @@ export class AppDatabase {
       dayNumber: it.resolvedDayNumber,
       daySequence: it.resolvedDaySequence,
       dayItemSequence: it.resolvedDayItemSequence,
+      itemSequence: it.resolvedDayItemSequence,
       dayTheme: it.resolvedDayTheme,
       inclusions: it.resolvedInclusions,
       exclusions: it.resolvedExclusions,
@@ -17145,6 +17635,7 @@ export class AppDatabase {
       dayNumber: hydrated.resolvedDayNumber,
       daySequence: hydrated.resolvedDaySequence,
       dayItemSequence: hydrated.resolvedDayItemSequence,
+      itemSequence: hydrated.resolvedDayItemSequence,
       dayTheme: hydrated.resolvedDayTheme,
       serviceDate,
       serviceTime,
@@ -17158,6 +17649,9 @@ export class AppDatabase {
       returnTime: hydrated.isTransportService ? hydrated.resolvedReturnTime : undefined,
       timeZone: hydrated.resolvedTimeZone,
       supplierConfirmationRef: hydrated.isConfirmedForVoucher ? hydrated.supplierConfirmationRef : undefined,
+      supplierConfirmationStatus: hydrated.supplierConfirmationStatus,
+      supplierAllocationStatus: hydrated.resolvedCanonicalAllocationStatus,
+      isConfirmedForVoucher: hydrated.isConfirmedForVoucher,
       adults: hydrated.adults,
       children: hydrated.children,
       infants: hydrated.infants,
@@ -17465,10 +17959,11 @@ export class AppDatabase {
     };
 
     if (groupingType === 'combined') {
-      const hydratedConfirmed = sortBookingItemsChronologically(
+      const hydratedConfirmed = sortBookingItemsByItineraryOrder(
         candidateItems
           .filter(it => it.supplierConfirmationStatus === 'Confirmed' || it.supplierStatus === 'CONFIRMED_BY_SUPPLIER' || forceRegenerate)
-          .map(hydrateForGroup)
+          .map(hydrateForGroup),
+        b
       );
       if (hydratedConfirmed.length === 0) {
         return {
@@ -17549,6 +18044,7 @@ export class AppDatabase {
           dayNumber: h.resolvedDayNumber,
           daySequence: h.resolvedDaySequence,
           dayItemSequence: h.resolvedDayItemSequence,
+          itemSequence: h.resolvedDayItemSequence,
           dayTheme: h.resolvedDayTheme,
           inclusions: h.resolvedInclusions,
           exclusions: h.resolvedExclusions,
@@ -17604,10 +18100,11 @@ export class AppDatabase {
         errors: []
       };
     } else if (groupingType === 'category') {
-      const confirmedItems = sortBookingItemsChronologically(
+      const confirmedItems = sortBookingItemsByItineraryOrder(
         candidateItems
           .filter(it => it.supplierConfirmationStatus === 'Confirmed' || it.supplierStatus === 'CONFIRMED_BY_SUPPLIER' || forceRegenerate)
-          .map(hydrateForGroup)
+          .map(hydrateForGroup),
+        b
       );
       const byCategory: Record<string, typeof confirmedItems> = {};
       confirmedItems.forEach(it => {
@@ -17677,6 +18174,7 @@ export class AppDatabase {
             dayNumber: h.resolvedDayNumber,
             daySequence: h.resolvedDaySequence,
             dayItemSequence: h.resolvedDayItemSequence,
+            itemSequence: h.resolvedDayItemSequence,
             dayTheme: h.resolvedDayTheme,
             inclusions: h.resolvedInclusions,
             exclusions: h.resolvedExclusions,

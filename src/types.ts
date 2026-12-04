@@ -358,6 +358,14 @@ export interface BookingOperationsPermissions {
   send_booking_order_email?: boolean;
   cancel_booking_order?: boolean;
   confirm_booking_order?: boolean;
+  // Service Item Tickets & Attachments Permissions (Strictly Internal Only by Default)
+  view_service_item_tickets?: boolean;
+  upload_service_item_tickets?: boolean;
+  edit_service_item_tickets?: boolean;
+  replace_service_item_tickets?: boolean;
+  delete_service_item_tickets?: boolean;
+  // Optional booking-scope restriction: when true, staff can only access bookings assigned to them
+  assigned_bookings_only?: boolean;
 }
 
 export interface SupplierPermissions {
@@ -4009,7 +4017,35 @@ export type BookingActivityEventType =
   | 'STATUS_UPDATED'
   | 'BOOKING_STATUS_CHANGED'
   | 'BOOKING_QUOTATION_CONTENT_SYNCED'
+  | 'SERVICE_ITEM_REORDERED'
+  | 'SERVICE_ITEM_MOVED_DAY'
+  | 'SERVICE_ITEM_TICKET_UPLOADED'
+  | 'SERVICE_ITEM_TICKET_PREVIEWED'
+  | 'SERVICE_ITEM_TICKET_DOWNLOADED'
+  | 'SERVICE_ITEM_TICKET_RENAMED'
+  | 'SERVICE_ITEM_TICKET_REPLACED'
+  | 'SERVICE_ITEM_TICKET_DELETED'
   | 'OTHER';
+
+export interface ServiceItemItineraryChangeRecord {
+  id: string;
+  bookingId: string;
+  serviceItemId: string;
+  serviceItemName: string;
+  changeType: 'REORDER' | 'MOVE_DAY';
+  previousItineraryDayId?: string;
+  newItineraryDayId?: string;
+  previousDayNumber?: number;
+  newDayNumber?: number;
+  previousSequence?: number;
+  newSequence: number;
+  adminUid: string;
+  adminName?: string;
+  adminRole?: string;
+  timestamp: string;
+  reason?: string;
+  warnings?: string[];
+}
 
 export interface BookingActivityTimelineEvent {
   eventId: string;
@@ -4152,6 +4188,16 @@ export interface BookingItem {
   quotationSequence?: number;
   daySequence?: number;
   dayItemSequence?: number;
+  /** Dedicated within-day ordering position (1-based, strictly synchronized with dayItemSequence) */
+  itemSequence?: number;
+  /** Operational review flag raised when moving a confirmed/allocated service to a different itinerary day */
+  operationalReviewRequired?: boolean;
+  operationalReviewReason?: string;
+  /** Non-destructive date conflict flag raised when target itinerary day date differs from existing serviceDate */
+  dayDateConflictFlag?: boolean;
+  dayDateConflictReason?: string;
+  itineraryArrangementUpdatedAt?: string;
+  itineraryArrangementUpdatedBy?: string;
   sourceQuoteId?: string;
   sourceQuoteVersion?: number;
   sourceQuoteItemId?: string;
@@ -4385,6 +4431,66 @@ export interface PassengerDocumentVersionEntry {
   replacedBy?: string;
   replacedByName?: string;
   replaceReason?: string;
+}
+
+export type ServiceItemTicketExtension = 'jpg' | 'jpeg' | 'pdf' | 'xlsx';
+
+export type ServiceItemTicketMimeType =
+  | 'image/jpeg'
+  | 'application/pdf'
+  | 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
+
+export type ServiceItemTicketStatus = 'ACTIVE' | 'REPLACED' | 'DELETED';
+
+/**
+ * Authoritative metadata for an uploaded ticket or supporting attachment
+ * belonging to a single Booking Service Item.
+ *
+ * - Binary bytes live EXCLUSIVELY in Firebase Storage at:
+ *   `bookings/{bookingId}/serviceItems/{serviceItemId}/tickets/{documentId}/{sanitizedFilename}`
+ * - Metadata lives in Firestore at:
+ *   `bookings/{bookingId}/service_item_tickets/{documentId}`
+ * - Strictly linked to immutable `serviceItemId` (never array index, display title, or day number).
+ * - Strictly internal-only by default (never exposed to B2B Agents or Buyers).
+ */
+export interface ServiceItemTicketDocument {
+  id: string;
+  documentId: string;
+  bookingId: string;
+  bookingReference?: string;
+  serviceItemId: string;
+  serviceItemNameSnapshot?: string;
+  quotationItemId?: string;
+  itineraryDayId?: string;
+  title: string;
+  description?: string;
+  originalFilename: string;
+  storagePath: string;
+  fileExtension: ServiceItemTicketExtension;
+  mimeType: ServiceItemTicketMimeType;
+  fileSize: number;
+  checksumSha256?: string;
+  uploadedByUid: string;
+  uploadedByName: string;
+  uploadedByRole: string;
+  uploadedAt: string;
+  updatedAt: string;
+  updatedByUid?: string;
+  updatedByName?: string;
+  status: ServiceItemTicketStatus;
+  version: number;
+  replacedByDocumentId?: string;
+  replacesDocumentId?: string;
+  replaceReason?: string;
+  replacedAt?: string;
+  replacedByUid?: string;
+  replacedByName?: string;
+  deletedAt?: string;
+  deletedByUid?: string;
+  deletedByName?: string;
+  deleteReason?: string;
+  idempotencyKey?: string;
+  isInternalOnly: boolean;
 }
 
 export interface PassengerComplianceDocument {
@@ -4678,6 +4784,7 @@ export interface Booking {
   dayDescriptions?: Record<number, string>;
   dayThemes?: Record<number, string>;
   dayNotes?: Record<number, string>;
+  serviceItemSequenceAuditLog?: ServiceItemItineraryChangeRecord[];
   
   // Customer-Facing 15-Stage Workflow & Tracking
   customerProgressStage?: BookingProgressStage;
@@ -5720,6 +5827,14 @@ export type AuditAction =
   | 'ADMIN_ADDED_CART_ITEM'
   | 'ADMIN_UPDATED_AGENT_CART_ITEM'
   | 'ADMIN_REMOVED_AGENT_CART_ITEM'
+  | 'SERVICE_ITEM_REORDERED'
+  | 'SERVICE_ITEM_MOVED_DAY'
+  | 'SERVICE_ITEM_TICKET_UPLOADED'
+  | 'SERVICE_ITEM_TICKET_PREVIEWED'
+  | 'SERVICE_ITEM_TICKET_DOWNLOADED'
+  | 'SERVICE_ITEM_TICKET_RENAMED'
+  | 'SERVICE_ITEM_TICKET_REPLACED'
+  | 'SERVICE_ITEM_TICKET_DELETED'
   | 'ADMIN_CLEARED_AGENT_CART'
   | 'ADMIN_MOVED_AGENT_CART_TO_QUOTATION_DRAFT'
   | 'ADMIN_ARCHIVED_QUARANTINED_CART_ITEM'

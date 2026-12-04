@@ -9,7 +9,9 @@ import {
   Quotation,
   QuoteItem,
   ServiceItemConfirmationStatus,
-  SupplierAllocationStatus
+  ServiceItemItineraryChangeRecord,
+  SupplierAllocationStatus,
+  User
 } from '../types';
 import {
   getLatestBookingPricingSnapshot,
@@ -19,6 +21,7 @@ import {
 import {
   CanonicalCategoryId,
   resolveAuthoritativeCategory,
+  resolveAuthoritativeItemSequence,
   resolveServiceItemFinancials,
   roundCurrency,
   sortItemsByQuotationSequence
@@ -1017,9 +1020,9 @@ export function hydrateBookingServiceItem(
         ? item.daySequence
         : resolvedDayNumber,
     resolvedDayItemSequence:
-      typeof item.dayItemSequence === 'number' && Number.isFinite(item.dayItemSequence) && item.dayItemSequence >= 1
-        ? item.dayItemSequence
-        : undefined,
+      resolveAuthoritativeItemSequence(item) ?? undefined,
+    itemSequence:
+      resolveAuthoritativeItemSequence(item) ?? undefined,
     resolvedDayId,
     resolvedItineraryDayId: item.itineraryDayId || resolvedDayId,
     resolvedDayTheme,
@@ -1748,12 +1751,18 @@ export function groupBookingItemsByDay(
       legacyFallbackTexts: bucket.items.flatMap(it => [it.dayNarrativeOverview, it.quotationNarrativeOverview])
     });
 
-    // Preserve within-day item sequence (dayItemSequence first if present, else chronological order)
+    // Preserve authoritative within-day item sequence (`itemSequence` / `dayItemSequence`) strictly FIRST;
+    // only fall back to service time when sequence is equal or unavailable.
     const orderedItems = [...bucket.items].sort((a, b) => {
-      const seqA = a.resolvedDayItemSequence ?? a.dayItemSequence;
-      const seqB = b.resolvedDayItemSequence ?? b.dayItemSequence;
-      if (typeof seqA === 'number' && typeof seqB === 'number' && seqA !== seqB) {
+      const seqA = resolveAuthoritativeItemSequence(a) ?? a.resolvedDayItemSequence;
+      const seqB = resolveAuthoritativeItemSequence(b) ?? b.resolvedDayItemSequence;
+      const hasSeqA = typeof seqA === 'number' && Number.isFinite(seqA) && seqA >= 1;
+      const hasSeqB = typeof seqB === 'number' && Number.isFinite(seqB) && seqB >= 1;
+      if (hasSeqA && hasSeqB && seqA !== seqB) {
         return seqA - seqB;
+      }
+      if (hasSeqA !== hasSeqB) {
+        return hasSeqA ? -1 : 1;
       }
       const timeA = parseTimeToMinutes(getEffectiveSortTime(a));
       const timeB = parseTimeToMinutes(getEffectiveSortTime(b));
@@ -3414,12 +3423,16 @@ export function syncMissingServiceContentFromQuotation(
     fillIfMissing('sourceQuoteVersion', mapped.sourceQuoteVersion);
     fillIfMissing('sourceQuoteItemId', mapped.sourceQuoteItemId);
 
+    const hasAdminArrangement = Boolean(patched.itineraryArrangementUpdatedAt);
     if (seqInfo?.reliable) {
-      fillIfMissing('dayNumber', seqInfo.dayNumber);
-      fillIfMissing('daySequence', seqInfo.daySequence);
-      fillIfMissing('dayItemSequence', seqInfo.dayItemSequence);
-      fillIfMissing('itineraryDayId', seqInfo.itineraryDayId);
-      fillIfMissing('dayId', seqInfo.itineraryDayId);
+      if (!hasAdminArrangement) {
+        fillIfMissing('dayNumber', seqInfo.dayNumber);
+        fillIfMissing('daySequence', seqInfo.daySequence);
+        fillIfMissing('dayItemSequence', seqInfo.dayItemSequence);
+        fillIfMissing('itemSequence', seqInfo.dayItemSequence);
+        fillIfMissing('itineraryDayId', seqInfo.itineraryDayId);
+        fillIfMissing('dayId', seqInfo.itineraryDayId);
+      }
       // Upgrade flat legacy quotationSequence to authoritative day-wise quotationSequence if missing or out-of-sync
       if (
         seqInfo.quotationSequence !== undefined &&
@@ -3434,7 +3447,7 @@ export function syncMissingServiceContentFromQuotation(
         delete patched.sequenceReviewReason;
         itemChanged = true;
       }
-    } else {
+    } else if (!hasAdminArrangement) {
       fillIfMissing('quotationSequence', mapped.quotationSequence);
       if (!patched.sequenceReviewRequired) {
         patched.sequenceReviewRequired = true;
@@ -3519,3 +3532,932 @@ export function syncMissingServiceContentFromQuotation(
     }
   };
 }
+
+// ============================================================================
+// AUTHORITATIVE SERVICE ITEM ORDERING & ITINERARY DAY MOVE ENGINE
+// ============================================================================
+
+export interface ServiceItemDayMoveWarning {
+  code: 'SERVICE_DATE_MISMATCH' | 'SUPPLIER_CONFIRMED' | 'CONSOLIDATED_ALLOCATION' | 'ACTIVE_BOOKING_ORDER';
+  severity: 'warning' | 'info';
+  title: string;
+  message: string;
+}
+
+export interface ServiceItemArrangementDiff {
+  serviceItemId: string;
+  serviceItemName: string;
+  changeType: 'REORDER' | 'MOVE_DAY';
+  previousItineraryDayId?: string;
+  newItineraryDayId?: string;
+  previousDayNumber?: number;
+  newDayNumber?: number;
+  previousSequence?: number;
+  newSequence: number;
+  warnings: ServiceItemDayMoveWarning[];
+}
+
+function addDaysToIsoDate(isoDate: string, offsetDays: number): string | undefined {
+  const m = isoDate.match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (!m) return undefined;
+  const d = new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3])));
+  if (Number.isNaN(d.getTime())) return undefined;
+  d.setUTCDate(d.getUTCDate() + offsetDays);
+  return d.toISOString().slice(0, 10);
+}
+
+/**
+ * Formats an Itinerary Day option label consistently (e.g. "Day 1 – Tokyo").
+ */
+export function formatItineraryDayOptionLabel(
+  day: Pick<ItineraryDayMetadata, 'dayNumber' | 'daySequence' | 'destinationName' | 'hubName' | 'theme' | 'date'>,
+  options?: { includeDate?: boolean }
+): string {
+  const dayNum = day.dayNumber ?? day.daySequence ?? 1;
+  const location = firstNonEmpty(day.hubName, day.destinationName, day.theme);
+  const base = location ? `Day ${dayNum} – ${location}` : `Day ${dayNum}`;
+  if (options?.includeDate && day.date) {
+    return `${base} (${formatReadableDate(day.date.slice(0, 10))})`;
+  }
+  return base;
+}
+
+/**
+ * Resolves the complete, deterministically ordered list of authoritative itinerary days
+ * available in a booking (from `booking.itineraryDays`, merged with item day associations
+ * and travel date span when `booking.itineraryDays` is incomplete).
+ */
+export function resolveBookingItineraryDays(booking: Booking | null | undefined): ItineraryDayMetadata[] {
+  if (!booking) return [];
+
+  const byId = new Map<string, ItineraryDayMetadata>();
+  const byNumber = new Map<number, ItineraryDayMetadata>();
+
+  const registerDay = (day: ItineraryDayMetadata) => {
+    const dayNum =
+      typeof day.dayNumber === 'number' && Number.isFinite(day.dayNumber) && day.dayNumber >= 1
+        ? Math.floor(day.dayNumber)
+        : typeof day.daySequence === 'number' && Number.isFinite(day.daySequence) && day.daySequence >= 1
+        ? Math.floor(day.daySequence)
+        : 1;
+    const daySeq =
+      typeof day.daySequence === 'number' && Number.isFinite(day.daySequence) && day.daySequence >= 1
+        ? Math.floor(day.daySequence)
+        : dayNum;
+    const id = firstNonEmpty(day.itineraryDayId, day.dayId, day.id) || `day-${dayNum}`;
+    const existing = byId.get(id) || byNumber.get(dayNum);
+    const merged: ItineraryDayMetadata = {
+      ...(existing || {}),
+      ...day,
+      id: existing?.id || day.id || id,
+      dayId: existing?.dayId || day.dayId || id,
+      itineraryDayId: existing?.itineraryDayId || day.itineraryDayId || id,
+      dayNumber: existing?.dayNumber ?? dayNum,
+      daySequence: existing?.daySequence ?? daySeq,
+      date: firstNonEmpty(existing?.date, day.date) || undefined,
+      hubName: firstNonEmpty(existing?.hubName, day.hubName) || undefined,
+      destinationName: firstNonEmpty(existing?.destinationName, day.destinationName) || undefined,
+      theme: firstNonEmpty(existing?.theme, day.theme) || undefined,
+      narrativeOverview: firstNonEmpty(existing?.narrativeOverview, day.narrativeOverview, existing?.overview, day.overview) || undefined,
+      overview: firstNonEmpty(existing?.overview, day.overview, existing?.narrativeOverview, day.narrativeOverview) || undefined
+    };
+    byId.set(merged.itineraryDayId, merged);
+    if (merged.dayId) byId.set(merged.dayId, merged);
+    byNumber.set(merged.dayNumber, merged);
+  };
+
+  if (Array.isArray(booking.itineraryDays)) {
+    booking.itineraryDays.forEach(d => {
+      if (d) registerDay(d);
+    });
+  }
+
+  // Merge day metadata from booking dayOverviews/dayDescriptions/dayThemes
+  const dayNumKeys = new Set<number>([
+    ...Object.keys(booking.dayOverviews || {}).map(Number),
+    ...Object.keys(booking.dayDescriptions || {}).map(Number),
+    ...Object.keys(booking.dayThemes || {}).map(Number)
+  ]);
+  dayNumKeys.forEach(num => {
+    if (!Number.isInteger(num) || num < 1) return;
+    if (!byNumber.has(num)) {
+      const startDate = booking.travelStartDate?.slice(0, 10);
+      registerDay({
+        id: `day-${num}`,
+        dayId: `day-${num}`,
+        itineraryDayId: `day-${num}`,
+        dayNumber: num,
+        daySequence: num,
+        date: startDate ? addDaysToIsoDate(startDate, num - 1) : undefined,
+        destinationName: booking.destinationName || booking.destination,
+        theme: booking.dayThemes?.[num],
+        narrativeOverview: firstNonEmpty(booking.dayOverviews?.[num], booking.dayDescriptions?.[num]) || undefined,
+        overview: firstNonEmpty(booking.dayOverviews?.[num], booking.dayDescriptions?.[num]) || undefined
+      });
+    }
+  });
+
+  // Merge any itineraryDayId / dayNumber referenced on booking items
+  (booking.items || []).forEach(it => {
+    const rawId = firstNonEmpty(it.itineraryDayId, it.dayId);
+    const num =
+      typeof it.dayNumber === 'number' && Number.isFinite(it.dayNumber) && it.dayNumber >= 1
+        ? Math.floor(it.dayNumber)
+        : typeof it.daySequence === 'number' && Number.isFinite(it.daySequence) && it.daySequence >= 1
+        ? Math.floor(it.daySequence)
+        : undefined;
+    if (rawId && byId.has(rawId)) return;
+    if (num !== undefined && byNumber.has(num)) return;
+    if (rawId || num !== undefined) {
+      const resolvedNum = num ?? 1;
+      const resolvedId = rawId || `day-${resolvedNum}`;
+      registerDay({
+        id: resolvedId,
+        dayId: resolvedId,
+        itineraryDayId: resolvedId,
+        dayNumber: resolvedNum,
+        daySequence: resolvedNum,
+        date: firstNonEmpty(it.serviceDate, it.travelDate)?.slice(0, 10) || undefined,
+        hubName: firstNonEmpty(it.hub, it.city) || undefined,
+        destinationName: firstNonEmpty(it.destination, it.destinationName, booking.destinationName, booking.destination) || undefined,
+        theme: it.dayTheme
+      });
+    }
+  });
+
+  // Ensure full travel date span exists when booking has start/end dates (up to reasonable cap of 60 days)
+  const startIso = booking.travelStartDate && /^\d{4}-\d{2}-\d{2}/.test(booking.travelStartDate)
+    ? booking.travelStartDate.slice(0, 10)
+    : '';
+  const endIso = booking.travelEndDate && /^\d{4}-\d{2}-\d{2}/.test(booking.travelEndDate)
+    ? booking.travelEndDate.slice(0, 10)
+    : '';
+  if (startIso && endIso) {
+    const sMs = Date.parse(`${startIso}T00:00:00Z`);
+    const eMs = Date.parse(`${endIso}T00:00:00Z`);
+    if (!Number.isNaN(sMs) && !Number.isNaN(eMs) && eMs >= sMs) {
+      const span = Math.min(60, Math.floor((eMs - sMs) / (1000 * 60 * 60 * 24)) + 1);
+      for (let dNum = 1; dNum <= span; dNum++) {
+        if (!byNumber.has(dNum)) {
+          registerDay({
+            id: `day-${dNum}`,
+            dayId: `day-${dNum}`,
+            itineraryDayId: `day-${dNum}`,
+            dayNumber: dNum,
+            daySequence: dNum,
+            date: addDaysToIsoDate(startIso, dNum - 1),
+            destinationName: booking.destinationName || booking.destination
+          });
+        }
+      }
+    }
+  }
+
+  // Deduplicate by itineraryDayId and sort by daySequence / dayNumber
+  const unique = new Map<string, ItineraryDayMetadata>();
+  byId.forEach(d => {
+    unique.set(d.itineraryDayId, d);
+  });
+
+  return Array.from(unique.values()).sort((a, b) => {
+    const seqA = a.daySequence ?? a.dayNumber ?? Number.MAX_SAFE_INTEGER;
+    const seqB = b.daySequence ?? b.dayNumber ?? Number.MAX_SAFE_INTEGER;
+    if (seqA !== seqB) return seqA - seqB;
+    return a.itineraryDayId.localeCompare(b.itineraryDayId);
+  });
+}
+
+/**
+ * Resolves the authoritative itinerary day metadata for a single BookingItem.
+ */
+function resolveItemDayMetadata(
+  item: Pick<BookingItem, 'itineraryDayId' | 'dayId' | 'dayNumber' | 'daySequence'>,
+  days: ItineraryDayMetadata[]
+): ItineraryDayMetadata | null {
+  const rawId = firstNonEmpty(item.itineraryDayId, item.dayId);
+  if (rawId) {
+    const byId = days.find(d => d.itineraryDayId === rawId || d.dayId === rawId || d.id === rawId);
+    if (byId) return byId;
+  }
+  const dayNum =
+    typeof item.daySequence === 'number' && item.daySequence >= 1
+      ? Math.floor(item.daySequence)
+      : typeof item.dayNumber === 'number' && item.dayNumber >= 1
+      ? Math.floor(item.dayNumber)
+      : null;
+  if (dayNum !== null) {
+    const byNum = days.find(d => d.daySequence === dayNum || d.dayNumber === dayNum);
+    if (byNum) return byNum;
+  }
+  return null;
+}
+
+/**
+ * Sorts booking service items strictly by authoritative itinerary day order
+ * (`itineraryDayId` → `daySequence` / `dayNumber`) and within-day saved sequence
+ * (`itemSequence` / `dayItemSequence`), falling back to chronological date/time only when
+ * items lack explicit itinerary day/sequence metadata.
+ */
+export function sortBookingItemsByItineraryOrder<T extends Partial<HydratedBookingServiceItem> & BookingItem>(
+  items: T[],
+  booking?: Booking | null,
+  itineraryDaysSnapshot?: ItineraryDayMetadata[]
+): T[] {
+  if (!Array.isArray(items) || items.length <= 1) return Array.isArray(items) ? [...items] : [];
+
+  const days =
+    Array.isArray(booking?.itineraryDays) && booking!.itineraryDays.length > 0
+      ? booking!.itineraryDays
+      : Array.isArray(itineraryDaysSnapshot)
+      ? itineraryDaysSnapshot
+      : [];
+  const dayOrderById = new Map<string, number>();
+  days.forEach((d, idx) => {
+    const ord = d.daySequence ?? d.dayNumber ?? idx + 1;
+    if (d.itineraryDayId) dayOrderById.set(d.itineraryDayId, ord);
+    if (d.dayId) dayOrderById.set(d.dayId, ord);
+    if (d.id) dayOrderById.set(d.id, ord);
+  });
+
+  const getDayOrder = (it: T): number => {
+    const id = firstNonEmpty(it.itineraryDayId, it.dayId, (it as any).resolvedItineraryDayId, (it as any).resolvedDayId);
+    if (id && dayOrderById.has(id)) return dayOrderById.get(id)!;
+    if (typeof it.daySequence === 'number' && Number.isFinite(it.daySequence) && it.daySequence >= 1) {
+      return Math.floor(it.daySequence);
+    }
+    if (typeof it.dayNumber === 'number' && Number.isFinite(it.dayNumber) && it.dayNumber >= 1) {
+      return Math.floor(it.dayNumber);
+    }
+    if (typeof (it as any).resolvedDayNumber === 'number' && (it as any).resolvedDayNumber >= 1) {
+      return Math.floor((it as any).resolvedDayNumber);
+    }
+    return Number.MAX_SAFE_INTEGER;
+  };
+
+  return items
+    .map((item, idx) => ({ item, idx }))
+    .sort((a, b) => {
+      const dayA = getDayOrder(a.item);
+      const dayB = getDayOrder(b.item);
+      if (dayA !== dayB) return dayA - dayB;
+
+      const seqA = resolveAuthoritativeItemSequence(a.item) ?? (a.item as any).resolvedDayItemSequence;
+      const seqB = resolveAuthoritativeItemSequence(b.item) ?? (b.item as any).resolvedDayItemSequence;
+      const hasSeqA = typeof seqA === 'number' && Number.isFinite(seqA) && seqA >= 1;
+      const hasSeqB = typeof seqB === 'number' && Number.isFinite(seqB) && seqB >= 1;
+      if (hasSeqA && hasSeqB && seqA !== seqB) return seqA - seqB;
+      if (hasSeqA !== hasSeqB) return hasSeqA ? -1 : 1;
+
+      const dateA = firstNonEmpty(a.item.serviceDate, a.item.travelDate, (a.item as any).resolvedServiceDate);
+      const dateB = firstNonEmpty(b.item.serviceDate, b.item.travelDate, (b.item as any).resolvedServiceDate);
+      if (dateA && dateB && dateA !== dateB) return dateA.localeCompare(dateB);
+
+      const timeA = parseTimeToMinutes(firstNonEmpty(a.item.ticketEntryTime, a.item.pickupTime, a.item.startTime, a.item.serviceTime));
+      const timeB = parseTimeToMinutes(firstNonEmpty(b.item.ticketEntryTime, b.item.pickupTime, b.item.startTime, b.item.serviceTime));
+      if (timeA !== timeB) return timeA - timeB;
+
+      return a.idx - b.idx;
+    })
+    .map(entry => entry.item);
+}
+
+/**
+ * Evaluates operational warnings when moving a Service Item to a target Itinerary Day.
+ * Never blocks valid day moves or silently modifies confirmed details; surfaces accurate warnings
+ * for Admin review (date conflict, supplier confirmation, consolidated allocation, booking orders).
+ */
+export function evaluateServiceItemDayMoveWarnings(
+  item: BookingItem,
+  targetDay: ItineraryDayMetadata,
+  booking: Booking
+): ServiceItemDayMoveWarning[] {
+  const warnings: ServiceItemDayMoveWarning[] = [];
+  const targetLabel = formatItineraryDayOptionLabel(targetDay);
+  const targetDateIso = targetDay.date && /^\d{4}-\d{2}-\d{2}/.test(targetDay.date)
+    ? targetDay.date.slice(0, 10)
+    : '';
+
+  // 1. Service Date / Ticket Date / Pickup Date conflict check
+  const existingServiceDate = firstNonEmpty(item.serviceDate, item.travelDate)?.slice(0, 10) || '';
+  const existingTicketDate = item.ticketDate?.slice(0, 10) || '';
+  const existingPickupDate = item.pickupDate?.slice(0, 10) || '';
+  const mismatchedDates: string[] = [];
+
+  if (targetDateIso) {
+    if (existingServiceDate && existingServiceDate !== targetDateIso) {
+      mismatchedDates.push(`Service Date (${existingServiceDate})`);
+    }
+    if (existingTicketDate && existingTicketDate !== targetDateIso) {
+      mismatchedDates.push(`Ticket Date (${existingTicketDate})`);
+    }
+    if (existingPickupDate && existingPickupDate !== targetDateIso) {
+      mismatchedDates.push(`Pickup Date (${existingPickupDate})`);
+    }
+  }
+
+  if (mismatchedDates.length > 0) {
+    warnings.push({
+      code: 'SERVICE_DATE_MISMATCH',
+      severity: 'warning',
+      title: 'Service Date Differs from Target Itinerary Day',
+      message: `${mismatchedDates.join(', ')} does not match ${targetLabel} (${targetDateIso}). Moving this item will NOT silently change its saved service/ticket date — the item will be flagged for operational review until an authorised date amendment is completed.`
+    });
+  }
+
+  // 2. Supplier Confirmation warning (preserve confirmation status & ref; flag for review)
+  const isConfirmed =
+    item.supplierConfirmationStatus === 'Confirmed' ||
+    item.supplierStatus === 'CONFIRMED_BY_SUPPLIER' ||
+    item.supplierAllocationStatus === 'Supplier Confirmed';
+  if (isConfirmed) {
+    warnings.push({
+      code: 'SUPPLIER_CONFIRMED',
+      severity: 'warning',
+      title: 'Supplier-Confirmed Service — Amendment Review Required',
+      message: `"${item.productName}" is already confirmed by ${item.supplierName || 'the allocated supplier'}${item.supplierConfirmationRef ? ` (Ref: ${item.supplierConfirmationRef})` : ''}. Original confirmed details and supplier confirmation status will be preserved, and this item will be flagged for operational review.`
+    });
+  }
+
+  // 3. Consolidated Supplier Allocation linkage notice
+  if (item.consolidatedAllocationId) {
+    const alloc = (booking.consolidatedAllocations || []).find(a => a.id === item.consolidatedAllocationId);
+    warnings.push({
+      code: 'CONSOLIDATED_ALLOCATION',
+      severity: 'info',
+      title: 'Linked to Consolidated Supplier Allocation',
+      message: `This item remains linked to Consolidated Allocation ${item.consolidatedAllocationId}${alloc?.supplierNameSnapshot ? ` (${alloc.supplierNameSnapshot})` : ''} using the same Service Item ID. Commercial split and nett costs will not be altered.`
+    });
+  }
+
+  // 4. Active Supplier Booking Order linkage notice
+  if (Array.isArray(item.bookingOrderIds) && item.bookingOrderIds.length > 0) {
+    warnings.push({
+      code: 'ACTIVE_BOOKING_ORDER',
+      severity: 'info',
+      title: 'Referenced in Supplier Booking Order',
+      message: `This item is referenced in ${item.bookingOrderIds.length} Supplier Booking Order(s). Historical orders remain unchanged; review or issue a revised order if supplier scheduling needs updating.`
+    });
+  }
+
+  return warnings;
+}
+
+/**
+ * Recalculates contiguous 1-based `itemSequence` & `dayItemSequence` (1, 2, 3...)
+ * within every itinerary day bucket without modifying any other service item fields.
+ */
+export function normalizeDaySequencesForItems(
+  items: BookingItem[],
+  booking: Booking
+): BookingItem[] {
+  if (!Array.isArray(items) || items.length === 0) return [];
+  const days = resolveBookingItineraryDays(booking);
+
+  // Bucket by authoritative itineraryDayId (or UNASSIGNED)
+  const bucketMap = new Map<string, { dayOrder: number; items: BookingItem[] }>();
+  items.forEach(it => {
+    const meta = resolveItemDayMetadata(it, days);
+    const key = meta
+      ? meta.itineraryDayId
+      : firstNonEmpty(it.itineraryDayId, it.dayId) ||
+        (typeof it.dayNumber === 'number' && it.dayNumber >= 1 ? `day-${Math.floor(it.dayNumber)}` : 'UNASSIGNED');
+    const dayOrder = meta
+      ? (meta.daySequence ?? meta.dayNumber ?? Number.MAX_SAFE_INTEGER)
+      : typeof it.daySequence === 'number' && it.daySequence >= 1
+      ? Math.floor(it.daySequence)
+      : typeof it.dayNumber === 'number' && it.dayNumber >= 1
+      ? Math.floor(it.dayNumber)
+      : Number.MAX_SAFE_INTEGER;
+    const existing = bucketMap.get(key);
+    if (existing) {
+      existing.items.push(it);
+    } else {
+      bucketMap.set(key, { dayOrder, items: [it] });
+    }
+  });
+
+  const sortedBuckets = Array.from(bucketMap.entries()).sort((a, b) => {
+    if (a[0] === 'UNASSIGNED' && b[0] !== 'UNASSIGNED') return 1;
+    if (b[0] === 'UNASSIGNED' && a[0] !== 'UNASSIGNED') return -1;
+    if (a[1].dayOrder !== b[1].dayOrder) return a[1].dayOrder - b[1].dayOrder;
+    return a[0].localeCompare(b[0]);
+  });
+
+  const result: BookingItem[] = [];
+  for (const [, bucket] of sortedBuckets) {
+    const orderedDayItems = sortItemsByQuotationSequence(bucket.items);
+    orderedDayItems.forEach((it, idx) => {
+      const seq = idx + 1;
+      result.push({
+        ...it,
+        itemSequence: seq,
+        dayItemSequence: seq
+      });
+    });
+  }
+
+  return result;
+}
+
+/**
+ * Pure helper: Moves a Service Item one position UP or DOWN within its current itinerary day.
+ * Enforces boundary safety (first item cannot move up, last item cannot move down) and recalculates
+ * contiguous 1-based `itemSequence` & `dayItemSequence` without mutating any other item fields.
+ */
+export function reorderServiceItemWithinDay(
+  items: BookingItem[],
+  serviceItemId: string,
+  direction: 'UP' | 'DOWN',
+  booking: Booking
+): { changed: boolean; items: BookingItem[]; error?: string } {
+  const normalized = normalizeDaySequencesForItems(items, booking);
+  const target = normalized.find(it => it.id === serviceItemId);
+  if (!target) {
+    return { changed: false, items: normalized, error: `Service item "${serviceItemId}" not found.` };
+  }
+
+  const days = resolveBookingItineraryDays(booking);
+  const getDayKey = (it: BookingItem) => {
+    const meta = resolveItemDayMetadata(it, days);
+    return meta
+      ? meta.itineraryDayId
+      : firstNonEmpty(it.itineraryDayId, it.dayId) ||
+        (typeof it.dayNumber === 'number' && it.dayNumber >= 1 ? `day-${Math.floor(it.dayNumber)}` : 'UNASSIGNED');
+  };
+
+  const targetKey = getDayKey(target);
+  const daySiblings = normalized.filter(it => getDayKey(it) === targetKey);
+  const currentIdx = daySiblings.findIndex(it => it.id === serviceItemId);
+  const swapIdx = direction === 'UP' ? currentIdx - 1 : currentIdx + 1;
+
+  if (currentIdx < 0 || swapIdx < 0 || swapIdx >= daySiblings.length) {
+    return { changed: false, items: normalized };
+  }
+
+  const reorderedSiblings = [...daySiblings];
+  const [moved] = reorderedSiblings.splice(currentIdx, 1);
+  reorderedSiblings.splice(swapIdx, 0, moved);
+
+  const newSeqById = new Map<string, number>();
+  reorderedSiblings.forEach((it, idx) => {
+    newSeqById.set(it.id, idx + 1);
+  });
+
+  const updated = normalized.map(it => {
+    const nextSeq = newSeqById.get(it.id);
+    if (nextSeq === undefined) return it;
+    return {
+      ...it,
+      itemSequence: nextSeq,
+      dayItemSequence: nextSeq
+    };
+  });
+
+  return {
+    changed: true,
+    items: normalizeDaySequencesForItems(updated, booking)
+  };
+}
+
+/**
+ * Pure helper: Moves a Service Item to another valid itinerary day within the same booking.
+ * - Updates ONLY `itineraryDayId`, `dayId`, `dayNumber`, `daySequence`, `dayTheme`, `itemSequence`, `dayItemSequence`
+ *   (and clears any stale copied `dayNarrativeOverview` so the target day's authoritative narrative is used).
+ * - Recalculates contiguous 1-based sequences in BOTH source and target days.
+ * - Preserves Service Item ID, Supplier Allocation ID, confirmation status, pricing, dates/times, pax, and configs.
+ */
+export function moveServiceItemToDay(
+  items: BookingItem[],
+  serviceItemId: string,
+  targetItineraryDayId: string,
+  booking: Booking,
+  options?: { insertAtSequence?: number; targetPosition?: number }
+): {
+  changed: boolean;
+  items: BookingItem[];
+  warnings: ServiceItemDayMoveWarning[];
+  sourceDay?: ItineraryDayMetadata;
+  targetDay?: ItineraryDayMetadata;
+  error?: string;
+} {
+  const normalized = normalizeDaySequencesForItems(items, booking);
+  const days = resolveBookingItineraryDays(booking);
+  const targetItem = normalized.find(it => it.id === serviceItemId);
+  if (!targetItem) {
+    return { changed: false, items: normalized, warnings: [], error: `Service item "${serviceItemId}" not found.` };
+  }
+
+  const targetDay = days.find(
+    d => d.itineraryDayId === targetItineraryDayId || d.dayId === targetItineraryDayId || d.id === targetItineraryDayId
+  );
+  if (!targetDay) {
+    return {
+      changed: false,
+      items: normalized,
+      warnings: [],
+      error: `Target itinerary day "${targetItineraryDayId}" is not valid for this booking.`
+    };
+  }
+
+  const sourceDay = resolveItemDayMetadata(targetItem, days) || undefined;
+  if (sourceDay && sourceDay.itineraryDayId === targetDay.itineraryDayId) {
+    return { changed: false, items: normalized, warnings: [], sourceDay, targetDay };
+  }
+
+  const warnings = evaluateServiceItemDayMoveWarnings(targetItem, targetDay, booking);
+
+  const getDayKey = (it: BookingItem) => {
+    const meta = resolveItemDayMetadata(it, days);
+    return meta
+      ? meta.itineraryDayId
+      : firstNonEmpty(it.itineraryDayId, it.dayId) ||
+        (typeof it.dayNumber === 'number' && it.dayNumber >= 1 ? `day-${Math.floor(it.dayNumber)}` : 'UNASSIGNED');
+  };
+
+  const sourceKey = getDayKey(targetItem);
+  const targetKey = targetDay.itineraryDayId;
+
+  // Build updated item preserving 100% of identity, supplier allocation, confirmation status, dates & pricing
+  const movedItem: BookingItem = {
+    ...targetItem,
+    itineraryDayId: targetDay.itineraryDayId,
+    dayId: targetDay.dayId || targetDay.itineraryDayId,
+    dayNumber: targetDay.dayNumber,
+    daySequence: targetDay.daySequence ?? targetDay.dayNumber,
+    dayTheme: targetDay.theme
+  };
+  // Never keep a stale copied day narrative on the moved item — authoritative source is booking.itineraryDays
+  delete movedItem.dayNarrativeOverview;
+  delete movedItem.quotationNarrativeOverview;
+
+  const dateWarn = warnings.find(w => w.code === 'SERVICE_DATE_MISMATCH');
+  if (dateWarn) {
+    movedItem.dayDateConflictFlag = true;
+    movedItem.dayDateConflictReason = dateWarn.message;
+  } else {
+    delete movedItem.dayDateConflictFlag;
+    delete movedItem.dayDateConflictReason;
+  }
+
+  const confWarn = warnings.find(w => w.code === 'SUPPLIER_CONFIRMED');
+  if (confWarn || dateWarn) {
+    movedItem.operationalReviewRequired = true;
+    movedItem.operationalReviewReason = [confWarn?.message, dateWarn?.message].filter(Boolean).join(' ');
+  } else {
+    delete movedItem.operationalReviewRequired;
+    delete movedItem.operationalReviewReason;
+  }
+
+  const sourceRemaining = normalized.filter(it => it.id !== serviceItemId && getDayKey(it) === sourceKey);
+  const targetExisting = normalized.filter(it => it.id !== serviceItemId && getDayKey(it) === targetKey);
+
+  const requestedPos = options?.insertAtSequence ?? options?.targetPosition;
+  const rawInsertPos =
+    typeof requestedPos === 'number' && Number.isFinite(requestedPos)
+      ? Math.max(1, Math.min(targetExisting.length + 1, Math.floor(requestedPos)))
+      : targetExisting.length + 1;
+
+  const nextTargetList = [...targetExisting];
+  nextTargetList.splice(rawInsertPos - 1, 0, movedItem);
+
+  const seqOverride = new Map<string, BookingItem>();
+  sourceRemaining.forEach((it, idx) => {
+    seqOverride.set(it.id, { ...it, itemSequence: idx + 1, dayItemSequence: idx + 1 });
+  });
+  nextTargetList.forEach((it, idx) => {
+    seqOverride.set(it.id, { ...it, itemSequence: idx + 1, dayItemSequence: idx + 1 });
+  });
+
+  const combined = normalized.map(it => seqOverride.get(it.id) || it);
+
+  return {
+    changed: true,
+    items: normalizeDaySequencesForItems(combined, booking),
+    warnings,
+    sourceDay,
+    targetDay
+  };
+}
+
+/**
+ * Computes exact per-item differences between persisted booking items and proposed working items.
+ */
+export function computeServiceItemArrangementDiffs(
+  originalItems: BookingItem[],
+  proposedItems: BookingItem[],
+  booking: Booking
+): ServiceItemArrangementDiff[] {
+  const days = resolveBookingItineraryDays(booking);
+  const normOrig = normalizeDaySequencesForItems(originalItems, booking);
+  const normNext = normalizeDaySequencesForItems(proposedItems, booking);
+  const origById = new Map<string, BookingItem>();
+  normOrig.forEach(it => origById.set(it.id, it));
+
+  const diffs: ServiceItemArrangementDiff[] = [];
+  for (const nextIt of normNext) {
+    const prevIt = origById.get(nextIt.id);
+    if (!prevIt) continue;
+
+    const prevMeta = resolveItemDayMetadata(prevIt, days);
+    const nextMeta = resolveItemDayMetadata(nextIt, days);
+
+    const prevDayId = prevMeta?.itineraryDayId || firstNonEmpty(prevIt.itineraryDayId, prevIt.dayId) || undefined;
+    const nextDayId = nextMeta?.itineraryDayId || firstNonEmpty(nextIt.itineraryDayId, nextIt.dayId) || undefined;
+    const prevDayNum = prevMeta?.dayNumber ?? prevIt.dayNumber;
+    const nextDayNum = nextMeta?.dayNumber ?? nextIt.dayNumber;
+    const prevSeq = resolveAuthoritativeItemSequence(prevIt) ?? undefined;
+    const nextSeq = resolveAuthoritativeItemSequence(nextIt) ?? 1;
+
+    const dayChanged = prevDayId !== nextDayId || prevDayNum !== nextDayNum;
+    const seqChanged = prevSeq !== nextSeq;
+
+    if (dayChanged || seqChanged) {
+      const warnings = dayChanged && nextMeta
+        ? evaluateServiceItemDayMoveWarnings(prevIt, nextMeta, booking)
+        : [];
+      diffs.push({
+        serviceItemId: nextIt.id,
+        serviceItemName: nextIt.productName || prevIt.productName,
+        changeType: dayChanged ? 'MOVE_DAY' : 'REORDER',
+        previousItineraryDayId: prevDayId,
+        newItineraryDayId: nextDayId,
+        previousDayNumber: prevDayNum,
+        newDayNumber: nextDayNum,
+        previousSequence: prevSeq,
+        newSequence: nextSeq,
+        warnings
+      });
+    }
+  }
+
+  return diffs;
+}
+
+/**
+ * Applies a validated Service Item reordering / itinerary-day move arrangement onto a Booking.
+ * Guarantees:
+ * - Zero missing or duplicated Service Item IDs; zero newly created items.
+ * - Zero mutation to pricing, totals, FX, margins, payment schedule, supplier allocations, or confirmed operational fields.
+ * - Non-destructive operational review & service-date conflict flags when moving across days.
+ * - Preserves all historical issued vouchers' snapshots intact while marking affected active vouchers as outdated.
+ * - Generates structured `ServiceItemItineraryChangeRecord[]` audit entries.
+ */
+export function applyBookingServiceItemArrangement(
+  booking: Booking,
+  proposedItems: BookingItem[],
+  actor: User | null,
+  options?: { reason?: string; timestamp?: string }
+): {
+  success: boolean;
+  changed: boolean;
+  updatedBooking?: Booking;
+  auditRecords: ServiceItemItineraryChangeRecord[];
+  warnings: ServiceItemDayMoveWarning[];
+  affectedVoucherIds: string[];
+  error?: string;
+} {
+  const existingItems = Array.isArray(booking.items) ? booking.items : [];
+  if (!Array.isArray(proposedItems) || proposedItems.length !== existingItems.length) {
+    return {
+      success: false,
+      changed: false,
+      auditRecords: [],
+      warnings: [],
+      affectedVoucherIds: [],
+      error: `Integrity check failed: Service item count mismatch (expected ${existingItems.length}, received ${proposedItems?.length ?? 0}).`
+    };
+  }
+
+  const existingById = new Map<string, BookingItem>();
+  for (const it of existingItems) {
+    existingById.set(it.id, it);
+  }
+
+  const seenIds = new Set<string>();
+  const days = resolveBookingItineraryDays(booking);
+  const validDayIds = new Set<string>();
+  days.forEach(d => {
+    if (d.itineraryDayId) validDayIds.add(d.itineraryDayId);
+    if (d.dayId) validDayIds.add(d.dayId);
+    if (d.id) validDayIds.add(d.id);
+  });
+
+  // Merge strictly ONLY arrangement fields from proposedItems onto existing authoritative item records
+  // so no pricing, supplier allocation, pax, date, time, or identity field can ever be mutated here.
+  const mergedItems: BookingItem[] = [];
+  for (const prop of proposedItems) {
+    if (!prop?.id || !existingById.has(prop.id)) {
+      return {
+        success: false,
+        changed: false,
+        auditRecords: [],
+        warnings: [],
+        affectedVoucherIds: [],
+        error: `Integrity check failed: Unknown Service Item ID "${prop?.id || ''}".`
+      };
+    }
+    if (seenIds.has(prop.id)) {
+      return {
+        success: false,
+        changed: false,
+        auditRecords: [],
+        warnings: [],
+        affectedVoucherIds: [],
+        error: `Integrity check failed: Duplicate Service Item ID "${prop.id}".`
+      };
+    }
+    seenIds.add(prop.id);
+
+    const orig = existingById.get(prop.id)!;
+    const targetDayId = firstNonEmpty(prop.itineraryDayId, prop.dayId);
+    if (targetDayId && validDayIds.size > 0 && !validDayIds.has(targetDayId)) {
+      const origDayId = firstNonEmpty(orig.itineraryDayId, orig.dayId);
+      if (targetDayId !== origDayId) {
+        return {
+          success: false,
+          changed: false,
+          auditRecords: [],
+          warnings: [],
+          affectedVoucherIds: [],
+          error: `Integrity check failed: Target itinerary day "${targetDayId}" does not belong to this booking.`
+        };
+      }
+    }
+
+    const targetMeta = resolveItemDayMetadata(prop, days);
+    const seq = resolveAuthoritativeItemSequence(prop);
+
+    const safeMerged: BookingItem = {
+      ...orig,
+      ...(targetMeta
+        ? {
+            itineraryDayId: targetMeta.itineraryDayId,
+            dayId: targetMeta.dayId || targetMeta.itineraryDayId,
+            dayNumber: targetMeta.dayNumber,
+            daySequence: targetMeta.daySequence ?? targetMeta.dayNumber,
+            dayTheme: targetMeta.theme
+          }
+        : {
+            itineraryDayId: prop.itineraryDayId ?? orig.itineraryDayId,
+            dayId: prop.dayId ?? orig.dayId,
+            dayNumber: prop.dayNumber ?? orig.dayNumber,
+            daySequence: prop.daySequence ?? orig.daySequence,
+            dayTheme: prop.dayTheme ?? orig.dayTheme
+          }),
+      ...(seq !== null ? { itemSequence: seq, dayItemSequence: seq } : {})
+    };
+    mergedItems.push(safeMerged);
+  }
+
+  const normalizedNext = normalizeDaySequencesForItems(mergedItems, booking);
+  const diffs = computeServiceItemArrangementDiffs(existingItems, normalizedNext, booking);
+
+  if (diffs.length === 0) {
+    return {
+      success: true,
+      changed: false,
+      updatedBooking: booking,
+      auditRecords: [],
+      warnings: [],
+      affectedVoucherIds: []
+    };
+  }
+
+  const nowIso = options?.timestamp || new Date().toISOString();
+  const adminUid = actor?.id || 'admin';
+  const adminName = actor?.displayName || actor?.name || 'Operations Admin';
+  const adminRole = actor?.role || 'ADMIN';
+  const diffById = new Map(diffs.map(d => [d.serviceItemId, d]));
+  const allWarnings: ServiceItemDayMoveWarning[] = [];
+
+  // Apply non-destructive arrangement timestamps & operational warnings ONLY to modified items
+  const finalItems: BookingItem[] = normalizedNext.map(it => {
+    const diff = diffById.get(it.id);
+    if (!diff) return it;
+
+    const nextItem: BookingItem = {
+      ...it,
+      itineraryArrangementUpdatedAt: nowIso,
+      itineraryArrangementUpdatedBy: adminUid
+    };
+
+    if (diff.changeType === 'MOVE_DAY') {
+      // Never retain legacy copied day narratives on a moved item
+      delete nextItem.dayNarrativeOverview;
+      delete nextItem.quotationNarrativeOverview;
+
+      const dateWarn = diff.warnings.find(w => w.code === 'SERVICE_DATE_MISMATCH');
+      if (dateWarn) {
+        nextItem.dayDateConflictFlag = true;
+        nextItem.dayDateConflictReason = dateWarn.message;
+      } else {
+        delete nextItem.dayDateConflictFlag;
+        delete nextItem.dayDateConflictReason;
+      }
+
+      const confWarn = diff.warnings.find(w => w.code === 'SUPPLIER_CONFIRMED');
+      if (confWarn || dateWarn) {
+        nextItem.operationalReviewRequired = true;
+        nextItem.operationalReviewReason = [confWarn?.message, dateWarn?.message].filter(Boolean).join(' ');
+      } else {
+        delete nextItem.operationalReviewRequired;
+        delete nextItem.operationalReviewReason;
+      }
+
+      diff.warnings.forEach(w => allWarnings.push(w));
+    }
+
+    return nextItem;
+  });
+
+  // Ensure zero duplicate sequence positions within any day
+  const seqGuard = new Set<string>();
+  for (const it of finalItems) {
+    const dKey = firstNonEmpty(it.itineraryDayId, it.dayId) || `day-${it.dayNumber ?? 'unassigned'}`;
+    const pair = `${dKey}::${it.itemSequence}`;
+    if (seqGuard.has(pair)) {
+      return {
+        success: false,
+        changed: false,
+        auditRecords: [],
+        warnings: [],
+        affectedVoucherIds: [],
+        error: `Integrity check failed: Duplicate sequence position detected (${pair}).`
+      };
+    }
+    seqGuard.add(pair);
+  }
+
+  const auditRecords: ServiceItemItineraryChangeRecord[] = diffs.map((diff, idx) => ({
+    id: `si-seq-${Date.now()}-${idx}-${Math.floor(Math.random() * 10000)}`,
+    bookingId: booking.id,
+    serviceItemId: diff.serviceItemId,
+    serviceItemName: diff.serviceItemName,
+    changeType: diff.changeType,
+    previousItineraryDayId: diff.previousItineraryDayId,
+    newItineraryDayId: diff.newItineraryDayId,
+    previousDayNumber: diff.previousDayNumber,
+    newDayNumber: diff.newDayNumber,
+    previousSequence: diff.previousSequence,
+    newSequence: diff.newSequence,
+    adminUid,
+    adminName,
+    adminRole,
+    timestamp: nowIso,
+    reason: options?.reason?.trim() || undefined,
+    warnings: diff.warnings.length > 0 ? diff.warnings.map(w => w.message) : undefined
+  }));
+
+  // Preserve all historical issued vouchers intact; mark affected active vouchers as outdated
+  const changedItemIds = new Set(diffs.map(d => d.serviceItemId));
+  const affectedVoucherIds: string[] = [];
+  const nextVouchersList = (booking.vouchersList || []).map(v => {
+    if (v.status === 'CANCELLED' || v.status === 'OUTDATED') return v;
+    const snapIds = Array.isArray(v.serviceItemsSnapshot)
+      ? v.serviceItemsSnapshot.map((s: any) => s.itemId || s.id).filter(Boolean)
+      : [];
+    const affectsVoucher =
+      Boolean(v.isCompleteBookingVoucher) ||
+      (v.serviceItemId ? changedItemIds.has(v.serviceItemId) : false) ||
+      snapIds.some(id => changedItemIds.has(id));
+    if (!affectsVoucher) return v;
+
+    affectedVoucherIds.push(v.id);
+    const hasDayMove = diffs.some(d => d.changeType === 'MOVE_DAY');
+    return {
+      ...v,
+      isOutdated: true,
+      outdatedReason: hasDayMove
+        ? `Service item itinerary day or sequence was updated by ${adminName}. Reissue voucher to reflect the latest itinerary arrangement.`
+        : `Service item order was updated by ${adminName}. Reissue voucher to reflect the latest sequence.`
+    };
+  });
+
+  // Preserve booking.itineraryDays cleanly (ensure resolved days are saved if previously empty)
+  const nextItineraryDays =
+    Array.isArray(booking.itineraryDays) && booking.itineraryDays.length > 0
+      ? booking.itineraryDays
+      : days;
+
+  const updatedBooking: Booking = {
+    ...booking,
+    items: finalItems,
+    ...(nextItineraryDays.length > 0 ? { itineraryDays: nextItineraryDays } : {}),
+    vouchersList: nextVouchersList,
+    serviceItemSequenceAuditLog: [
+      ...auditRecords,
+      ...(booking.serviceItemSequenceAuditLog || [])
+    ],
+    updatedAt: nowIso
+  };
+
+  return {
+    success: true,
+    changed: true,
+    updatedBooking,
+    auditRecords,
+    warnings: allWarnings,
+    affectedVoucherIds
+  };
+}
+

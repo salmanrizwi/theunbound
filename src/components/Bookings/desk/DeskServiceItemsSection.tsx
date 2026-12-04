@@ -1,4 +1,4 @@
-import React, { useState, useMemo, useEffect } from 'react';
+import React, { useState, useMemo, useEffect, useCallback } from 'react';
 import {
   Booking,
   BookingItem,
@@ -7,6 +7,7 @@ import {
   CurrencyCode,
   Hotel,
   Product,
+  ServiceItemTicketDocument,
   Supplier,
   SupplierAllocationRecord,
   User
@@ -17,7 +18,8 @@ import { useDisplayCurrency } from '../../../context/DisplayCurrencyContext';
 import {
   hasBookingOperationsPermission,
   isInternalStaff,
-  resolveBookingOrderPermissions
+  resolveBookingOrderPermissions,
+  resolveServiceItemTicketPermissions
 } from '../../../services/permissionEngine';
 import {
   Search,
@@ -45,7 +47,14 @@ import {
   FileSpreadsheet,
   History,
   Mail,
-  RefreshCw
+  RefreshCw,
+  ArrowUp,
+  ArrowDown,
+  ArrowRightLeft,
+  Save,
+  Loader2,
+  Info,
+  Paperclip
 } from 'lucide-react';
 import {
   EditServiceItemModal,
@@ -54,13 +63,23 @@ import {
 import { ConsolidatedSupplierAllocationModal } from '../ConsolidatedSupplierAllocationModal';
 import { BookingOrderModal } from '../BookingOrderModal';
 import { VoucherPreviewModal } from '../VoucherDocumentView';
+import { ServiceItemTicketsPanel } from '../ServiceItemTicketsPanel';
 import { GlobalConfiguratorRouter } from '../../Configurators/GlobalConfiguratorRouter';
 import {
   CANONICAL_ALLOCATION_STATUSES,
   CanonicalAllocationStatus,
+  computeServiceItemArrangementDiffs,
+  evaluateServiceItemDayMoveWarnings,
+  formatItineraryDayOptionLabel,
   HydratedBookingServiceItem,
   hydrateBookingServiceItem,
-  resolveCanonicalAllocationStatus
+  moveServiceItemToDay,
+  normalizeDaySequencesForItems,
+  reorderServiceItemWithinDay,
+  resolveBookingItineraryDays,
+  resolveCanonicalAllocationStatus,
+  ServiceItemDayMoveWarning,
+  sortBookingItemsByItineraryOrder
 } from '../../../services/bookingOperationsSyncService';
 import {
   buildConfiguredCategoryFilterOptions,
@@ -70,12 +89,15 @@ import {
   isItemEligibleForNewConsolidatedAllocation,
   matchesCategoryFilter,
   roundCurrency,
-  roundCurrencyForCode,
-  sortItemsByQuotationSequence
+  roundCurrencyForCode
 } from '../../../services/supplierAllocationEngine';
 import { formatOrderMoney } from '../../../services/bookingOrderEngine';
 import { fetchBookingOrdersViaApiAsync } from '../../../services/bookingOrderApiService';
 import { triggerBrowserFileDownload } from '../../../services/bookingOrderStorageService';
+import {
+  evaluateServiceItemTicketEligibility,
+  listBookingServiceItemTicketsAsync
+} from '../../../services/serviceItemTicketService';
 
 const SERVICE_DISPLAY_CURRENCIES: CurrencyCode[] = [
   'USD', 'INR', 'JPY', 'EUR', 'GBP', 'THB', 'SGD', 'AED', 'AUD'
@@ -128,9 +150,75 @@ export const DeskServiceItemsSection: React.FC<DeskServiceItemsSectionProps> = (
     return m;
   }, [db]);
 
-  // Strictly preserve original quotation sequence (NEVER sort alphabetically, by date, or by category)
+  // Role permissions (Net Price, Margin, Supplier Allocation & Booking Orders strictly internal)
+  const isInternal = isInternalStaff(currentUser);
+  const canAllocate = hasBookingOperationsPermission(currentUser, 'allocate_supplier');
+  const canManagePrices = hasBookingOperationsPermission(currentUser, 'manage_supplier_prices');
+  const canReorderItems = isInternal && hasBookingOperationsPermission(currentUser, 'manage_service_items');
+  const bookingOrderPerms = useMemo(() => resolveBookingOrderPermissions(currentUser), [currentUser]);
+  const ticketPerms = useMemo(() => resolveServiceItemTicketPermissions(currentUser, booking), [currentUser, booking]);
+  const canAddItems = isInternal;
+  const canSelectRows = isInternal && (canAllocate || bookingOrderPerms.canCreate);
+
+  // Batch working state for Service Items reordering & moving between itinerary days
+  const [draftItems, setDraftItems] = useState<BookingItem[]>(() =>
+    normalizeDaySequencesForItems(booking.items || [], booking)
+  );
+  const loadedBookingIdRef = React.useRef<string>(booking.id);
+  const loadedBookingUpdatedAtRef = React.useRef<string | undefined>(booking.updatedAt);
+  const [isSavingArrangement, setIsSavingArrangement] = useState(false);
+  const [arrangementReason, setArrangementReason] = useState('');
+  const [arrangementConflictBanner, setArrangementConflictBanner] = useState<string | null>(null);
+
+  // Move to Itinerary Day Modal State
+  const [moveDayItem, setMoveDayItem] = useState<HydratedBookingServiceItem | null>(null);
+  const [moveTargetDayId, setMoveTargetDayId] = useState<string>('');
+  const [moveTargetPosition, setMoveTargetPosition] = useState<string>('END');
+  const [moveWarningAcknowledged, setMoveWarningAcknowledged] = useState<boolean>(false);
+
+  const availableItineraryDays = useMemo(() => resolveBookingItineraryDays(booking), [booking]);
+
+  const pendingArrangementDiffs = useMemo(
+    () => computeServiceItemArrangementDiffs(booking.items || [], draftItems, booking),
+    [booking, draftItems]
+  );
+  const hasPendingArrangementChanges = pendingArrangementDiffs.length > 0;
+  const pendingDiffItemIdSet = useMemo(
+    () => new Set(pendingArrangementDiffs.map(d => d.serviceItemId)),
+    [pendingArrangementDiffs]
+  );
+  const hasPendingArrangementRef = React.useRef<boolean>(false);
+  hasPendingArrangementRef.current = hasPendingArrangementChanges;
+
+  // Keep draftItems in sync when switching bookings or when server refreshes with no unsaved edits
+  useEffect(() => {
+    if (loadedBookingIdRef.current !== booking.id) {
+      loadedBookingIdRef.current = booking.id;
+      loadedBookingUpdatedAtRef.current = booking.updatedAt;
+      setDraftItems(normalizeDaySequencesForItems(booking.items || [], booking));
+      setArrangementReason('');
+      setArrangementConflictBanner(null);
+      setMoveDayItem(null);
+      return;
+    }
+
+    if (!hasPendingArrangementRef.current) {
+      loadedBookingUpdatedAtRef.current = booking.updatedAt;
+      setDraftItems(normalizeDaySequencesForItems(booking.items || [], booking));
+    } else if (
+      loadedBookingUpdatedAtRef.current &&
+      booking.updatedAt &&
+      booking.updatedAt !== loadedBookingUpdatedAtRef.current
+    ) {
+      setArrangementConflictBanner(
+        'This booking was updated in another session while you have unsaved item arrangement changes. Reload to review the latest booking data before saving.'
+      );
+    }
+  }, [booking]);
+
+  // Strictly preserve authoritative day-wise itinerary order & Admin itemSequence
   const items: HydratedBookingServiceItem[] = useMemo(() => {
-    const orderedRaw = sortItemsByQuotationSequence(booking.items || []);
+    const orderedRaw = sortBookingItemsByItineraryOrder(draftItems, booking);
     return orderedRaw.map(it =>
       hydrateBookingServiceItem(
         it,
@@ -139,19 +227,11 @@ export const DeskServiceItemsSection: React.FC<DeskServiceItemsSectionProps> = (
         (it.hotelId || it.productId) ? hotelMap.get(it.hotelId || it.productId) || null : null
       )
     );
-  }, [booking, productMap, hotelMap]);
+  }, [draftItems, booking, productMap, hotelMap]);
 
   const consolidatedAllocations: SupplierAllocationRecord[] = useMemo(() => {
     return db.getBookingConsolidatedAllocations(booking.id);
   }, [booking, db]);
-
-  // Role permissions (Net Price, Margin, Supplier Allocation & Booking Orders strictly internal)
-  const isInternal = isInternalStaff(currentUser);
-  const canAllocate = hasBookingOperationsPermission(currentUser, 'allocate_supplier');
-  const canManagePrices = hasBookingOperationsPermission(currentUser, 'manage_supplier_prices');
-  const bookingOrderPerms = useMemo(() => resolveBookingOrderPermissions(currentUser), [currentUser]);
-  const canAddItems = isInternal;
-  const canSelectRows = isInternal && (canAllocate || bookingOrderPerms.canCreate);
 
   // Filters & Pagination
   const [searchQuery, setSearchQuery] = useState('');
@@ -168,7 +248,13 @@ export const DeskServiceItemsSection: React.FC<DeskServiceItemsSectionProps> = (
 
   // Content Preview Expansion per Service Item & Collapsible Itinerary Day Sections (UI-only; never alters order)
   const [expandedContentIds, setExpandedContentIds] = useState<Record<string, boolean>>({});
+  const [expandedTicketIds, setExpandedTicketIds] = useState<Record<string, boolean>>({});
   const [collapsedDayKeys, setCollapsedDayKeys] = useState<Record<string, boolean>>({});
+
+  // Internal Service Item Tickets & Attachments (authoritatively loaded from Firestore, keyed by serviceItemId)
+  const [bookingTickets, setBookingTickets] = useState<ServiceItemTicketDocument[]>([]);
+  const [isLoadingTickets, setIsLoadingTickets] = useState(false);
+  const [ticketsReloadTick, setTicketsReloadTick] = useState(0);
 
   // Multi-Select State for Consolidated Supplier Allocation & Booking Orders
   const [selectedItemIds, setSelectedItemIds] = useState<string[]>([]);
@@ -255,6 +341,64 @@ export const DeskServiceItemsSection: React.FC<DeskServiceItemsSectionProps> = (
       cancelled = true;
     };
   }, [db, booking.id, booking.updatedAt, currentUser, isInternal, bookingOrderPerms.canView]);
+
+  // Load Service Item Tickets & Attachments from Firestore for authorised internal staff ONLY
+  useEffect(() => {
+    if (!isInternal || !ticketPerms.canView) {
+      setBookingTickets([]);
+      return;
+    }
+    let cancelled = false;
+    setIsLoadingTickets(true);
+    listBookingServiceItemTicketsAsync(booking.id, currentUser, {}, { includeReplaced: true })
+      .then(docs => {
+        if (!cancelled) {
+          setBookingTickets(docs);
+        }
+      })
+      .catch(() => {
+        // Fallback to session cache mirror if transient network issue occurs
+        if (!cancelled) {
+          setBookingTickets(
+            db.getServiceItemTicketDocumentsLocal(booking.id, undefined, { includeReplaced: true })
+          );
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setIsLoadingTickets(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [db, booking.id, currentUser, isInternal, ticketPerms.canView, ticketsReloadTick]);
+
+  // Group tickets strictly by immutable serviceItemId (never array index, title, or day number)
+  const ticketsByServiceItemId = useMemo(() => {
+    const map = new Map<string, ServiceItemTicketDocument[]>();
+    bookingTickets.forEach(ticket => {
+      if (!ticket.serviceItemId || ticket.status === 'DELETED') return;
+      const list = map.get(ticket.serviceItemId) || [];
+      list.push(ticket);
+      map.set(ticket.serviceItemId, list);
+    });
+    return map;
+  }, [bookingTickets]);
+
+  const handleTicketUpserted = useCallback((docRecord: ServiceItemTicketDocument) => {
+    setBookingTickets(prev => {
+      const idx = prev.findIndex(d => d.id === docRecord.id);
+      if (idx >= 0) {
+        const next = [...prev];
+        next[idx] = docRecord;
+        return next;
+      }
+      return [docRecord, ...prev];
+    });
+  }, []);
+
+  const handleTicketsRefreshRequested = useCallback(() => {
+    setTicketsReloadTick(t => t + 1);
+  }, []);
 
   // Prune selected IDs that no longer exist or were cancelled
   useEffect(() => {
@@ -836,6 +980,164 @@ export const DeskServiceItemsSection: React.FC<DeskServiceItemsSectionProps> = (
     () => consolidatedAllocations.filter(a => a.status !== 'REMOVED'),
     [consolidatedAllocations]
   );
+
+  // =========================================================================
+  // SERVICE ITEMS REORDERING & MOVE BETWEEN ITINERARY DAYS HANDLERS
+  // =========================================================================
+  const handleMoveItemUp = (serviceItemId: string) => {
+    if (!canReorderItems || isSavingArrangement || hasActiveFilters) return;
+    const res = reorderServiceItemWithinDay(draftItems, serviceItemId, 'UP', booking);
+    if (res.changed) {
+      setDraftItems(res.items);
+      setArrangementConflictBanner(null);
+    }
+  };
+
+  const handleMoveItemDown = (serviceItemId: string) => {
+    if (!canReorderItems || isSavingArrangement || hasActiveFilters) return;
+    const res = reorderServiceItemWithinDay(draftItems, serviceItemId, 'DOWN', booking);
+    if (res.changed) {
+      setDraftItems(res.items);
+      setArrangementConflictBanner(null);
+    }
+  };
+
+  const handleOpenMoveDayModal = (item: HydratedBookingServiceItem) => {
+    if (!canReorderItems || isSavingArrangement || availableItineraryDays.length === 0) return;
+    const currentDayId = item.resolvedItineraryDayId || item.itineraryDayId || item.dayId || '';
+    const defaultTarget =
+      availableItineraryDays.find(d => d.itineraryDayId !== currentDayId) || availableItineraryDays[0];
+    setMoveDayItem(item);
+    setMoveTargetDayId(defaultTarget?.itineraryDayId || '');
+    setMoveTargetPosition('END');
+    setMoveWarningAcknowledged(false);
+  };
+
+  const selectedMoveTargetDay = useMemo(
+    () => availableItineraryDays.find(d => d.itineraryDayId === moveTargetDayId) || null,
+    [availableItineraryDays, moveTargetDayId]
+  );
+
+  const moveDayWarnings: ServiceItemDayMoveWarning[] = useMemo(() => {
+    if (!moveDayItem || !selectedMoveTargetDay) return [];
+    const currentDayId = moveDayItem.resolvedItineraryDayId || moveDayItem.itineraryDayId || moveDayItem.dayId;
+    if (currentDayId && currentDayId === selectedMoveTargetDay.itineraryDayId) return [];
+    return evaluateServiceItemDayMoveWarnings(moveDayItem, selectedMoveTargetDay, booking);
+  }, [moveDayItem, selectedMoveTargetDay, booking]);
+
+  const moveHasOperationalWarning = useMemo(
+    () => moveDayWarnings.some(w => w.severity === 'warning'),
+    [moveDayWarnings]
+  );
+
+  const targetDayItemCount = useMemo(() => {
+    if (!selectedMoveTargetDay || !moveDayItem) return 0;
+    return draftItems.filter(it => {
+      if (it.id === moveDayItem.id) return false;
+      const itDayId = it.itineraryDayId || it.dayId;
+      if (itDayId && itDayId === selectedMoveTargetDay.itineraryDayId) return true;
+      const itDayNum = it.daySequence ?? it.dayNumber;
+      return !itDayId && itDayNum === selectedMoveTargetDay.dayNumber;
+    }).length;
+  }, [draftItems, selectedMoveTargetDay, moveDayItem]);
+
+  const handleConfirmMoveToDay = () => {
+    if (!moveDayItem || !moveTargetDayId || !selectedMoveTargetDay) return;
+    if (moveHasOperationalWarning && !moveWarningAcknowledged) return;
+    const currentDayId = moveDayItem.resolvedItineraryDayId || moveDayItem.itineraryDayId || moveDayItem.dayId;
+    if (currentDayId === moveTargetDayId) {
+      setMoveDayItem(null);
+      return;
+    }
+
+    const targetPos = moveTargetPosition === 'END' ? undefined : Number(moveTargetPosition);
+    const res = moveServiceItemToDay(draftItems, moveDayItem.id, moveTargetDayId, booking, {
+      insertAtSequence: targetPos
+    });
+    if (res.changed) {
+      setDraftItems(res.items);
+      setArrangementConflictBanner(null);
+      // Ensure destination day section is expanded so Admin sees the moved item immediately
+      setCollapsedDayKeys(prev => {
+        const next = { ...prev };
+        delete next[`day-${selectedMoveTargetDay.dayNumber}`];
+        return next;
+      });
+    }
+    setMoveDayItem(null);
+  };
+
+  const handleCancelArrangementChanges = () => {
+    if (isSavingArrangement) return;
+    setDraftItems(normalizeDaySequencesForItems(booking.items || [], booking));
+    loadedBookingUpdatedAtRef.current = booking.updatedAt;
+    setArrangementReason('');
+    setArrangementConflictBanner(null);
+  };
+
+  const handleSaveArrangementChanges = async () => {
+    if (!canReorderItems || isSavingArrangement || !hasPendingArrangementChanges) return;
+    setIsSavingArrangement(true);
+    setFeedbackBanner(null);
+    setArrangementConflictBanner(null);
+    try {
+      const diffSig = pendingArrangementDiffs
+        .map(d => `${d.serviceItemId}:${d.newItineraryDayId || d.newDayNumber}:${d.newSequence}`)
+        .join('|');
+      const idempotencyKey = `arr-${booking.id}-${loadedBookingUpdatedAtRef.current || 'init'}-${diffSig}`;
+
+      const res = await db.commitBookingServiceItemArrangementAsync(
+        booking.id,
+        draftItems,
+        currentUser,
+        {
+          expectedUpdatedAt: loadedBookingUpdatedAtRef.current,
+          reason: arrangementReason.trim() || undefined,
+          idempotencyKey
+        }
+      );
+
+      if (!res.success) {
+        if (res.code === 'CONCURRENT_MODIFICATION') {
+          setArrangementConflictBanner(
+            res.error || 'Booking was modified by another user. Reload the latest booking before saving.'
+          );
+        } else {
+          setFeedbackBanner({
+            type: 'error',
+            message: res.error || 'Failed to save service item order to Firestore. Previous saved order preserved.'
+          });
+        }
+        return;
+      }
+
+      const savedBooking = res.booking || booking;
+      loadedBookingUpdatedAtRef.current = savedBooking.updatedAt;
+      setDraftItems(normalizeDaySequencesForItems(savedBooking.items || draftItems, savedBooking));
+      setArrangementReason('');
+      const movedCount = (res.auditRecords || []).filter(c => c.changeType === 'MOVE_DAY').length;
+      const reorderedCount = (res.auditRecords || []).filter(c => c.changeType === 'REORDER').length;
+      const parts: string[] = [];
+      if (movedCount > 0) parts.push(`${movedCount} item(s) moved across days`);
+      if (reorderedCount > 0) parts.push(`${reorderedCount} item(s) reordered`);
+      const voucherSuffix =
+        res.affectedVoucherIds.length > 0
+          ? ` ${res.affectedVoucherIds.length} existing voucher(s) marked outdated for reissue.`
+          : '';
+      setFeedbackBanner({
+        type: 'success',
+        message: `Saved ${parts.join(' and ') || 'itinerary arrangement'} to Firestore.${voucherSuffix}`
+      });
+      onRefresh();
+    } catch (err: any) {
+      setFeedbackBanner({
+        type: 'error',
+        message: err?.message || 'Unexpected error while saving service item arrangement.'
+      });
+    } finally {
+      setIsSavingArrangement(false);
+    }
+  };
 
   return (
     <div id="desk-service-items-section" className="space-y-5">
@@ -1508,13 +1810,18 @@ export const DeskServiceItemsSection: React.FC<DeskServiceItemsSectionProps> = (
             <div className="px-4 py-2.5 bg-slate-50/90 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2 text-[11px]">
               <div className="flex items-center gap-2 flex-wrap">
                 <span className="px-2 py-0.5 rounded-md bg-slate-900 text-white font-black text-[10px] uppercase tracking-wider">
-                  Day-Wise Quotation Order
+                  Day-Wise Itinerary Order
                 </span>
                 <span className="text-slate-600 font-semibold">
                   {dayGroups.filter(g => !g.isUnassigned).length} Itinerary Day
                   {dayGroups.filter(g => !g.isUnassigned).length === 1 ? '' : 's'}
                   {dayGroups.some(g => g.isUnassigned) ? ' • Review section at bottom' : ''}
                 </span>
+                {canReorderItems && hasActiveFilters && (
+                  <span className="text-[10px] font-bold text-amber-800 bg-amber-50 border border-amber-200 px-2 py-0.5 rounded-md">
+                    Clear filters to use Move Up / Move Down
+                  </span>
+                )}
               </div>
               {dayGroups.length > 1 && (
                 <div className="flex items-center gap-2">
@@ -1535,6 +1842,83 @@ export const DeskServiceItemsSection: React.FC<DeskServiceItemsSectionProps> = (
                 </div>
               )}
             </div>
+
+            {/* Unsaved Service Item Reorder / Day-Move Confirmation Bar */}
+            {canReorderItems && (hasPendingArrangementChanges || arrangementConflictBanner) && (
+              <div
+                data-unsaved-arrangement-bar="true"
+                className="px-4 py-3 bg-amber-50/95 border-b border-amber-300 flex flex-col lg:flex-row lg:items-center justify-between gap-3"
+              >
+                <div className="space-y-1 min-w-0">
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <span className="px-2 py-0.5 rounded-full bg-amber-600 text-white text-[10px] font-black uppercase tracking-wider">
+                      Unsaved Changes
+                    </span>
+                    <span className="text-xs font-black text-amber-950">
+                      {pendingArrangementDiffs.length} service item arrangement change
+                      {pendingArrangementDiffs.length === 1 ? '' : 's'} pending Firestore save
+                    </span>
+                  </div>
+                  {arrangementConflictBanner ? (
+                    <p className="text-[11px] font-bold text-rose-700 flex items-center gap-1.5">
+                      <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                      <span>{arrangementConflictBanner}</span>
+                    </p>
+                  ) : (
+                    <p className="text-[11px] text-amber-900">
+                      Supplier allocations, pricing, and confirmed service dates remain untouched. Save to persist and synchronise vouchers.
+                    </p>
+                  )}
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  <input
+                    type="text"
+                    value={arrangementReason}
+                    onChange={e => setArrangementReason(e.target.value)}
+                    disabled={isSavingArrangement}
+                    placeholder="Optional audit reason (e.g., Guest itinerary adjustment)"
+                    className="px-3 py-1.5 rounded-xl bg-white border border-amber-300 text-xs text-slate-800 w-56 sm:w-64 focus:outline-none focus:border-[#008f77]"
+                  />
+                  {arrangementConflictBanner && (
+                    <button
+                      type="button"
+                      disabled={isSavingArrangement}
+                      onClick={() => {
+                        handleCancelArrangementChanges();
+                        onRefresh();
+                      }}
+                      className="px-3 py-1.5 rounded-xl bg-white border border-rose-300 hover:bg-rose-50 text-rose-800 text-xs font-bold flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                    >
+                      <RefreshCw className="w-3.5 h-3.5" />
+                      <span>Reload Latest</span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    disabled={isSavingArrangement}
+                    onClick={handleCancelArrangementChanges}
+                    className="px-3 py-1.5 rounded-xl bg-white border border-amber-300 hover:bg-amber-100 text-amber-950 text-xs font-bold cursor-pointer disabled:opacity-50"
+                  >
+                    Cancel Changes
+                  </button>
+                  <button
+                    id="btn-save-service-item-arrangement"
+                    type="button"
+                    disabled={isSavingArrangement || !hasPendingArrangementChanges}
+                    onClick={handleSaveArrangementChanges}
+                    className="px-4 py-1.5 rounded-xl bg-[#008f77] hover:bg-[#00705d] disabled:opacity-50 text-white text-xs font-black shadow-xs flex items-center gap-1.5 cursor-pointer"
+                  >
+                    {isSavingArrangement ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <Save className="w-3.5 h-3.5" />
+                    )}
+                    <span>{isSavingArrangement ? 'Saving...' : 'Save Changes'}</span>
+                  </button>
+                </div>
+              </div>
+            )}
 
             <div className="overflow-x-auto">
               <table className="w-full text-left text-xs border-collapse">
@@ -1670,18 +2054,30 @@ export const DeskServiceItemsSection: React.FC<DeskServiceItemsSectionProps> = (
                                 item.resolvedOverview
                             );
                             const isContentOpen = Boolean(expandedContentIds[item.id]);
+                            const isTicketsOpen = Boolean(expandedTicketIds[item.id]);
+                            const itemAllTickets = ticketsByServiceItemId.get(item.id) || [];
+                            const itemActiveTicketsCount = itemAllTickets.filter(t => t.status === 'ACTIVE').length;
+                            const itemTicketEligibility = evaluateServiceItemTicketEligibility(item);
                             const linkedConsolidated = item.consolidatedAllocationId
                               ? consolidatedAllocations.find(a => a.id === item.consolidatedAllocationId)
                               : undefined;
                             const fxView = itemFxViewMap.map.get(item.id);
-                            const withinDayBadgeNum = item.resolvedDayItemSequence ?? (withinDayIdx + 1);
+                            const withinDayBadgeNum = withinDayIdx + 1;
                             const globalSeqNum = item.resolvedQuotationSequence;
+                            const isFirstInDay = withinDayIdx === 0;
+                            const isLastInDay = withinDayIdx === group.items.length - 1;
+                            const hasPendingItemChange = pendingDiffItemIdSet.has(item.id);
 
                             return (
                               <React.Fragment key={item.id}>
                                 <tr
+                                  data-service-item-id={item.id}
                                   className={`hover:bg-slate-50/70 transition-colors ${
-                                    isSelected ? 'bg-teal-50/40' : ''
+                                    hasPendingItemChange
+                                      ? 'bg-amber-50/40'
+                                      : isSelected
+                                      ? 'bg-teal-50/40'
+                                      : ''
                                   }`}
                                 >
                                   {/* Multi-Select Checkbox */}
@@ -1705,65 +2101,143 @@ export const DeskServiceItemsSection: React.FC<DeskServiceItemsSectionProps> = (
                                     </td>
                                   )}
 
-                                  {/* Service, Day-Wise Sequence, Authoritative Product Management Category & Content Indicators */}
+                                  {/* Service, Day-Wise Sequence, Reordering/Move-to-Day Controls & Content Indicators */}
                                   <td className="py-4 px-4 align-top">
-                                    <div className="space-y-1">
+                                    <div className="space-y-1.5">
                                       <div className="flex items-center gap-1.5 flex-wrap">
                                         <span
                                           className="px-1.5 py-0.5 rounded bg-slate-900 text-white font-mono font-bold text-[9px]"
                                           title={
                                             globalSeqNum
-                                              ? `Day item #${withinDayBadgeNum} (Quotation sequence #${globalSeqNum})`
-                                              : `Day item #${withinDayBadgeNum}`
+                                              ? `Position #${withinDayBadgeNum} in ${group.label} (Original quotation #${globalSeqNum})`
+                                              : `Position #${withinDayBadgeNum} in ${group.label}`
                                           }
                                         >
-                                          {withinDayBadgeNum}.
+                                          #{withinDayBadgeNum}
                                         </span>
                                         {item.resolvedDayNumber !== undefined && (
                                           <span className="px-2 py-0.5 rounded-md bg-teal-50 text-teal-800 font-black text-[9px] uppercase tracking-wide border border-teal-200">
                                             Day {item.resolvedDayNumber}
                                           </span>
                                         )}
-                                <span className="px-2 py-0.5 rounded-full bg-slate-100 text-slate-700 font-bold text-[9px] uppercase tracking-wide border border-slate-200">
-                                  {item.resolvedCategoryLabel}
-                                </span>
-                                {item.supplierEligibilityReviewRequired && (
-                                  <span
-                                    className="px-1.5 py-0.5 rounded-md bg-rose-50 text-rose-800 font-bold text-[9px] border border-rose-300"
-                                    title={item.supplierEligibilityReviewReason || 'Product category changed; review supplier eligibility'}
-                                  >
-                                    Supplier Eligibility Review
-                                  </span>
-                                )}
-                                {item.categoryDriftDetected && item.liveProductCategory && (
-                                  <span
-                                    className="px-1.5 py-0.5 rounded-md bg-indigo-50 text-indigo-800 font-bold text-[9px] border border-indigo-200"
-                                    title={`Booking snapshot locked as "${item.resolvedCategoryLabel}". Product Management now uses "${item.liveProductCategory}".`}
-                                  >
-                                    CMS Now: {item.liveProductCategory}
-                                  </span>
-                                )}
-                                {item.sequenceReviewRequired && (
-                                  <span
-                                    className="px-1.5 py-0.5 rounded-md bg-amber-50 text-amber-800 font-bold text-[9px] border border-amber-300"
-                                    title={item.sequenceReviewReason || 'Quotation sequence requires Admin review'}
-                                  >
-                                    Sequence Review
-                                  </span>
-                                )}
-                                {item.narrativeReviewRequired && (
-                                  <span
-                                    className="px-1.5 py-0.5 rounded-md bg-amber-50 text-amber-800 font-bold text-[9px] border border-amber-300"
-                                    title={item.narrativeReviewReason || 'Itinerary day mapping requires Admin review'}
-                                  >
-                                    Day Mapping Review
-                                  </span>
-                                )}
-                                {item.isManualServiceItem && (
-                                  <span className="px-1.5 py-0.5 rounded-md bg-amber-50 text-amber-700 font-bold text-[9px] border border-amber-200">
-                                    Bespoke
-                                  </span>
-                                )}
+                                        {canReorderItems && (
+                                          <div
+                                            className="inline-flex items-center gap-0.5 rounded-lg border border-slate-200 bg-slate-50 p-0.5"
+                                            role="group"
+                                            aria-label={`Reorder controls for ${item.productName}`}
+                                          >
+                                            <button
+                                              id={`btn-move-up-${item.id}`}
+                                              type="button"
+                                              disabled={isFirstInDay || isSavingArrangement || hasActiveFilters}
+                                              onClick={() => handleMoveItemUp(item.id)}
+                                              className="p-0.5 rounded text-slate-600 hover:bg-white hover:text-[#008f77] disabled:opacity-30 disabled:cursor-not-allowed cursor-pointer transition-colors"
+                                              title={
+                                                hasActiveFilters
+                                                  ? 'Clear filters to reorder items within day'
+                                                  : isFirstInDay
+                                                  ? 'Already first item in this day'
+                                                  : 'Move Up within day'
+                                              }
+                                              aria-label={`Move ${item.productName} up`}
+                                            >
+                                              <ArrowUp className="w-3 h-3" />
+                                            </button>
+                                            <button
+                                              id={`btn-move-down-${item.id}`}
+                                              type="button"
+                                              disabled={isLastInDay || isSavingArrangement || hasActiveFilters}
+                                              onClick={() => handleMoveItemDown(item.id)}
+                                              className="p-0.5 rounded text-slate-600 hover:bg-white hover:text-[#008f77] disabled:opacity-30 disabled:cursor-not-allowed cursor-pointer transition-colors"
+                                              title={
+                                                hasActiveFilters
+                                                  ? 'Clear filters to reorder items within day'
+                                                  : isLastInDay
+                                                  ? 'Already last item in this day'
+                                                  : 'Move Down within day'
+                                              }
+                                              aria-label={`Move ${item.productName} down`}
+                                            >
+                                              <ArrowDown className="w-3 h-3" />
+                                            </button>
+                                          </div>
+                                        )}
+                                        {canReorderItems && availableItineraryDays.length > 0 && (
+                                          <button
+                                            id={`btn-move-day-${item.id}`}
+                                            type="button"
+                                            disabled={isSavingArrangement}
+                                            onClick={() => handleOpenMoveDayModal(item)}
+                                            className="px-1.5 py-0.5 rounded-md bg-white border border-slate-200 hover:border-[#008f77] hover:text-[#008f77] text-slate-700 font-bold text-[9px] inline-flex items-center gap-1 cursor-pointer disabled:opacity-40 transition-colors"
+                                            title="Move service item to another itinerary day"
+                                          >
+                                            <ArrowRightLeft className="w-2.5 h-2.5" />
+                                            <span>Move to Day</span>
+                                          </button>
+                                        )}
+                                        {hasPendingItemChange && (
+                                          <span className="px-1.5 py-0.5 rounded-md bg-amber-100 text-amber-900 font-black text-[9px] border border-amber-300">
+                                            Unsaved
+                                          </span>
+                                        )}
+                                        <span className="px-2 py-0.5 rounded-full bg-slate-100 text-slate-700 font-bold text-[9px] uppercase tracking-wide border border-slate-200">
+                                          {item.resolvedCategoryLabel}
+                                        </span>
+                                        {item.dayDateConflictFlag && (
+                                          <span
+                                            className="px-1.5 py-0.5 rounded-md bg-amber-50 text-amber-900 font-bold text-[9px] border border-amber-300 inline-flex items-center gap-0.5"
+                                            title={item.dayDateConflictReason || 'Service date does not match assigned itinerary day date. Review manually.'}
+                                          >
+                                            <AlertTriangle className="w-2.5 h-2.5 text-amber-600" />
+                                            Date Review
+                                          </span>
+                                        )}
+                                        {item.operationalReviewRequired && (
+                                          <span
+                                            className="px-1.5 py-0.5 rounded-md bg-rose-50 text-rose-800 font-bold text-[9px] border border-rose-300 inline-flex items-center gap-0.5"
+                                            title={item.operationalReviewReason || 'Moved after supplier confirmation or dispatch. Operational review required.'}
+                                          >
+                                            <AlertTriangle className="w-2.5 h-2.5 text-rose-600" />
+                                            Ops Review
+                                          </span>
+                                        )}
+                                        {item.supplierEligibilityReviewRequired && (
+                                          <span
+                                            className="px-1.5 py-0.5 rounded-md bg-rose-50 text-rose-800 font-bold text-[9px] border border-rose-300"
+                                            title={item.supplierEligibilityReviewReason || 'Product category changed; review supplier eligibility'}
+                                          >
+                                            Supplier Eligibility Review
+                                          </span>
+                                        )}
+                                        {item.categoryDriftDetected && item.liveProductCategory && (
+                                          <span
+                                            className="px-1.5 py-0.5 rounded-md bg-indigo-50 text-indigo-800 font-bold text-[9px] border border-indigo-200"
+                                            title={`Booking snapshot locked as "${item.resolvedCategoryLabel}". Product Management now uses "${item.liveProductCategory}".`}
+                                          >
+                                            CMS Now: {item.liveProductCategory}
+                                          </span>
+                                        )}
+                                        {item.sequenceReviewRequired && (
+                                          <span
+                                            className="px-1.5 py-0.5 rounded-md bg-amber-50 text-amber-800 font-bold text-[9px] border border-amber-300"
+                                            title={item.sequenceReviewReason || 'Quotation sequence requires Admin review'}
+                                          >
+                                            Sequence Review
+                                          </span>
+                                        )}
+                                        {item.narrativeReviewRequired && (
+                                          <span
+                                            className="px-1.5 py-0.5 rounded-md bg-amber-50 text-amber-800 font-bold text-[9px] border border-amber-300"
+                                            title={item.narrativeReviewReason || 'Itinerary day mapping requires Admin review'}
+                                          >
+                                            Day Mapping Review
+                                          </span>
+                                        )}
+                                        {item.isManualServiceItem && (
+                                          <span className="px-1.5 py-0.5 rounded-md bg-amber-50 text-amber-700 font-bold text-[9px] border border-amber-200">
+                                            Bespoke
+                                          </span>
+                                        )}
                                 {linkedConsolidated && (
                                   <button
                                     type="button"
@@ -1799,29 +2273,61 @@ export const DeskServiceItemsSection: React.FC<DeskServiceItemsSectionProps> = (
                               <p className="text-[11px] text-slate-400">
                                 {[item.destination || item.destinationName, item.hub || item.city].filter(Boolean).join(' • ') || 'Destination Hub'}
                               </p>
-                              {hasContent && (
-                                <button
-                                  type="button"
-                                  onClick={() =>
-                                    setExpandedContentIds(prev => ({ ...prev, [item.id]: !prev[item.id] }))
-                                  }
-                                  className="inline-flex items-center gap-1 text-[10px] font-bold text-[#008f77] hover:underline pt-0.5 cursor-pointer"
-                                >
-                                  {isContentOpen ? <ChevronUp className="w-3 h-3" /> : <ChevronDown className="w-3 h-3" />}
-                                  <span>
-                                    {[
-                                      item.resolvedDayNarrativeOverview
-                                        ? (item.resolvedDayNumber ? `Day ${item.resolvedDayNumber} Narrative` : 'Day Narrative')
-                                        : null,
-                                      item.resolvedDescription ? 'Description' : null,
-                                      item.resolvedNarrative ? 'Narrative' : null,
-                                      item.resolvedOverview ? 'Overview' : null
-                                    ]
-                                      .filter(Boolean)
-                                      .join(' • ')}
-                                  </span>
-                                </button>
-                              )}
+                              <div className="flex items-center gap-3 flex-wrap pt-0.5">
+                                {hasContent && (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setExpandedContentIds(prev => ({ ...prev, [item.id]: !prev[item.id] }))
+                                    }
+                                    className="inline-flex items-center gap-1 text-[10px] font-bold text-[#008f77] hover:underline cursor-pointer"
+                                  >
+                                    {isContentOpen ? <ChevronUp className="w-3 h-3" /> : <ChevronDown className="w-3 h-3" />}
+                                    <span>
+                                      {[
+                                        item.resolvedDayNarrativeOverview
+                                          ? (item.resolvedDayNumber ? `Day ${item.resolvedDayNumber} Narrative` : 'Day Narrative')
+                                          : null,
+                                        item.resolvedDescription ? 'Description' : null,
+                                        item.resolvedNarrative ? 'Narrative' : null,
+                                        item.resolvedOverview ? 'Overview' : null
+                                      ]
+                                        .filter(Boolean)
+                                        .join(' • ')}
+                                    </span>
+                                  </button>
+                                )}
+
+                                {isInternal && ticketPerms.canView && (
+                                  <button
+                                    id={`btn-toggle-tickets-${item.id}`}
+                                    type="button"
+                                    onClick={() =>
+                                      setExpandedTicketIds(prev => ({ ...prev, [item.id]: !prev[item.id] }))
+                                    }
+                                    className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md border text-[10px] font-bold cursor-pointer transition-colors ${
+                                      isTicketsOpen
+                                        ? 'bg-slate-900 text-white border-slate-900'
+                                        : itemActiveTicketsCount > 0
+                                        ? 'bg-teal-50 text-teal-800 border-teal-200 hover:bg-teal-100'
+                                        : itemTicketEligibility.canUploadNew
+                                        ? 'bg-white text-slate-700 border-slate-200 hover:border-[#008f77] hover:text-[#008f77]'
+                                        : 'bg-slate-50 text-slate-500 border-slate-200 hover:text-slate-700'
+                                    }`}
+                                    title={
+                                      itemTicketEligibility.canUploadNew
+                                        ? 'Open Tickets & Attachments for this confirmed service item'
+                                        : itemTicketEligibility.reason || 'View Tickets & Attachments'
+                                    }
+                                  >
+                                    <Paperclip className="w-2.5 h-2.5" />
+                                    <span>
+                                      Tickets &amp; Attachments ({itemActiveTicketsCount})
+                                    </span>
+                                    {isTicketsOpen ? <ChevronUp className="w-2.5 h-2.5" /> : <ChevronDown className="w-2.5 h-2.5" />}
+                                  </button>
+                                )}
+                              </div>
                             </div>
                           </td>
 
@@ -2155,6 +2661,23 @@ export const DeskServiceItemsSection: React.FC<DeskServiceItemsSectionProps> = (
                                   )}
                                 </div>
                               )}
+                            </td>
+                          </tr>
+                        )}
+
+                        {/* Expandable Per-Service-Item Tickets & Attachments Row (Strictly Internal Only) */}
+                        {isInternal && ticketPerms.canView && isTicketsOpen && (
+                          <tr className="bg-slate-50/50">
+                            <td colSpan={totalColSpan} className="px-4 py-3">
+                              <ServiceItemTicketsPanel
+                                booking={booking}
+                                serviceItem={item}
+                                currentUser={currentUser}
+                                tickets={itemAllTickets}
+                                isLoadingTickets={isLoadingTickets}
+                                onTicketUpserted={handleTicketUpserted}
+                                onTicketsRefreshRequested={handleTicketsRefreshRequested}
+                              />
                             </td>
                           </tr>
                         )}
@@ -2634,6 +3157,178 @@ export const DeskServiceItemsSection: React.FC<DeskServiceItemsSectionProps> = (
                 className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold cursor-pointer"
               >
                 Yes, Remove
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* 7. MOVE SERVICE ITEM TO ANOTHER ITINERARY DAY MODAL */}
+      {moveDayItem && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4 overflow-y-auto"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="move-day-modal-title"
+        >
+          <div className="bg-white rounded-3xl max-w-lg w-full p-6 shadow-2xl space-y-4 my-8 border border-slate-200">
+            <div className="flex items-start justify-between gap-3 pb-3 border-b border-slate-100">
+              <div>
+                <h3
+                  id="move-day-modal-title"
+                  className="text-sm font-black text-slate-900 flex items-center gap-2"
+                >
+                  <ArrowRightLeft className="w-4 h-4 text-[#008f77]" />
+                  <span>Move Service Item to Another Itinerary Day</span>
+                </h3>
+                <p className="text-[11px] text-slate-500 mt-0.5">
+                  Reassign <strong className="text-slate-800">{moveDayItem.productName}</strong> while preserving its Service Item ID, supplier allocation, and commercial pricing.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setMoveDayItem(null)}
+                className="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-100 cursor-pointer"
+                aria-label="Close Move to Day dialog"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-3 rounded-2xl bg-slate-50 border border-slate-200 text-xs space-y-1">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[10px] font-bold uppercase text-slate-400">Current Assignment</span>
+                <span className="font-mono text-[10px] text-slate-500">{moveDayItem.id}</span>
+              </div>
+              <div className="font-bold text-slate-900">
+                {moveDayItem.resolvedDayNumber
+                  ? `Day ${moveDayItem.resolvedDayNumber}${moveDayItem.resolvedDayTheme ? ` – ${moveDayItem.resolvedDayTheme}` : ''}`
+                  : 'Unassigned Day'}
+                {moveDayItem.resolvedServiceDate ? ` • Service Date: ${moveDayItem.resolvedServiceDate}` : ''}
+              </div>
+              {moveDayItem.supplierName && (
+                <div className="text-[11px] text-slate-600">
+                  Supplier: <strong>{moveDayItem.supplierName}</strong> ({moveDayItem.supplierConfirmationStatus || 'Pending'})
+                </div>
+              )}
+            </div>
+
+            <div className="space-y-3 text-xs">
+              <div>
+                <label
+                  htmlFor="select-move-target-day"
+                  className="text-[10px] font-bold uppercase text-slate-500 block mb-1"
+                >
+                  Target Itinerary Day *
+                </label>
+                <select
+                  id="select-move-target-day"
+                  value={moveTargetDayId}
+                  onChange={e => {
+                    setMoveTargetDayId(e.target.value);
+                    setMoveTargetPosition('END');
+                    setMoveWarningAcknowledged(false);
+                  }}
+                  className="w-full px-3 py-2.5 rounded-xl bg-slate-50 border border-slate-200 text-xs font-bold text-slate-900 focus:outline-none focus:border-[#008f77]"
+                >
+                  {availableItineraryDays.map(day => {
+                    const isCurrent =
+                      day.itineraryDayId === (moveDayItem.resolvedItineraryDayId || moveDayItem.itineraryDayId || moveDayItem.dayId);
+                    return (
+                      <option key={day.itineraryDayId} value={day.itineraryDayId}>
+                        {formatItineraryDayOptionLabel(day, { includeDate: true })}
+                        {isCurrent ? ' (Current Day)' : ''}
+                      </option>
+                    );
+                  })}
+                </select>
+              </div>
+
+              <div>
+                <label
+                  htmlFor="select-move-target-position"
+                  className="text-[10px] font-bold uppercase text-slate-500 block mb-1"
+                >
+                  Position in Target Day
+                </label>
+                <select
+                  id="select-move-target-position"
+                  value={moveTargetPosition}
+                  onChange={e => setMoveTargetPosition(e.target.value)}
+                  className="w-full px-3 py-2.5 rounded-xl bg-slate-50 border border-slate-200 text-xs font-bold text-slate-800 focus:outline-none focus:border-[#008f77]"
+                >
+                  <option value="END">End of Day (Position #{targetDayItemCount + 1})</option>
+                  {Array.from({ length: targetDayItemCount }, (_, i) => i + 1).map(pos => (
+                    <option key={pos} value={String(pos)}>
+                      Insert at Position #{pos}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              {/* Operational Warnings (Non-Destructive) */}
+              {moveDayWarnings.length > 0 && (
+                <div className="space-y-2">
+                  {moveDayWarnings.map((warn, idx) => (
+                    <div
+                      key={`${warn.code}-${idx}`}
+                      className={`p-3 rounded-2xl border text-[11px] flex items-start gap-2 ${
+                        warn.severity === 'warning'
+                          ? 'bg-amber-50 border-amber-300 text-amber-950'
+                          : 'bg-slate-50 border-slate-200 text-slate-700'
+                      }`}
+                    >
+                      {warn.severity === 'warning' ? (
+                        <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                      ) : (
+                        <Info className="w-4 h-4 text-slate-500 shrink-0 mt-0.5" />
+                      )}
+                      <div>
+                        <strong className="block">{warn.title}</strong>
+                        <p className="mt-0.5 leading-relaxed">{warn.message}</p>
+                      </div>
+                    </div>
+                  ))}
+
+                  {moveHasOperationalWarning && (
+                    <label className="flex items-start gap-2 p-2.5 rounded-xl bg-amber-50/70 border border-amber-200 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={moveWarningAcknowledged}
+                        onChange={e => setMoveWarningAcknowledged(e.target.checked)}
+                        className="rounded text-[#008f77] focus:ring-[#008f77] mt-0.5"
+                      />
+                      <span className="text-[11px] font-bold text-amber-950">
+                        I understand that saved service dates, timings, supplier confirmation status, and pricing will NOT be modified automatically, and this item will be flagged for operational review.
+                      </span>
+                    </label>
+                  )}
+                </div>
+              )}
+            </div>
+
+            <div className="flex items-center justify-end gap-2 pt-3 border-t border-slate-100">
+              <button
+                type="button"
+                onClick={() => setMoveDayItem(null)}
+                className="px-4 py-2 rounded-xl text-xs font-bold text-slate-600 hover:bg-slate-100 cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                id="btn-confirm-move-day"
+                type="button"
+                disabled={
+                  !selectedMoveTargetDay ||
+                  selectedMoveTargetDay.itineraryDayId ===
+                    (moveDayItem.resolvedItineraryDayId || moveDayItem.itineraryDayId || moveDayItem.dayId) ||
+                  (moveHasOperationalWarning && !moveWarningAcknowledged)
+                }
+                onClick={handleConfirmMoveToDay}
+                className="px-4 py-2 rounded-xl bg-[#008f77] hover:bg-[#00705d] disabled:opacity-40 text-white text-xs font-black cursor-pointer flex items-center gap-1.5"
+              >
+                <ArrowRightLeft className="w-3.5 h-3.5" />
+                <span>Confirm Move</span>
               </button>
             </div>
           </div>

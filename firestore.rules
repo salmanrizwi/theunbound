@@ -1814,6 +1814,204 @@ service cloud.firestore {
         allow get, list, create: if canAccessCMSOperations();
         allow update, delete: if false;
       }
+
+      // =======================================================================
+      // SERVICE ITEM TICKETS & ATTACHMENTS (STRICTLY INTERNAL BY DEFAULT)
+      // Binary bytes live EXCLUSIVELY in Firebase Storage at:
+      //   bookings/{bookingId}/serviceItems/{serviceItemId}/tickets/{docId}/{filename}
+      // Enforces authoritative named-DB user role, approvalStatus, granular
+      // bookingOperations ticket permissions, and assigned-booking scope.
+      // B2B Agents, Buyers, and unauthenticated users are strictly denied.
+      // =======================================================================
+      match /service_item_tickets/{docId} {
+        allow get: if isValidId(bookingId) &&
+          isValidId(docId) &&
+          canAccessBookingTickets(bookingId) &&
+          hasServiceItemTicketPerm('view_service_item_tickets', true);
+
+        allow list: if isValidId(bookingId) &&
+          canAccessBookingTickets(bookingId) &&
+          hasServiceItemTicketPerm('view_service_item_tickets', true) &&
+          resource.data.bookingId == bookingId &&
+          resource.data.isInternalOnly == true;
+
+        allow create: if isValidId(bookingId) &&
+          isValidId(docId) &&
+          canAccessBookingTickets(bookingId) &&
+          hasServiceItemTicketPerm('upload_service_item_tickets', true) &&
+          isValidServiceItemTicketDocument(request.resource.data, bookingId, docId) &&
+          request.resource.data.uploadedByUid == request.auth.uid &&
+          request.resource.data.status == 'ACTIVE' &&
+          exists(/databases/$(database)/documents/bookings/$(bookingId));
+
+        allow update: if isValidId(bookingId) &&
+          isValidId(docId) &&
+          canAccessBookingTickets(bookingId) &&
+          isValidServiceItemTicketDocument(request.resource.data, bookingId, docId) &&
+          request.resource.data.id == resource.data.id &&
+          request.resource.data.documentId == resource.data.documentId &&
+          request.resource.data.bookingId == resource.data.bookingId &&
+          request.resource.data.serviceItemId == resource.data.serviceItemId &&
+          request.resource.data.storagePath == resource.data.storagePath &&
+          request.resource.data.fileExtension == resource.data.fileExtension &&
+          request.resource.data.mimeType == resource.data.mimeType &&
+          request.resource.data.fileSize == resource.data.fileSize &&
+          request.resource.data.uploadedByUid == resource.data.uploadedByUid &&
+          request.resource.data.uploadedAt == resource.data.uploadedAt &&
+          request.resource.data.version == resource.data.version &&
+          request.resource.data.isInternalOnly == resource.data.isInternalOnly && (
+            // Action 1: Rename / Edit Title & Description
+            (
+              hasServiceItemTicketPerm('edit_service_item_tickets', true) &&
+              request.resource.data.status == resource.data.status &&
+              request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+                'title', 'description', 'updatedAt', 'updatedByUid', 'updatedByName'
+              ])
+            ) ||
+            // Action 2: Mark Superseded / Replaced (links replacement documentId while preserving prior version)
+            (
+              hasServiceItemTicketPerm('replace_service_item_tickets', true) &&
+              resource.data.status == 'ACTIVE' &&
+              request.resource.data.status == 'REPLACED' &&
+              ('replacedByDocumentId' in request.resource.data) &&
+              request.resource.data.replacedByDocumentId is string &&
+              request.resource.data.replacedByDocumentId.size() > 0 &&
+              request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+                'status', 'replacedByDocumentId', 'replacedAt', 'replacedByUid', 'replacedByName',
+                'replaceReason', 'updatedAt', 'updatedByUid', 'updatedByName'
+              ])
+            ) ||
+            // Action 3: Controlled Soft Delete (preserves audit trail; requires Admin or delete permission)
+            (
+              request.resource.data.status == 'DELETED' &&
+              (
+                isSuperAdmin() ||
+                (hasUserDoc(request.auth.uid) && (
+                  (isUserMasterAdminDoc(currentUserData()) && userBookingOpsPerm(currentUserData(), 'delete_service_item_tickets', true)) ||
+                  userBookingOpsPerm(currentUserData(), 'delete_service_item_tickets', false) ||
+                  (userHasPermsMap(currentUserData()) && currentUserData().permissions.get('canDeleteRecords', false) == true)
+                ))
+              ) &&
+              request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+                'status', 'deletedAt', 'deletedByUid', 'deletedByName', 'deleteReason',
+                'updatedAt', 'updatedByUid', 'updatedByName'
+              ])
+            )
+          );
+
+        allow delete: if isValidId(bookingId) && isValidId(docId) && isSuperAdmin();
+      }
+    }
+
+    function bookingFieldMatchesEmail(bookingData, fieldName) {
+      return (fieldName in bookingData) &&
+        bookingData[fieldName] is string &&
+        bookingData[fieldName].lower() == request.auth.token.email.lower();
+    }
+
+    function isAssignedToBookingForTickets(bookingId) {
+      return exists(/databases/$(database)/documents/bookings/$(bookingId)) && (
+        get(/databases/$(database)/documents/bookings/$(bookingId)).data.get('assignedTeamMemberId', '') == request.auth.uid ||
+        get(/databases/$(database)/documents/bookings/$(bookingId)).data.get('assignedStaffId', '') == request.auth.uid ||
+        (
+          'email' in request.auth.token &&
+          request.auth.token.email is string && (
+            bookingFieldMatchesEmail(get(/databases/$(database)/documents/bookings/$(bookingId)).data, 'assignedTeamMemberEmailSnapshot') ||
+            bookingFieldMatchesEmail(get(/databases/$(database)/documents/bookings/$(bookingId)).data, 'assignedStaffEmail')
+          )
+        )
+      );
+    }
+
+    function canAccessBookingTickets(bookingId) {
+      return isSuperAdmin() || (
+        canAccessCMSOperations() &&
+        hasUserDoc(request.auth.uid) &&
+        (
+          !userHasPermsMap(currentUserData()) ||
+          !('cmsOperations' in currentUserData().permissions) ||
+          !(currentUserData().permissions.cmsOperations is map) ||
+          currentUserData().permissions.cmsOperations.get('enabled', true) != false
+        ) &&
+        (
+          !userBookingOpsPerm(currentUserData(), 'assigned_bookings_only', false) ||
+          isAssignedToBookingForTickets(bookingId)
+        )
+      );
+    }
+
+    function hasServiceItemTicketPerm(permKey, defaultVal) {
+      return isSuperAdmin() || (
+        hasUserDoc(request.auth.uid) &&
+        userBookingOpsPerm(currentUserData(), permKey, defaultVal)
+      );
+    }
+
+    function isValidServiceItemTicketDocument(data, bookingId, docId) {
+      return isValidId(bookingId) &&
+        isValidId(docId) &&
+        data != null &&
+        data.keys().hasAll([
+          'id', 'documentId', 'bookingId', 'serviceItemId', 'title',
+          'originalFilename', 'storagePath', 'fileExtension', 'mimeType', 'fileSize',
+          'uploadedByUid', 'uploadedByName', 'uploadedByRole', 'uploadedAt', 'updatedAt',
+          'status', 'version', 'isInternalOnly'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'documentId', 'bookingId', 'bookingReference', 'serviceItemId',
+          'serviceItemNameSnapshot', 'quotationItemId', 'itineraryDayId',
+          'title', 'description', 'originalFilename', 'storagePath',
+          'fileExtension', 'mimeType', 'fileSize', 'checksumSha256',
+          'uploadedByUid', 'uploadedByName', 'uploadedByRole', 'uploadedAt',
+          'updatedAt', 'updatedByUid', 'updatedByName', 'status', 'version',
+          'replacedByDocumentId', 'replacesDocumentId', 'replaceReason',
+          'replacedAt', 'replacedByUid', 'replacedByName',
+          'deletedAt', 'deletedByUid', 'deletedByName', 'deleteReason',
+          'idempotencyKey', 'isInternalOnly'
+        ]) &&
+        data.id is string && data.id == docId &&
+        data.documentId is string && data.documentId == docId &&
+        data.bookingId is string && data.bookingId == bookingId &&
+        (!('bookingReference' in data) || isOptStringOrNull(data.bookingReference, 80)) &&
+        data.serviceItemId is string && data.serviceItemId.size() > 0 && data.serviceItemId.size() <= 128 &&
+        (!('serviceItemNameSnapshot' in data) || isOptStringOrNull(data.serviceItemNameSnapshot, 240)) &&
+        (!('quotationItemId' in data) || isOptStringOrNull(data.quotationItemId, 128)) &&
+        (!('itineraryDayId' in data) || isOptStringOrNull(data.itineraryDayId, 128)) &&
+        data.title is string && data.title.size() > 0 && data.title.size() <= 160 &&
+        (!('description' in data) || isOptStringOrNull(data.description, 1000)) &&
+        data.originalFilename is string && data.originalFilename.size() > 0 && data.originalFilename.size() <= 255 &&
+        data.storagePath is string && data.storagePath.size() > 0 && data.storagePath.size() <= 512 &&
+        data.storagePath.matches('^bookings/[^/]+/serviceItems/[^/]+/tickets/[^/]+/.+$') &&
+        data.fileExtension in ['jpg', 'jpeg', 'pdf', 'xlsx'] &&
+        data.mimeType in [
+          'image/jpeg',
+          'application/pdf',
+          'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+        ] &&
+        (data.fileSize is int || data.fileSize is number) &&
+        data.fileSize > 0 && data.fileSize <= 26214400 &&
+        (!('checksumSha256' in data) || isOptStringOrNull(data.checksumSha256, 128)) &&
+        data.uploadedByUid is string && data.uploadedByUid.size() > 0 && data.uploadedByUid.size() <= 128 &&
+        data.uploadedByName is string && data.uploadedByName.size() > 0 && data.uploadedByName.size() <= 160 &&
+        data.uploadedByRole is string && data.uploadedByRole.size() > 0 && data.uploadedByRole.size() <= 64 &&
+        data.uploadedAt is string && data.uploadedAt.size() > 0 && data.uploadedAt.size() <= 64 &&
+        data.updatedAt is string && data.updatedAt.size() > 0 && data.updatedAt.size() <= 64 &&
+        (!('updatedByUid' in data) || isOptStringOrNull(data.updatedByUid, 128)) &&
+        (!('updatedByName' in data) || isOptStringOrNull(data.updatedByName, 160)) &&
+        data.status in ['ACTIVE', 'REPLACED', 'DELETED'] &&
+        (data.version is int || data.version is number) && data.version >= 1 && data.version <= 1000 &&
+        (!('replacedByDocumentId' in data) || isOptStringOrNull(data.replacedByDocumentId, 128)) &&
+        (!('replacesDocumentId' in data) || isOptStringOrNull(data.replacesDocumentId, 128)) &&
+        (!('replaceReason' in data) || isOptStringOrNull(data.replaceReason, 400)) &&
+        (!('replacedAt' in data) || isOptStringOrNull(data.replacedAt, 64)) &&
+        (!('replacedByUid' in data) || isOptStringOrNull(data.replacedByUid, 128)) &&
+        (!('replacedByName' in data) || isOptStringOrNull(data.replacedByName, 160)) &&
+        (!('deletedAt' in data) || isOptStringOrNull(data.deletedAt, 64)) &&
+        (!('deletedByUid' in data) || isOptStringOrNull(data.deletedByUid, 128)) &&
+        (!('deletedByName' in data) || isOptStringOrNull(data.deletedByName, 160)) &&
+        (!('deleteReason' in data) || isOptStringOrNull(data.deleteReason, 400)) &&
+        (!('idempotencyKey' in data) || isOptStringOrNull(data.idempotencyKey, 256)) &&
+        data.isInternalOnly == true;
     }
 
     // =========================================================================

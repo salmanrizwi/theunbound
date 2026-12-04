@@ -8,7 +8,107 @@ service firebase.storage {
   match /b/{bucket}/o {
 
     function isAuthenticated() {
-      return request.auth != null;
+      return request.auth != null && request.auth.uid != null;
+    }
+
+    function isValidPathId(id) {
+      return id is string && id.size() > 0 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_-]+$');
+    }
+
+    function isValidTicketFilename(fileName) {
+      return fileName is string
+        && fileName.size() > 0
+        && fileName.size() <= 160
+        && fileName.lower().matches('^[^/\\\\]+\\.(jpg|jpeg|pdf|xlsx)$');
+    }
+
+    function isValidServiceItemTicketMime() {
+      return request.resource.contentType in [
+        'image/jpeg',
+        'application/pdf',
+        'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+      ];
+    }
+
+    function isExplicitExternalRole() {
+      return (
+        ('role' in request.auth.token && request.auth.token.role in ['B2B_AGENT', 'AGENT', 'BUYER', 'VIEWER', 'PUBLIC'])
+        || ('userType' in request.auth.token && request.auth.token.userType in ['B2B_AGENT', 'AGENT', 'BUYER', 'VIEWER', 'PUBLIC'])
+      );
+    }
+
+    function isAccountSuspendedOrRevoked() {
+      return (
+        ('approvalStatus' in request.auth.token && request.auth.token.approvalStatus != 'APPROVED')
+        || ('ticketAccessRevoked' in request.auth.token && request.auth.token.ticketAccessRevoked == true)
+      );
+    }
+
+    function isBootstrapSuperAdminEmail() {
+      return 'email' in request.auth.token
+        && request.auth.token.email is string
+        && request.auth.token.email.lower() in [
+          'business@theunbound.in',
+          'admin@theunbound.com',
+          'marcus@theunbound.in'
+        ];
+    }
+
+    function isBookingAllowedByClaims(bookingId) {
+      return (
+        !('restrictedToAssignedBookings' in request.auth.token && request.auth.token.restrictedToAssignedBookings == true)
+        || (
+          'allowedBookingIds' in request.auth.token
+          && request.auth.token.allowedBookingIds is list
+          && bookingId in request.auth.token.allowedBookingIds
+        )
+      ) && (
+        !('allowedBookingIds' in request.auth.token
+          && request.auth.token.allowedBookingIds is list
+          && request.auth.token.allowedBookingIds.size() > 0)
+        || bookingId in request.auth.token.allowedBookingIds
+      );
+    }
+
+    function isAuthorizedAdminStaff(bookingId) {
+      return isAuthenticated()
+        && !isExplicitExternalRole()
+        && !isAccountSuspendedOrRevoked()
+        && (
+          isBootstrapSuperAdminEmail()
+          || ('role' in request.auth.token && request.auth.token.role == 'SUPER_ADMIN')
+          || (
+            'role' in request.auth.token
+            && request.auth.token.role == 'ADMIN'
+            && isBookingAllowedByClaims(bookingId)
+          )
+        );
+    }
+
+    function isAuthorizedInternalTicketStaff(bookingId) {
+      return isAuthenticated()
+        && !isExplicitExternalRole()
+        && !isAccountSuspendedOrRevoked()
+        && (
+          isAuthorizedAdminStaff(bookingId)
+          || (
+            'role' in request.auth.token
+            && request.auth.token.role in ['TEAM_MEMBER', 'DMC_STAFF', 'OPERATIONS', 'MANAGEMENT']
+            && isBookingAllowedByClaims(bookingId)
+          )
+          || (
+            'isInternalStaff' in request.auth.token
+            && request.auth.token.isInternalStaff == true
+            && isBookingAllowedByClaims(bookingId)
+          )
+          || (
+            'email' in request.auth.token
+            && request.auth.token.email is string
+            && request.auth.token.email_verified == true
+            && request.auth.token.email.lower().matches('^[^@]+@theunbound\\.(in|com)$')
+            && isBookingAllowedByClaims(bookingId)
+          )
+        );
     }
 
     function isValidPassengerDocMime() {
@@ -78,6 +178,64 @@ service firebase.storage {
         && request.resource.metadata.orderId == orderId;
 
       allow delete: if false; // Versioned Supplier Booking Order artifacts are immutable
+    }
+
+    // Internal Service Item Tickets & Attachments (JPG/JPEG, PDF, XLSX):
+    // Path: bookings/{bookingId}/serviceItems/{serviceItemId}/tickets/{docId}/{fileName}
+    // Note: Firebase Storage Rules v2 cannot execute firestore.get() against a named Firestore
+    // database (`ai-studio-theunbounddmctra-384adde8-26cf-49a7-8158-336473069762`).
+    // Therefore, Storage Rules enforce least-privilege Firebase Auth claims + verified internal
+    // staff checks while the Express pre-flight API and Firestore Security Rules authoritatively
+    // enforce named-DB `users/{uid}` RBAC and booking-assignment scope.
+    // B2B Agents, Buyers, and unauthenticated callers are strictly denied.
+    match /bookings/{bookingId}/serviceItems/{serviceItemId}/tickets/{docId}/{fileName} {
+      allow read: if isAuthorizedInternalTicketStaff(bookingId)
+        && isValidPathId(bookingId)
+        && isValidPathId(serviceItemId)
+        && isValidPathId(docId)
+        && resource != null
+        && resource.metadata != null
+        && resource.metadata.bookingId == bookingId
+        && resource.metadata.serviceItemId == serviceItemId
+        && resource.metadata.documentId == docId;
+
+      // Create-only immutable versioned uploads (replacements always write a new docId).
+      // Does NOT require Firestore metadata to exist before upload completes.
+      allow create: if isAuthorizedInternalTicketStaff(bookingId)
+        && isValidPathId(bookingId)
+        && isValidPathId(serviceItemId)
+        && isValidPathId(docId)
+        && isValidTicketFilename(fileName)
+        && request.resource != null
+        && request.resource.size > 0
+        && request.resource.size <= 25 * 1024 * 1024
+        && isValidServiceItemTicketMime()
+        && request.resource.metadata != null
+        && request.resource.metadata.bookingId == bookingId
+        && request.resource.metadata.serviceItemId == serviceItemId
+        && request.resource.metadata.documentId == docId
+        && request.resource.metadata.uploadedByUid == request.auth.uid;
+
+      // Disallow in-place overwrite so previous ticket versions remain immutable
+      allow update: if false;
+
+      // Delete restricted to authorised Admins or the original internal uploader cleaning up
+      // an unlinked pending-metadata upload, always bound to matching booking/serviceItem/doc metadata.
+      allow delete: if isValidPathId(bookingId)
+        && isValidPathId(serviceItemId)
+        && isValidPathId(docId)
+        && resource != null
+        && resource.metadata != null
+        && resource.metadata.bookingId == bookingId
+        && resource.metadata.serviceItemId == serviceItemId
+        && resource.metadata.documentId == docId
+        && (
+          isAuthorizedAdminStaff(bookingId)
+          || (
+            isAuthorizedInternalTicketStaff(bookingId)
+            && resource.metadata.uploadedByUid == request.auth.uid
+          )
+        );
     }
 
     // Default deny for all other storage paths

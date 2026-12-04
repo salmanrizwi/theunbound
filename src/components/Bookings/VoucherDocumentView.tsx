@@ -32,7 +32,7 @@ import {
   resolveAuthoritativeDayNarrative,
   resolveVoucherActivityDisplayContent,
   sanitizeVerifiedGoogleMapsUrl,
-  sortBookingItemsChronologically
+  sortBookingItemsByItineraryOrder
 } from '../../services/bookingOperationsSyncService';
 
 const MIN_ZOOM = 60;
@@ -126,44 +126,68 @@ export const VoucherDocumentView: React.FC<VoucherDocumentViewProps> = ({
   }, [propBooking, voucher.bookingId, db]);
 
   const effectiveOutdated = isOutdated || Boolean(voucher.isOutdated);
+  const isFrozenHistoricalVoucher = Boolean(
+    effectiveOutdated || voucher.status === 'OUTDATED' || voucher.status === 'CANCELLED'
+  );
+
+  // For historical/outdated vouchers, isolate hydration to the frozen voucher snapshots
+  // so subsequent booking reorders or day-moves NEVER alter previously issued vouchers.
+  const effectiveBooking = useMemo<Booking | null>(() => {
+    if (!isFrozenHistoricalVoucher) return resolvedBooking;
+    const frozenItems = Array.isArray(voucher.serviceItemsSnapshot) && voucher.serviceItemsSnapshot.length > 0
+      ? (voucher.serviceItemsSnapshot as BookingItem[])
+      : resolvedBooking?.items || [];
+    const frozenDays = Array.isArray(voucher.itineraryDaysSnapshot) && voucher.itineraryDaysSnapshot.length > 0
+      ? voucher.itineraryDaysSnapshot
+      : resolvedBooking?.itineraryDays;
+    if (!resolvedBooking) return null;
+    return {
+      ...resolvedBooking,
+      items: frozenItems,
+      itineraryDays: frozenDays
+    };
+  }, [isFrozenHistoricalVoucher, resolvedBooking, voucher.serviceItemsSnapshot, voucher.itineraryDaysSnapshot]);
 
   // Hydrate authoritative services for Complete Voucher, Grouped Activity Voucher, or Single Activity Voucher
   const { confirmedItems, pendingItems, singleHydratedItem, groupedActivityItems } = useMemo(() => {
+    const hasSnapshotItems = Array.isArray(voucher.serviceItemsSnapshot) && voucher.serviceItemsSnapshot.length > 0;
+
     if (voucher.isCompleteBookingVoucher) {
       const rawList: BookingItem[] =
-        resolvedBooking?.items && resolvedBooking.items.length > 0
+        isFrozenHistoricalVoucher && hasSnapshotItems
+          ? ((voucher.serviceItemsSnapshot || []) as BookingItem[])
+          : resolvedBooking?.items && resolvedBooking.items.length > 0
           ? resolvedBooking.items
           : ((voucher.serviceItemsSnapshot || []) as BookingItem[]);
       const hydrated = rawList
         .filter(it => !it.isCancelled && it.operationalStatus !== 'Cancelled')
-        .map(it => hydrateBookingServiceItem(it, resolvedBooking));
+        .map(it => hydrateBookingServiceItem(it, effectiveBooking));
       return {
-        confirmedItems: sortBookingItemsChronologically(hydrated.filter(it => it.isConfirmedForVoucher)),
-        pendingItems: sortBookingItemsChronologically(hydrated.filter(it => !it.isConfirmedForVoucher)),
+        confirmedItems: sortBookingItemsByItineraryOrder(
+          hydrated.filter(it => it.isConfirmedForVoucher),
+          effectiveBooking,
+          voucher.itineraryDaysSnapshot
+        ),
+        pendingItems: sortBookingItemsByItineraryOrder(
+          hydrated.filter(it => !it.isConfirmedForVoucher),
+          effectiveBooking,
+          voucher.itineraryDaysSnapshot
+        ),
         singleHydratedItem: null as HydratedBookingServiceItem | null,
         groupedActivityItems: [] as HydratedBookingServiceItem[]
       };
     }
 
-    const rawItem = voucher.serviceItemId
-      ? resolvedBooking?.items?.find(it => it.id === voucher.serviceItemId)
-      : undefined;
-    if (rawItem) {
-      const h = hydrateBookingServiceItem(rawItem, resolvedBooking);
-      return {
-        confirmedItems: [h],
-        pendingItems: [] as HydratedBookingServiceItem[],
-        singleHydratedItem: h,
-        groupedActivityItems: [] as HydratedBookingServiceItem[]
-      };
-    }
-
     if (Array.isArray(voucher.serviceItemsSnapshot) && voucher.serviceItemsSnapshot.length > 1) {
-      const hydratedGroup = sortBookingItemsChronologically(
+      const hydratedGroup = sortBookingItemsByItineraryOrder(
         voucher.serviceItemsSnapshot.map((snap: any) => {
-          const matched = resolvedBooking?.items?.find(it => it.id === (snap.itemId || snap.id));
-          return hydrateBookingServiceItem(matched || (snap as BookingItem), resolvedBooking);
-        })
+          const matched = !isFrozenHistoricalVoucher
+            ? resolvedBooking?.items?.find(it => it.id === (snap.itemId || snap.id))
+            : undefined;
+          return hydrateBookingServiceItem(matched || (snap as BookingItem), effectiveBooking);
+        }),
+        effectiveBooking,
+        voucher.itineraryDaysSnapshot
       );
       return {
         confirmedItems: hydratedGroup,
@@ -173,53 +197,97 @@ export const VoucherDocumentView: React.FC<VoucherDocumentViewProps> = ({
       };
     }
 
+    if (isFrozenHistoricalVoucher && hasSnapshotItems) {
+      const snapItem = voucher.serviceItemsSnapshot![0] as BookingItem;
+      const h = hydrateBookingServiceItem(
+        {
+          ...snapItem,
+          itineraryDayId: snapItem.itineraryDayId ?? voucher.itineraryDayId,
+          dayId: snapItem.dayId ?? voucher.dayId,
+          dayNumber: snapItem.dayNumber ?? voucher.dayNumber,
+          dayTheme: snapItem.dayTheme ?? voucher.dayTheme
+        },
+        effectiveBooking
+      );
+      return {
+        confirmedItems: [h],
+        pendingItems: [] as HydratedBookingServiceItem[],
+        singleHydratedItem: h,
+        groupedActivityItems: [] as HydratedBookingServiceItem[]
+      };
+    }
+
+    const rawItem = voucher.serviceItemId
+      ? resolvedBooking?.items?.find(it => it.id === voucher.serviceItemId)
+      : undefined;
+    if (rawItem) {
+      const frozenItemOverride: BookingItem = isFrozenHistoricalVoucher
+        ? {
+            ...rawItem,
+            itineraryDayId: voucher.itineraryDayId ?? rawItem.itineraryDayId,
+            dayId: voucher.dayId ?? rawItem.dayId,
+            dayNumber: voucher.dayNumber ?? rawItem.dayNumber,
+            daySequence: voucher.dayNumber ?? rawItem.daySequence,
+            dayTheme: voucher.dayTheme ?? rawItem.dayTheme,
+            serviceDate: voucher.serviceDate ?? rawItem.serviceDate
+          }
+        : rawItem;
+      const h = hydrateBookingServiceItem(frozenItemOverride, effectiveBooking);
+      return {
+        confirmedItems: [h],
+        pendingItems: [] as HydratedBookingServiceItem[],
+        singleHydratedItem: h,
+        groupedActivityItems: [] as HydratedBookingServiceItem[]
+      };
+    }
+
     return {
       confirmedItems: [] as HydratedBookingServiceItem[],
       pendingItems: [] as HydratedBookingServiceItem[],
       singleHydratedItem: null as HydratedBookingServiceItem | null,
       groupedActivityItems: [] as HydratedBookingServiceItem[]
     };
-  }, [voucher, resolvedBooking]);
+  }, [voucher, resolvedBooking, effectiveBooking, isFrozenHistoricalVoucher]);
 
   const dayGroups = useMemo(() => {
     if (!voucher.isCompleteBookingVoucher) return [];
     return groupBookingItemsByDay(
       confirmedItems,
-      resolvedBooking?.travelStartDate,
-      resolvedBooking,
+      effectiveBooking?.travelStartDate,
+      effectiveBooking,
       voucher.itineraryDaysSnapshot
     );
-  }, [voucher.isCompleteBookingVoucher, voucher.itineraryDaysSnapshot, confirmedItems, resolvedBooking]);
+  }, [voucher.isCompleteBookingVoucher, voucher.itineraryDaysSnapshot, confirmedItems, effectiveBooking]);
 
   const pendingDayGroups = useMemo(() => {
     if (!voucher.isCompleteBookingVoucher || pendingItems.length === 0) return [];
     return groupBookingItemsByDay(
       pendingItems,
-      resolvedBooking?.travelStartDate,
-      resolvedBooking,
+      effectiveBooking?.travelStartDate,
+      effectiveBooking,
       voucher.itineraryDaysSnapshot
     );
-  }, [voucher.isCompleteBookingVoucher, voucher.itineraryDaysSnapshot, pendingItems, resolvedBooking]);
+  }, [voucher.isCompleteBookingVoucher, voucher.itineraryDaysSnapshot, pendingItems, effectiveBooking]);
 
   const groupedActivityDayGroups = useMemo(() => {
     if (voucher.isCompleteBookingVoucher || groupedActivityItems.length === 0) return [];
     return groupBookingItemsByDay(
       groupedActivityItems,
-      resolvedBooking?.travelStartDate,
-      resolvedBooking,
+      effectiveBooking?.travelStartDate,
+      effectiveBooking,
       voucher.itineraryDaysSnapshot
     );
-  }, [voucher.isCompleteBookingVoucher, voucher.itineraryDaysSnapshot, groupedActivityItems, resolvedBooking]);
+  }, [voucher.isCompleteBookingVoucher, voucher.itineraryDaysSnapshot, groupedActivityItems, effectiveBooking]);
 
   const singleActivityDayGroups = useMemo(() => {
     if (voucher.isCompleteBookingVoucher || !singleHydratedItem) return [];
     return groupBookingItemsByDay(
       [singleHydratedItem],
-      resolvedBooking?.travelStartDate,
-      resolvedBooking,
+      effectiveBooking?.travelStartDate,
+      effectiveBooking,
       voucher.itineraryDaysSnapshot
     );
-  }, [voucher.isCompleteBookingVoucher, voucher.itineraryDaysSnapshot, singleHydratedItem, resolvedBooking]);
+  }, [voucher.isCompleteBookingVoucher, voucher.itineraryDaysSnapshot, singleHydratedItem, effectiveBooking]);
 
   const fallbackActivityContent = useMemo(
     () => resolveVoucherActivityDisplayContent(null, voucher),
@@ -236,11 +304,11 @@ export const VoucherDocumentView: React.FC<VoucherDocumentViewProps> = ({
         fallbackDestination: voucher.destination,
         fallbackHub: voucher.hub || voucher.city,
         fallbackTheme: voucher.dayTheme,
-        booking: resolvedBooking,
+        booking: effectiveBooking,
         itineraryDaysSnapshot: voucher.itineraryDaysSnapshot,
         legacyFallbackTexts: [voucher.dayNarrativeOverview]
       }),
-    [resolvedBooking, voucher]
+    [effectiveBooking, voucher]
   );
 
   // Measure unscaled sheet height cleanly only when zoom != 100% so scaled container height matches content exactly

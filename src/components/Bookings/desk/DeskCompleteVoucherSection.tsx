@@ -5,7 +5,7 @@ import { isInternalStaff } from '../../../services/permissionEngine';
 import { VoucherPreviewModal } from '../VoucherDocumentView';
 import {
   hydrateBookingServiceItem,
-  sortBookingItemsChronologically,
+  sortBookingItemsByItineraryOrder,
   validateCompleteVoucherReadiness
 } from '../../../services/bookingOperationsSyncService';
 import { 
@@ -78,8 +78,8 @@ export const DeskCompleteVoucherSection: React.FC<DeskCompleteVoucherSectionProp
   );
 
   const items = useMemo(
-    () => sortBookingItemsChronologically(hydratedItems.filter(it => !it.isCancelled)),
-    [hydratedItems]
+    () => sortBookingItemsByItineraryOrder(hydratedItems.filter(it => !it.isCancelled), booking),
+    [hydratedItems, booking]
   );
   const confirmedItems = readiness.confirmedItems;
   const pendingItems = readiness.pendingItems;
@@ -443,7 +443,7 @@ TheUnbound Operations Team`
           <div className="space-y-3">
             <h4 className="text-xs font-black text-slate-900 uppercase tracking-wider flex items-center justify-between">
               <span>Chronological Booking Services ({confirmedItems.length} Confirmed{pendingItems.length > 0 ? ` • ${pendingItems.length} Pending` : ''})</span>
-              <span className="text-[11px] font-normal text-slate-400">Sorted strictly by actual service date &amp; time</span>
+              <span className="text-[11px] font-normal text-slate-400">Ordered by saved itinerary day &amp; service sequence</span>
             </h4>
 
             <div className="border border-slate-200 rounded-2xl overflow-hidden divide-y divide-slate-100">

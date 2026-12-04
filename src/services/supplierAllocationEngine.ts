@@ -247,6 +247,7 @@ export interface DayWiseSequenceableItem {
   daySequence?: number;
   dayNumber?: number;
   dayItemSequence?: number;
+  itemSequence?: number;
   quotationSequence?: number;
   itineraryDayId?: string;
   dayId?: string;
@@ -258,6 +259,23 @@ export interface DayWiseSequenceableItem {
   destinationName?: string;
   dayTheme?: string;
   sequenceReviewRequired?: boolean;
+}
+
+/**
+ * Extracts the authoritative 1-based within-day sequence from a service/order item.
+ * Reads dedicated `itemSequence` first (synchronized with `dayItemSequence`).
+ */
+export function resolveAuthoritativeItemSequence(
+  item: DayWiseSequenceableItem | null | undefined
+): number | null {
+  if (!item) return null;
+  if (typeof item.itemSequence === 'number' && Number.isFinite(item.itemSequence) && item.itemSequence >= 1) {
+    return Math.floor(item.itemSequence);
+  }
+  if (typeof item.dayItemSequence === 'number' && Number.isFinite(item.dayItemSequence) && item.dayItemSequence >= 1) {
+    return Math.floor(item.dayItemSequence);
+  }
+  return null;
 }
 
 /**
@@ -285,9 +303,9 @@ export function resolveAuthoritativeDayOrder(item: DayWiseSequenceableItem | nul
 
 /**
  * Deterministically orders Service Items / Order Items strictly by their authoritative
- * original quotation itinerary structure:
+ * itinerary arrangement:
  *   1. Itinerary day sequence (`daySequence` / `dayNumber`: Day 1 → Day 2 → Day 3 ...; unassigned last)
- *   2. Within each day, original quotation item sequence (`dayItemSequence` → `quotationSequence`)
+ *   2. Within each day, saved item sequence (`itemSequence` / `dayItemSequence` → `quotationSequence`)
  *   3. Original global `quotationSequence`
  *   4. Original relative array index (stable tie-breaker)
  * Never sorts alphabetically, by product category, by supplier, by creation timestamp, by ID, or by click order.
@@ -301,21 +319,19 @@ export function sortItemsByQuotationSequence<T extends DayWiseSequenceableItem>(
       const dayB = resolveAuthoritativeDayOrder(b.item) ?? Number.MAX_SAFE_INTEGER;
       if (dayA !== dayB) return dayA - dayB;
 
+      const explicitWithinA = resolveAuthoritativeItemSequence(a.item);
+      const explicitWithinB = resolveAuthoritativeItemSequence(b.item);
       const withinA =
-        typeof a.item.dayItemSequence === 'number' &&
-        Number.isFinite(a.item.dayItemSequence) &&
-        a.item.dayItemSequence >= 1
-          ? a.item.dayItemSequence
+        explicitWithinA !== null
+          ? explicitWithinA
           : typeof a.item.quotationSequence === 'number' &&
               Number.isFinite(a.item.quotationSequence) &&
               a.item.quotationSequence >= 1
             ? a.item.quotationSequence
             : Number.MAX_SAFE_INTEGER;
       const withinB =
-        typeof b.item.dayItemSequence === 'number' &&
-        Number.isFinite(b.item.dayItemSequence) &&
-        b.item.dayItemSequence >= 1
-          ? b.item.dayItemSequence
+        explicitWithinB !== null
+          ? explicitWithinB
           : typeof b.item.quotationSequence === 'number' &&
               Number.isFinite(b.item.quotationSequence) &&
               b.item.quotationSequence >= 1
@@ -358,7 +374,7 @@ export interface ItineraryDayGroup<T> {
 
 /**
  * Groups Service Items / Order Items strictly by itinerary day (`DAY 1`, `DAY 2`, `DAY 3`, ...)
- * while preserving exact within-day quotation sequence.
+ * matching authoritative `itineraryDayId` first and preserving exact within-day `itemSequence` / `dayItemSequence`.
  * Repeated destinations/hubs across different days ALWAYS stay in their own separate day sections.
  * Items lacking reliable day association are placed in an explicit bottom review section — never guessed into Day 1.
  */
@@ -366,8 +382,7 @@ export function groupItemsByItineraryDay<T extends DayWiseSequenceableItem>(
   items: T[],
   itineraryDays?: ItineraryDayMetadata[]
 ): ItineraryDayGroup<T>[] {
-  const ordered = sortItemsByQuotationSequence(items);
-  if (ordered.length === 0) return [];
+  if (!Array.isArray(items) || items.length === 0) return [];
 
   const metaByOrder = new Map<number, ItineraryDayMetadata>();
   const metaById = new Map<string, ItineraryDayMetadata>();
@@ -381,40 +396,45 @@ export function groupItemsByItineraryDay<T extends DayWiseSequenceableItem>(
       if (!metaByOrder.has(seq)) metaByOrder.set(seq, d);
       if (d.itineraryDayId) metaById.set(d.itineraryDayId, d);
       if (d.dayId) metaById.set(d.dayId, d);
+      if (d.id) metaById.set(d.id, d);
     });
   }
 
+  const ordered = sortItemsByQuotationSequence(items);
   const groups: ItineraryDayGroup<T>[] = [];
   const groupIndexByKey = new Map<string, number>();
 
   for (const item of ordered) {
-    const dayOrder = resolveAuthoritativeDayOrder(item);
-    const isUnassigned = dayOrder === null;
-    const groupKey = isUnassigned ? 'unassigned' : `day-${dayOrder}`;
+    const rawDayId = (item.itineraryDayId || item.dayId || '').trim();
+    const matchedMetaById = rawDayId ? metaById.get(rawDayId) : undefined;
+    const dayOrder = matchedMetaById
+      ? (matchedMetaById.daySequence ?? matchedMetaById.dayNumber ?? resolveAuthoritativeDayOrder(item))
+      : resolveAuthoritativeDayOrder(item);
+    const isUnassigned = !matchedMetaById && dayOrder === null;
+    const canonicalMeta = !isUnassigned
+      ? matchedMetaById || (dayOrder !== null ? metaByOrder.get(dayOrder) : undefined)
+      : undefined;
+    const resolvedDayNum = !isUnassigned ? (canonicalMeta?.dayNumber ?? item.dayNumber ?? dayOrder ?? undefined) : undefined;
+    const resolvedDaySeq = !isUnassigned ? (canonicalMeta?.daySequence ?? item.daySequence ?? dayOrder ?? resolvedDayNum) : undefined;
+    const resolvedDayId = !isUnassigned
+      ? (canonicalMeta?.itineraryDayId || canonicalMeta?.dayId || canonicalMeta?.id || rawDayId || (resolvedDayNum !== undefined ? `day-${resolvedDayNum}` : undefined))
+      : undefined;
+    const groupKey = isUnassigned
+      ? 'unassigned'
+      : (resolvedDayId || `day-${resolvedDaySeq ?? resolvedDayNum}`);
 
     let groupIdx = groupIndexByKey.get(groupKey);
     if (groupIdx === undefined) {
-      const meta = !isUnassigned
-        ? (item.itineraryDayId ? metaById.get(item.itineraryDayId) : undefined) ||
-          (item.dayId ? metaById.get(item.dayId) : undefined) ||
-          metaByOrder.get(dayOrder)
-        : undefined;
-      const resolvedDayNum = !isUnassigned ? (meta?.dayNumber ?? item.dayNumber ?? dayOrder) : undefined;
-      const resolvedDaySeq = !isUnassigned ? (meta?.daySequence ?? item.daySequence ?? dayOrder) : undefined;
-      const resolvedDayId = !isUnassigned
-        ? (meta?.itineraryDayId || meta?.dayId || item.itineraryDayId || item.dayId || `day-${resolvedDayNum}`)
-        : undefined;
-
       const group: ItineraryDayGroup<T> = {
         groupKey,
         dayNumber: resolvedDayNum,
         daySequence: resolvedDaySeq,
         itineraryDayId: resolvedDayId,
-        label: isUnassigned ? 'UNASSIGNED / DAY MAPPING REVIEW REQUIRED' : `DAY ${resolvedDayNum}`,
-        date: meta?.date || item.serviceDate || item.travelDate,
-        hubName: meta?.hubName || item.hub || item.city,
-        destinationName: meta?.destinationName || item.destination || item.destinationName,
-        theme: meta?.theme || item.dayTheme,
+        label: isUnassigned ? 'UNASSIGNED / DAY MAPPING REVIEW REQUIRED' : `DAY ${resolvedDayNum ?? resolvedDaySeq}`,
+        date: canonicalMeta?.date || item.serviceDate || item.travelDate,
+        hubName: canonicalMeta?.hubName || item.hub || item.city,
+        destinationName: canonicalMeta?.destinationName || item.destination || item.destinationName,
+        theme: canonicalMeta?.theme || item.dayTheme,
         isUnassigned,
         items: []
       };
@@ -438,6 +458,20 @@ export function groupItemsByItineraryDay<T extends DayWiseSequenceableItem>(
       targetGroup.theme = item.dayTheme;
     }
   }
+
+  // Sort day groups deterministically by daySequence / dayNumber (unassigned always last),
+  // and within each group enforce exact saved itemSequence / dayItemSequence order.
+  groups.sort((a, b) => {
+    if (a.isUnassigned !== b.isUnassigned) return a.isUnassigned ? 1 : -1;
+    const seqA = a.daySequence ?? a.dayNumber ?? Number.MAX_SAFE_INTEGER;
+    const seqB = b.daySequence ?? b.dayNumber ?? Number.MAX_SAFE_INTEGER;
+    if (seqA !== seqB) return seqA - seqB;
+    return a.groupKey.localeCompare(b.groupKey);
+  });
+
+  groups.forEach(group => {
+    group.items = sortItemsByQuotationSequence(group.items);
+  });
 
   return groups;
 }
