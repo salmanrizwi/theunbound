@@ -229,6 +229,31 @@ service cloud.firestore {
         (!('isDeleted' in data) || data.isDeleted is bool);
     }
 
+    function isValidLeadSavedView(data, viewId) {
+      return isValidId(viewId) &&
+        data.keys().hasAll(['id', 'name', 'visibility', 'ownerUid', 'viewMode', 'filters', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly([
+          'id', 'name', 'description', 'visibility', 'ownerUid', 'ownerName', 'ownerEmail',
+          'viewMode', 'filters', 'sortBy', 'sortDir', 'visibleColumns', 'isDefault',
+          'createdAt', 'updatedAt'
+        ]) &&
+        data.id is string && data.id == viewId &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 80 &&
+        (!('description' in data) || isOptStringOrNull(data.description, 240)) &&
+        data.visibility in ['PERSONAL', 'SHARED'] &&
+        data.ownerUid is string && data.ownerUid.size() >= 1 && data.ownerUid.size() <= 128 &&
+        (!('ownerName' in data) || isOptStringOrNull(data.ownerName, 160)) &&
+        (!('ownerEmail' in data) || isOptStringOrNull(data.ownerEmail, 160)) &&
+        data.viewMode in ['list', 'kanban', 'cards'] &&
+        data.filters is map &&
+        (!('sortBy' in data) || isOptStringOrNull(data.sortBy, 64)) &&
+        (!('sortDir' in data) || data.sortDir in ['asc', 'desc']) &&
+        (!('visibleColumns' in data) || (data.visibleColumns is list && data.visibleColumns.size() <= 20)) &&
+        (!('isDefault' in data) || data.isDefault is bool) &&
+        data.createdAt is string && data.createdAt.size() <= 64 &&
+        data.updatedAt is string && data.updatedAt.size() <= 64;
+    }
+
     // Active authorized business user check (Direct Buyers are forbidden from active operations)
     function isNotBuyer() {
       return !hasUserDoc(request.auth.uid) || isUserNotBuyerDoc(currentUserData());
@@ -1309,6 +1334,40 @@ service cloud.firestore {
       // Internal operations can configure stages; authenticated internal users can read
       allow read: if isAuthenticated();
       allow write: if canAccessCMSOperations();
+    }
+
+    match /lead_saved_views/{viewId} {
+      // Personal views are readable only by their owner (or Master Admin); Shared views are readable by any authorized internal staff
+      allow get, list: if isInternalUser() && isApprovedUser() && (
+        resource.data.visibility == 'SHARED' ||
+        resource.data.ownerUid == request.auth.uid ||
+        isMasterAdmin()
+      );
+
+      // Personal views can be created by any approved internal staff for themselves; Shared views only by Master Admin
+      allow create: if isInternalUser() && isApprovedUser() &&
+        isValidLeadSavedView(request.resource.data, viewId) &&
+        request.resource.data.ownerUid == request.auth.uid && (
+          request.resource.data.visibility == 'PERSONAL' ||
+          isMasterAdmin()
+        );
+
+      // Personal views editable by owner or Master Admin; Shared views editable strictly by Master Admin; immutable ownerUid & createdAt
+      allow update: if isInternalUser() && isApprovedUser() &&
+        isValidLeadSavedView(request.resource.data, viewId) &&
+        request.resource.data.ownerUid == resource.data.ownerUid &&
+        request.resource.data.createdAt == resource.data.createdAt && (
+          (resource.data.visibility == 'PERSONAL' &&
+           request.resource.data.visibility == 'PERSONAL' &&
+           (resource.data.ownerUid == request.auth.uid || isMasterAdmin())) ||
+          isMasterAdmin()
+        );
+
+      // Personal views deletable by owner or Master Admin; Shared views deletable strictly by Master Admin
+      allow delete: if isInternalUser() && isApprovedUser() && (
+        (resource.data.visibility == 'PERSONAL' && resource.data.ownerUid == request.auth.uid) ||
+        isMasterAdmin()
+      );
     }
 
     // =========================================================================

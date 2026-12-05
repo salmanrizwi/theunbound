@@ -49,7 +49,9 @@ import {
   HomepageConfig,
   HomepageFAQItem,
   TravelLead,
+  ApprovedLeadStatusId,
   LeadStatus,
+  LeadStatusChangeSource,
   LeadPriority,
   LeadSource,
   LeadProductItem,
@@ -226,14 +228,20 @@ import {
 } from './configuratorCore';
 import { canonicalImageService } from './imageService';
 import {
+  APPROVED_LEAD_STATUSES,
   DEFAULT_LEAD_STAGES,
   CUSTOMER_PROGRESS_STAGES,
+  LEAD_STATUS_CONFIG_MAP,
   calculateTransparentLeadScore,
   calculateBookingProfitability,
   generateOperationsCalendarEvents,
   normalizeLeadStatus,
+  parseApprovedLeadStatusOrNull,
+  resolveAuthoritativeLeadStatus,
   getLeadStatusLabel,
-  formatLeadStageDisplayName
+  formatLeadStageDisplayName,
+  buildLeadStatusHistoryEntry,
+  migrateLeadRecordStatus
 } from './crmOperationsEngine';
 import {
   DEFAULT_GLOBAL_SEO_DEFAULTS,
@@ -404,7 +412,9 @@ import {
   canUploadPassengerDocuments,
   toB2BAgentBookingDTO,
   canUserViewInternalCostBreakdown,
-  canUserAccessCMSModule
+  canUserAccessCMSModule,
+  canUserAccessLeadRecord,
+  canUserTransitionLeadStatus
 } from './permissionEngine';
 import { 
   sanitizeQuoteForAgent, 
@@ -5941,7 +5951,7 @@ export class AppDatabase {
       }
 
       case 'Lead': {
-        this.updateLeadStatus(recordId, 'LOST', user);
+        this.updateLeadStatus(recordId, 'CANCELLED', user, 'Archived lead', 'SYSTEM');
         break;
       }
 
@@ -9893,6 +9903,7 @@ export class AppDatabase {
     if (!user) return [];
     const ver = masterDataCache.getVersion('saved_quotes');
     const canViewInternal =
+      user.role === 'SUPER_ADMIN' ||
       user.role === 'ADMIN' ||
       ((user.role === 'TEAM_MEMBER' || user.role === 'DMC_STAFF') && canUserViewInternalCostBreakdown(user));
     const userEmail = user.email ? user.email.toLowerCase().trim() : '';
@@ -9905,8 +9916,8 @@ export class AppDatabase {
     const all = this.getAllSavedQuotes();
     let result: Quotation[];
 
-    // 1. Admin & Internal Staff with authorized pricing visibility
-    if (user.role === 'ADMIN') {
+    // 1. Super Admin, Admin & Internal Staff with authorized pricing visibility
+    if (user.role === 'SUPER_ADMIN' || user.role === 'ADMIN') {
       result = all;
     } else if (user.role === 'TEAM_MEMBER' || user.role === 'DMC_STAFF') {
       result = canViewInternal ? all : all.map(q => sanitizeQuoteForAgent(q));
@@ -9945,8 +9956,8 @@ export class AppDatabase {
     if (!found) return null;
     if (!user) return null;
 
-    // 1. Admin & Internal Staff
-    if (user.role === 'ADMIN') {
+    // 1. Super Admin, Admin & Internal Staff
+    if (user.role === 'SUPER_ADMIN' || user.role === 'ADMIN') {
       return found;
     }
     if (user.role === 'TEAM_MEMBER' || user.role === 'DMC_STAFF') {
@@ -11224,13 +11235,22 @@ export class AppDatabase {
         const prevIdx = allLeads.findIndex(l => l.id === previousLeadRef || l.leadNumber === previousLeadRef);
         if (prevIdx >= 0) {
           const prevLead = allLeads[prevIdx];
-          prevLead.quoteIds = (prevLead.quoteIds || []).filter(id => id !== quoteId);
+          const remainingIds = Array.from(new Set([
+            ...(prevLead.linkedQuotationIds || []),
+            ...(prevLead.quoteIds || []),
+            ...(prevLead.linkedQuoteIds || [])
+          ])).filter(id => id !== quoteId);
+          prevLead.quoteIds = remainingIds;
+          prevLead.linkedQuoteIds = remainingIds;
+          prevLead.linkedQuotationIds = remainingIds;
+          prevLead.quotationCount = remainingIds.length;
           if (prevLead.quoteId === quoteId) {
-            prevLead.quoteId = prevLead.quoteIds[0] || undefined;
+            prevLead.quoteId = remainingIds[0] || undefined;
             prevLead.quoteNumber = undefined;
           }
-          if (prevLead.activeQuoteId === quoteId) {
-            prevLead.activeQuoteId = prevLead.quoteIds[0] || undefined;
+          if (prevLead.activeQuoteId === quoteId || prevLead.latestQuotationId === quoteId) {
+            prevLead.activeQuoteId = remainingIds[0] || undefined;
+            prevLead.latestQuotationId = remainingIds[0] || undefined;
           }
           prevLead.updatedAt = timestamp;
           allLeads[prevIdx] = prevLead;
@@ -11284,13 +11304,22 @@ export class AppDatabase {
       const prevIdx = allLeads.findIndex(l => l.id === previousLeadRef || l.leadNumber === previousLeadRef);
       if (prevIdx >= 0) {
         const prevLead = allLeads[prevIdx];
-        prevLead.quoteIds = (prevLead.quoteIds || []).filter(id => id !== quoteId);
+        const remainingIds = Array.from(new Set([
+          ...(prevLead.linkedQuotationIds || []),
+          ...(prevLead.quoteIds || []),
+          ...(prevLead.linkedQuoteIds || [])
+        ])).filter(id => id !== quoteId);
+        prevLead.quoteIds = remainingIds;
+        prevLead.linkedQuoteIds = remainingIds;
+        prevLead.linkedQuotationIds = remainingIds;
+        prevLead.quotationCount = remainingIds.length;
         if (prevLead.quoteId === quoteId) {
-          prevLead.quoteId = prevLead.quoteIds[0] || undefined;
+          prevLead.quoteId = remainingIds[0] || undefined;
           prevLead.quoteNumber = undefined;
         }
-        if (prevLead.activeQuoteId === quoteId) {
-          prevLead.activeQuoteId = prevLead.quoteIds[0] || undefined;
+        if (prevLead.activeQuoteId === quoteId || prevLead.latestQuotationId === quoteId) {
+          prevLead.activeQuoteId = remainingIds[0] || undefined;
+          prevLead.latestQuotationId = remainingIds[0] || undefined;
         }
         prevLead.updatedAt = timestamp;
         allLeads[prevIdx] = prevLead;
@@ -11299,11 +11328,21 @@ export class AppDatabase {
     }
 
     // Update target lead with the linked quote without creating duplicate lead records
-    const updatedQuoteIds = Array.from(new Set([...(targetLead.quoteIds || []), quoteId]));
+    const updatedQuoteIds = Array.from(new Set([
+      ...(targetLead.linkedQuotationIds || []),
+      ...(targetLead.quoteIds || []),
+      ...(targetLead.linkedQuoteIds || []),
+      ...(targetLead.quoteId ? [targetLead.quoteId] : []),
+      quoteId
+    ]));
     targetLead.quoteId = quoteId;
     targetLead.quoteNumber = quotes[idx].quoteNumber;
     targetLead.quoteIds = updatedQuoteIds;
+    targetLead.linkedQuoteIds = updatedQuoteIds;
+    targetLead.linkedQuotationIds = updatedQuoteIds;
+    targetLead.latestQuotationId = quoteId;
     targetLead.activeQuoteId = quoteId;
+    targetLead.quotationCount = updatedQuoteIds.length;
     targetLead.quoteVersion = quotes[idx].version || 1;
     targetLead.updatedAt = timestamp;
     targetLead.lastActivityAt = timestamp;
@@ -13614,7 +13653,9 @@ export class AppDatabase {
         linkedLead.bookingIds = Array.from(new Set([...(linkedLead.bookingIds || []), newBookingDraft.id]));
         linkedLead.bookingValue = newBookingDraft.totalAmount;
         linkedLead.lastBookingActivityAt = timestamp;
-        linkedLead.status = 'BOOKING_SUBMITTED';
+        linkedLead.status = 'CONVERTED';
+        linkedLead.stageId = 'CONVERTED';
+        linkedLead.stageName = getLeadStatusLabel('CONVERTED');
         linkedLead.conversionStatus = 'CONVERTED';
 
         const curLeads = this.getLeads();
@@ -19617,14 +19658,33 @@ export class AppDatabase {
   public getQuotesForLead(leadId: string, user: User | null): Quotation[] {
     const allQuotes = this.getAllSavedQuotesForUser(user);
     const lead = this.getLeadById(leadId);
-    const quoteIds = lead?.quoteIds || (lead?.quoteId ? [lead.quoteId] : []);
+    const canonicalLeadId = lead?.id || leadId;
+    const canonicalLeadNumber = lead?.leadNumber;
+    const quoteIds = Array.from(new Set([
+      ...(lead?.linkedQuotationIds || []),
+      ...(lead?.quoteIds || []),
+      ...(lead?.linkedQuoteIds || []),
+      ...(lead?.quoteId ? [lead.quoteId] : []),
+      ...(lead?.activeQuoteId ? [lead.activeQuoteId] : []),
+      ...(lead?.latestQuotationId ? [lead.latestQuotationId] : [])
+    ].filter(Boolean) as string[]));
 
-    return allQuotes.filter(q => 
-      q.leadId === leadId || 
-      q.linkedLeadId === leadId || 
-      quoteIds.includes(q.id) || 
+    const matched = allQuotes.filter(q =>
+      q.leadId === canonicalLeadId ||
+      q.linkedLeadId === canonicalLeadId ||
+      (canonicalLeadNumber && (q.leadId === canonicalLeadNumber || q.linkedLeadId === canonicalLeadNumber || q.leadNumber === canonicalLeadNumber)) ||
+      quoteIds.includes(q.id) ||
       quoteIds.includes(q.quoteNumber)
     );
+
+    const seen = new Set<string>();
+    return matched
+      .filter(q => {
+        if (!q.id || seen.has(q.id)) return false;
+        seen.add(q.id);
+        return true;
+      })
+      .sort((a, b) => new Date(b.updatedAt || b.createdAt || 0).getTime() - new Date(a.updatedAt || a.createdAt || 0).getTime());
   }
 
   private async cleanupFailedOrPreparingVersionDocAsync(quoteId: string, versionId: string): Promise<void> {
@@ -21182,13 +21242,24 @@ export class AppDatabase {
         timestamp: typeof evt?.timestamp === 'string' ? evt.timestamp : new Date().toISOString()
       }));
 
+      const resolvedStatus = resolveAuthoritativeLeadStatus(l);
+      const effectiveStatus = resolvedStatus.isAmbiguous ? l.status : (resolvedStatus.status || 'NEW_LEAD');
+      const effectiveStageId = resolvedStatus.isAmbiguous ? l.stageId : (resolvedStatus.status || 'NEW_LEAD');
+      const effectiveStageName = resolvedStatus.isAmbiguous
+        ? (l.stageName || resolvedStatus.rawValue)
+        : resolvedStatus.label;
+
       return {
         ...l,
         travelRequirements: sanitizedTravelRequirements || 'Standard VIP ground arrangements requested.',
         specialRequests: sanitizedSpecialRequests,
         priority: l.priority || 'NORMAL',
-        status: normalizeLeadStatus(l.status),
-        stageName: l.stageName ? formatLeadStageDisplayName(l.stageName) : l.stageName,
+        status: effectiveStatus,
+        stageId: effectiveStageId,
+        stageName: effectiveStageName,
+        statusReviewRequired: resolvedStatus.isAmbiguous ? true : Boolean(l.statusReviewRequired && resolvedStatus.isAmbiguous),
+        legacyStatusRaw: resolvedStatus.isAmbiguous ? (l.legacyStatusRaw || resolvedStatus.rawValue) : l.legacyStatusRaw,
+        statusHistory: Array.isArray(l.statusHistory) ? l.statusHistory : [],
         notes: sanitizedNotes,
         timeline: sanitizedTimeline,
         followUps: l.followUps || [],
@@ -21220,13 +21291,36 @@ export class AppDatabase {
     return clone;
   }
 
+  public getAssignedAgentIdsForAccountManager(user: User | null): Set<string> {
+    const ids = new Set<string>();
+    if (!user) return ids;
+    const userIds = new Set([user.id, (user as any).uid].map(v => String(v || '').trim()).filter(Boolean));
+    const users = this.getUsers();
+    for (const u of users) {
+      const amUid = String(u.accountManagerUid || '').trim();
+      if (amUid && userIds.has(amUid)) {
+        if (u.id) ids.add(u.id);
+        if ((u as any).firebaseUid) ids.add((u as any).firebaseUid);
+      }
+    }
+    return ids;
+  }
+
   public getLeadsAuthorized(user: User | null): TravelLead[] {
     const allLeads = this.getLeads();
     if (!user) return [];
 
-    // Internal operations team retains complete visibility across all leads
-    if (user.role === 'ADMIN' || user.role === 'DMC_STAFF' || user.role === 'TEAM_MEMBER') {
+    // Super Admin & Admin retain complete visibility across all leads
+    if (isMasterAdmin(user) || user.role === 'SUPER_ADMIN' || user.role === 'ADMIN') {
       return allLeads;
+    }
+
+    // Internal Team Members see leads according to their assigned access and user-level Account Manager relationships
+    if (user.role === 'TEAM_MEMBER' || user.role === 'DMC_STAFF') {
+      const assignedAgentIdsForTeamMember = this.getAssignedAgentIdsForAccountManager(user);
+      return allLeads.filter(l =>
+        canUserAccessLeadRecord(user, l, { assignedAgentIdsForTeamMember })
+      );
     }
 
     // B2B Agent visibility rule: Visible when assigned to this agent, responsible commercial owner, or submitted by them
@@ -22612,10 +22706,49 @@ export class AppDatabase {
     const timestamp = new Date().toISOString();
     let savedLead: TravelLead;
 
+    const resolvedIncoming = resolveAuthoritativeLeadStatus(lead);
+    const normalizedStatus: LeadStatus = resolvedIncoming.isAmbiguous
+      ? lead.status
+      : (resolvedIncoming.status || 'NEW_LEAD');
+    const syncedStageId = resolvedIncoming.isAmbiguous ? lead.stageId : normalizedStatus;
+    const syncedStageName = resolvedIncoming.isAmbiguous
+      ? (lead.stageName || resolvedIncoming.rawValue)
+      : resolvedIncoming.label;
+
     if (index >= 0) {
+      const existingLead = leads[index];
+      const existingHistory = Array.isArray(existingLead.statusHistory) ? [...existingLead.statusHistory] : [];
+      const incomingHistory = Array.isArray(lead.statusHistory) && lead.statusHistory.length >= existingHistory.length
+        ? [...lead.statusHistory]
+        : existingHistory;
+
+      if (
+        !resolvedIncoming.isAmbiguous &&
+        resolvedIncoming.status &&
+        normalizeLeadStatus(existingLead.status) !== resolvedIncoming.status
+      ) {
+        incomingHistory.push(
+          buildLeadStatusHistoryEntry({
+            leadId: existingLead.id,
+            previousStatus: String(existingLead.status || 'NEW_LEAD'),
+            newStatus: resolvedIncoming.status,
+            changedByUid: (user as any)?.firebaseUid || user?.id || 'system',
+            changedByName: user?.name || 'Staff',
+            changedByRole: user?.role,
+            timestamp,
+            source: 'EDIT_MODAL'
+          })
+        );
+      }
+
       savedLead = {
-        ...leads[index],
+        ...existingLead,
         ...lead,
+        status: normalizedStatus,
+        stageId: syncedStageId,
+        stageName: syncedStageName,
+        statusReviewRequired: resolvedIncoming.isAmbiguous ? true : false,
+        statusHistory: incomingHistory,
         updatedAt: timestamp,
         lastActivityAt: lead.lastActivityAt || timestamp
       };
@@ -22627,6 +22760,11 @@ export class AppDatabase {
         ...lead,
         id: lead.id || `lead-${Date.now()}-${randomNum}`,
         leadNumber: lead.leadNumber || `LED-${new Date().getFullYear()}-${randomNum}`,
+        status: normalizedStatus,
+        stageId: syncedStageId,
+        stageName: syncedStageName,
+        statusReviewRequired: resolvedIncoming.isAmbiguous ? true : false,
+        statusHistory: Array.isArray(lead.statusHistory) ? [...lead.statusHistory] : [],
         priority: lead.priority || 'NORMAL',
         createdAt: lead.createdAt || timestamp,
         updatedAt: timestamp,
@@ -22761,9 +22899,9 @@ export class AppDatabase {
         activityType: isNew ? 'LEAD_CREATED' : 'LEAD_STATUS_CHANGED',
         actorName: user?.name || savedLead.source || 'CRM Engine',
         actorType: user?.role === 'ADMIN' ? 'ADMIN' : user?.role === 'TEAM_MEMBER' ? 'TEAM_MEMBER' : 'SYSTEM',
-        severity: savedLead.status === 'NEW' ? 'WARNING' : 'INFO',
-        actionRequired: savedLead.status === 'NEW',
-        actionLabel: savedLead.status === 'NEW' ? 'Assign & Review' : 'View Lead',
+        severity: savedLead.status === 'NEW_LEAD' ? 'WARNING' : 'INFO',
+        actionRequired: savedLead.status === 'NEW_LEAD',
+        actionLabel: savedLead.status === 'NEW_LEAD' ? 'Assign & Review' : 'View Lead',
         summary: isNew 
           ? `New Lead Captured: [${savedLead.leadNumber}] ${savedLead.contactName} - ${savedLead.destinationName || 'Destination'} (${paxTotal} Pax)`
           : `Lead Profile Updated: [${savedLead.leadNumber}] ${savedLead.contactName} (${savedStatusLabel})`,
@@ -22774,7 +22912,7 @@ export class AppDatabase {
           leadNumber: savedLead.leadNumber,
           status: savedLead.status,
           statusLabel: savedStatusLabel,
-          actionNeeded: savedLead.status === 'NEW' ? 'Assign travel specialist & begin quotation proposal' : undefined
+          actionNeeded: savedLead.status === 'NEW_LEAD' ? 'Assign travel specialist & begin quotation proposal' : undefined
         },
         targetSection: 'LEAD_MANAGEMENT',
         targetSubTab: 'LEADS',
@@ -22808,31 +22946,102 @@ export class AppDatabase {
     return saved;
   }
 
-  public updateLeadStatus(leadId: string, status: LeadStatus, user: User | null, noteText?: string): TravelLead | null {
+  public updateLeadStatus(
+    leadId: string,
+    status: LeadStatus | string,
+    user: User | null,
+    noteText?: string,
+    source: LeadStatusChangeSource = 'LIST_VIEW'
+  ): TravelLead | null {
     const leads = this.getLeads();
     const index = leads.findIndex(l => l.id === leadId || l.leadNumber === leadId);
     if (index === -1) return null;
 
-    const timestamp = new Date().toISOString();
-    const canonicalStatus = normalizeLeadStatus(status);
-    const prevCanonicalStatus = normalizeLeadStatus(leads[index].status);
-    const statusLabel = getLeadStatusLabel(canonicalStatus);
-    const prevStatusLabel = getLeadStatusLabel(prevCanonicalStatus);
+    const validatedStatus = parseApprovedLeadStatusOrNull(status);
+    if (!validatedStatus) {
+      console.warn(`[CRM] Rejected invalid lead status "${String(status)}" for lead ${leadId}`);
+      return null;
+    }
 
-    leads[index].status = canonicalStatus;
+    if (user) {
+      const assignedAgentIdsForTeamMember = this.getAssignedAgentIdsForAccountManager(user);
+      const check = canUserTransitionLeadStatus(user, leads[index], validatedStatus, { assignedAgentIdsForTeamMember });
+      if (!check.allowed) {
+        console.warn(`[CRM] Blocked unauthorized lead status change by ${user.id}: ${check.reason}`);
+        return null;
+      }
+    }
+
+    const timestamp = new Date().toISOString();
+    const prevResolved = resolveAuthoritativeLeadStatus(leads[index]);
+    const prevStatusCode = prevResolved.isAmbiguous ? prevResolved.rawValue : (prevResolved.status || 'NEW_LEAD');
+    const prevStatusLabel = prevResolved.label;
+    const statusCfg = LEAD_STATUS_CONFIG_MAP[validatedStatus];
+    const statusLabel = statusCfg.label;
+
+    // Deduplicate pure no-op transitions when status & stage are already synchronised
+    if (
+      !prevResolved.isAmbiguous &&
+      prevResolved.status === validatedStatus &&
+      leads[index].stageId === validatedStatus &&
+      leads[index].stageName === statusLabel &&
+      !noteText
+    ) {
+      return leads[index];
+    }
+
+    const actorUid = (user as any)?.firebaseUid || user?.id || 'system';
+    const actorName = user?.name || 'CRM Engine';
+    const actorRole = user?.role || 'DMC_STAFF';
+
+    leads[index].status = validatedStatus;
+    leads[index].stageId = validatedStatus;
+    leads[index].stageName = statusLabel;
+    leads[index].statusReviewRequired = false;
+    leads[index].statusReviewReason = undefined;
+    leads[index].conversionStatus = statusCfg.isWon
+      ? 'CONVERTED'
+      : statusCfg.isLost
+        ? 'LOST'
+        : 'IN_PROGRESS';
     leads[index].updatedAt = timestamp;
     leads[index].lastActivityAt = timestamp;
     leads[index].lastActivitySummary = `Status updated to ${statusLabel}`;
+    leads[index].lastStatusChangedByUid = actorUid;
+
+    // Chronological statusHistory (append-only, preserves all previous entries)
+    const historyEntry = buildLeadStatusHistoryEntry({
+      leadId: leads[index].id,
+      previousStatus: prevStatusCode,
+      newStatus: validatedStatus,
+      changedByUid: actorUid,
+      changedByName: actorName,
+      changedByRole: actorRole,
+      timestamp,
+      source,
+      note: noteText
+    });
+    leads[index].statusHistory = [...(leads[index].statusHistory || []), historyEntry];
 
     // Timeline event
     const newTimelineEvent: LeadTimelineEvent = {
-      id: `tl-${Date.now()}`,
+      id: `tl-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
       type: 'STATUS_CHANGED',
       title: `Status Changed to ${statusLabel}`,
-      description: noteText ? `Status changed from ${prevStatusLabel} to ${statusLabel}: ${noteText}` : `Status transitioned from ${prevStatusLabel} to ${statusLabel}`,
+      description: noteText
+        ? `Status changed from ${prevStatusLabel} to ${statusLabel}: ${noteText}`
+        : `Status transitioned from ${prevStatusLabel} to ${statusLabel}`,
       timestamp,
-      performedBy: user?.name || 'CRM Engine',
-      performedByUserType: user?.role || 'DMC_STAFF'
+      performedBy: actorName,
+      performedByUserType: actorRole,
+      metadata: {
+        actorUid,
+        source,
+        previousStatus: prevStatusCode,
+        newStatus: validatedStatus,
+        previousStageId: prevStatusCode,
+        newStageId: validatedStatus
+      }
     };
     leads[index].timeline = [newTimelineEvent, ...(leads[index].timeline || [])];
 
@@ -22860,9 +23069,9 @@ export class AppDatabase {
         category: 'LEAD',
         activityType: 'LEAD_STATUS_CHANGED',
         actorName: user?.name || 'CRM Specialist',
-        actorType: user?.role === 'ADMIN' ? 'ADMIN' : 'TEAM_MEMBER',
-        severity: canonicalStatus === 'WON' ? 'INFO' : 'INFO',
-        actionRequired: canonicalStatus === 'NEW',
+        actorType: user?.role === 'ADMIN' || user?.role === 'SUPER_ADMIN' ? 'ADMIN' : 'TEAM_MEMBER',
+        severity: 'INFO',
+        actionRequired: validatedStatus === 'NEW_LEAD',
         actionLabel: 'View Lead Details',
         summary: `Lead Status Changed: [${leads[index].leadNumber}] ${leads[index].contactName} (${prevStatusLabel} ➔ ${statusLabel})`,
         details: {
@@ -22871,7 +23080,7 @@ export class AppDatabase {
           leadNumber: leads[index].leadNumber,
           previousValue: prevStatusLabel,
           newValue: statusLabel,
-          status: canonicalStatus,
+          status: validatedStatus,
           statusLabel
         },
         targetSection: 'LEAD_MANAGEMENT',
@@ -22888,7 +23097,7 @@ export class AppDatabase {
 
     if (this.actionCenterHooks?.onLeadStatusChanged) {
       try {
-        this.actionCenterHooks.onLeadStatusChanged(leads[index].id, leads[index].leadNumber, canonicalStatus, user);
+        this.actionCenterHooks.onLeadStatusChanged(leads[index].id, leads[index].leadNumber, validatedStatus, user);
       } catch (err) {
         console.warn('Action center lead hook error:', err);
       }
@@ -22898,65 +23107,31 @@ export class AppDatabase {
   }
 
   public updateLeadStage(
-    leadId: string, 
-    stageId: string, 
-    user: User | null, 
-    reason?: string
+    leadId: string,
+    stageId: string,
+    user: User | null,
+    reason?: string,
+    source: LeadStatusChangeSource = 'KANBAN'
   ): { lead: TravelLead; autoTaskCreated?: CalendarTask } | null {
+    const targetStatus = parseApprovedLeadStatusOrNull(stageId);
+    if (!targetStatus) {
+      console.warn(`[CRM] Rejected invalid lead stage/status "${stageId}" for lead ${leadId}`);
+      return null;
+    }
+
+    const updated = this.updateLeadStatus(leadId, targetStatus, user, reason, source);
+    if (!updated) return null;
+
     const leads = this.getLeads();
-    const index = leads.findIndex(l => l.id === leadId || l.leadNumber === leadId);
-    if (index === -1) return null;
+    const index = leads.findIndex(l => l.id === updated.id);
+    if (index === -1) return { lead: updated };
 
-    const stages = this.getLeadStages();
-    const targetStage = stages.find(s => s.id === stageId) || stages[0];
-    if (!targetStage) return null;
-
-    const timestamp = new Date().toISOString();
-    const prevStageId = leads[index].stageId || leads[index].status;
-    const prevStageObj = stages.find(s => s.id === prevStageId);
-    const prevStageName = formatLeadStageDisplayName(leads[index].stageName || prevStageObj?.name || getLeadStatusLabel(prevStageId));
-
-    leads[index].stageId = targetStage.id;
-    leads[index].stageName = formatLeadStageDisplayName(targetStage.name);
-    const prevStatus = leads[index].status;
-    
-    if (targetStage.defaultLeadStatus) {
-      leads[index].status = normalizeLeadStatus(targetStage.defaultLeadStatus);
-    }
-    if (targetStage.isWon) {
-      leads[index].status = 'WON';
-      leads[index].conversionStatus = 'CONVERTED';
-    } else if (targetStage.isLost) {
-      leads[index].status = 'LOST';
-      leads[index].conversionStatus = 'LOST';
-    }
-
-    leads[index].updatedAt = timestamp;
-    leads[index].lastActivityAt = timestamp;
-    leads[index].lastActivitySummary = `Pipeline stage moved to ${targetStage.name}`;
-
-    // Timeline event
-    const newTimelineEvent: LeadTimelineEvent = {
-      id: `tl-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
-      type: 'STATUS_CHANGED',
-      title: `Pipeline Stage: ${targetStage.name}`,
-      description: reason 
-        ? `Stage moved from "${prevStageName}" to "${targetStage.name}": ${reason}` 
-        : `Moved from "${prevStageName}" to "${targetStage.name}" via Kanban`,
-      timestamp,
-      performedBy: user?.name || 'CRM Specialist',
-      performedByUserType: user?.role || 'DMC_STAFF'
-    };
-    leads[index].timeline = [newTimelineEvent, ...(leads[index].timeline || [])];
+    const targetStage = DEFAULT_LEAD_STAGES.find(s => s.id === targetStatus) || DEFAULT_LEAD_STAGES[0];
+    const timestamp = updated.updatedAt || new Date().toISOString();
 
     // Check automatic follow-up task creation
     let autoTaskCreated: CalendarTask | undefined;
-    const autoTaskTitle = targetStage.autoTaskOnEnter || (
-      targetStage.id === 'CONTACTED' ? 'Contact new enquiry' :
-      targetStage.id === 'REQUIREMENTS_COLLECTED' ? 'Request missing travel requirements' :
-      targetStage.id === 'FOLLOW_UP_REQUIRED' ? 'Follow up on quotation' :
-      targetStage.id === 'WON' ? 'Complete booking handover' : undefined
-    );
+    const autoTaskTitle = targetStage.autoTaskOnEnter;
 
     if (autoTaskTitle) {
       const existingTasks = this.getCalendarTasks();
@@ -23011,57 +23186,6 @@ export class AppDatabase {
 
         this.saveCalendarTask(autoTask);
         autoTaskCreated = autoTask;
-      }
-    }
-
-    this.setItem('leads', leads);
-    this.syncFirestoreDoc('leads', leads[index].id, leads[index]);
-
-    // Audit log
-    this.logAudit(
-      user, 
-      'LEAD_MOVED_KANBAN', 
-      'TravelLead', 
-      leads[index].id, 
-      `Stage transitioned: ${prevStageName} ➔ ${targetStage.name} for ${leads[index].leadNumber} (${leads[index].contactName})`
-    );
-
-    // Activity Stream
-    try {
-      this.recordAdminActivity({
-        category: 'LEAD',
-        activityType: 'LEAD_STATUS_CHANGED',
-        actorName: user?.name || 'CRM Specialist',
-        actorType: user?.role === 'ADMIN' ? 'ADMIN' : 'TEAM_MEMBER',
-        severity: 'INFO',
-        actionRequired: targetStage.id === 'NEW_ENQUIRY' || targetStage.id === 'CONTACTED',
-        actionLabel: 'View Lead Details',
-        summary: `Pipeline Stage Changed: [${leads[index].leadNumber}] ${leads[index].contactName} (${prevStageName} ➔ ${targetStage.name})`,
-        details: {
-          customerName: leads[index].contactName,
-          destinationName: leads[index].destinationName,
-          leadNumber: leads[index].leadNumber,
-          previousValue: prevStageName,
-          newValue: targetStage.name,
-          stageId: targetStage.id,
-          status: leads[index].status
-        },
-        targetSection: 'LEAD_MANAGEMENT',
-        targetSubTab: 'LEADS',
-        recordId: leads[index].id,
-        leadId: leads[index].id,
-        entityId: leads[index].id,
-        entityType: 'TravelLead'
-      });
-    } catch {
-      // Non-blocking
-    }
-
-    if (this.actionCenterHooks?.onLeadStatusChanged && leads[index].status !== prevStatus) {
-      try {
-        this.actionCenterHooks.onLeadStatusChanged(leads[index].id, leads[index].leadNumber, leads[index].status, user);
-      } catch (err) {
-        console.warn('Action center lead hook error:', err);
       }
     }
 
@@ -23466,13 +23590,19 @@ export class AppDatabase {
 
     if (existingIdx >= 0) {
       const existing = leads[existingIdx];
-      const allQuoteIds = Array.from(new Set([...(existing.quoteIds || []), ...(data.quoteId ? [data.quoteId] : [])]));
+      const allQuoteIds = Array.from(new Set([
+        ...(existing.linkedQuotationIds || []),
+        ...(existing.quoteIds || []),
+        ...(existing.linkedQuoteIds || []),
+        ...(existing.quoteId ? [existing.quoteId] : []),
+        ...(data.quoteId ? [data.quoteId] : [])
+      ].filter(Boolean) as string[]));
       const allBookingIds = Array.from(new Set([...(existing.bookingIds || []), ...(data.bookingId ? [data.bookingId] : [])]));
 
-      let newStatus = existing.status;
-      if (data.source === 'BOOKING_SUBMISSION' || data.bookingId) newStatus = 'BOOKING_SUBMITTED';
+      let newStatus: ApprovedLeadStatusId = normalizeLeadStatus(existing.status);
+      if (data.source === 'BOOKING_SUBMISSION' || data.bookingId) newStatus = 'CONVERTED';
       else if (data.source === 'PROPOSAL_DOWNLOADED') newStatus = 'QUOTE_DOWNLOADED';
-      else if (data.source === 'QUOTATION_SAVED' && existing.status === 'NEW') newStatus = 'PROPOSAL_SAVED';
+      else if (data.source === 'QUOTATION_SAVED' && newStatus === 'NEW_LEAD') newStatus = 'QUOTE_SHARED';
 
       const updatedLead: TravelLead = {
         ...existing,
@@ -23502,10 +23632,16 @@ export class AppDatabase {
         estimatedBudget: data.estimatedBudget || existing.estimatedBudget,
         currency: data.currency || existing.currency,
         status: newStatus,
+        stageId: newStatus,
+        stageName: getLeadStatusLabel(newStatus),
         priority: calculatedPriority !== 'NORMAL' ? calculatedPriority : existing.priority || 'NORMAL',
         quoteId: data.quoteId || existing.quoteId,
         quoteNumber: data.quoteNumber || existing.quoteNumber,
         quoteIds: allQuoteIds,
+        linkedQuoteIds: allQuoteIds,
+        linkedQuotationIds: allQuoteIds,
+        latestQuotationId: data.quoteId || existing.latestQuotationId || existing.activeQuoteId || existing.quoteId,
+        quotationCount: allQuoteIds.length,
         activeQuoteId: data.quoteId || existing.activeQuoteId || existing.quoteId,
         latestQuoteVersionId: data.quoteId ? `${data.quoteId}-v${data.quoteVersion || 1}` : existing.latestQuoteVersionId,
         lastQuoteVersionNumber: data.quoteVersion || existing.lastQuoteVersionNumber || existing.quoteVersion || 1,
@@ -23592,9 +23728,18 @@ export class AppDatabase {
         source: data.source || 'WEBSITE',
         campaignId: data.campaignId,
         campaignName: data.campaignName,
-        status: data.source === 'BOOKING_SUBMISSION' ? 'BOOKING_SUBMITTED' :
+        status: (data.source === 'BOOKING_SUBMISSION' ? 'CONVERTED' :
                 data.source === 'PROPOSAL_DOWNLOADED' ? 'QUOTE_DOWNLOADED' :
-                data.source === 'QUOTATION_SAVED' ? 'PROPOSAL_SAVED' : 'NEW',
+                data.source === 'QUOTATION_SAVED' ? 'QUOTE_SHARED' : 'NEW_LEAD') as ApprovedLeadStatusId,
+        stageId: data.source === 'BOOKING_SUBMISSION' ? 'CONVERTED' :
+                 data.source === 'PROPOSAL_DOWNLOADED' ? 'QUOTE_DOWNLOADED' :
+                 data.source === 'QUOTATION_SAVED' ? 'QUOTE_SHARED' : 'NEW_LEAD',
+        stageName: getLeadStatusLabel(
+          data.source === 'BOOKING_SUBMISSION' ? 'CONVERTED' :
+          data.source === 'PROPOSAL_DOWNLOADED' ? 'QUOTE_DOWNLOADED' :
+          data.source === 'QUOTATION_SAVED' ? 'QUOTE_SHARED' : 'NEW_LEAD'
+        ),
+        statusHistory: [],
         priority: calculatedPriority,
         conversionStatus: data.source === 'BOOKING_SUBMISSION' ? 'CONVERTED' : 'IN_PROGRESS',
         destinationId: data.destinationId || 'japan',
@@ -30290,22 +30435,70 @@ export class AppDatabase {
   // ODOO-STYLE LEAD PIPELINE STAGES
   // =========================================================================
 
+  /**
+   * Always returns the exact eight authoritative Lead Statuses as Kanban stages,
+   * preventing stale/divergent stage lists from drifting from Lead Status.
+   */
   public getLeadStages(): LeadStageConfig[] {
-    const custom = this.getItem<LeadStageConfig[]>('lead_stages', []);
-    if (custom && custom.length > 0) {
-      return custom
-        .map(stage => ({
-          ...stage,
-          name:
-            stage.id === 'REQUIREMENTS_COLLECTED' &&
-            (stage.name === 'Requirements Pending' || /^qualified$/i.test((stage.name || '').trim()))
-              ? 'Customisation Required'
-              : formatLeadStageDisplayName(stage.name),
-          defaultLeadStatus: normalizeLeadStatus(stage.defaultLeadStatus)
-        }))
-        .sort((a, b) => a.order - b.order);
+    return DEFAULT_LEAD_STAGES.map(stage => ({ ...stage }));
+  }
+
+  /**
+   * Idempotent, non-destructive migration of existing stored leads to the exact
+   * eight approved Lead Statuses. Unrecognised statuses are flagged with
+   * statusReviewRequired=true without deleting records or guessing.
+   */
+  public migrateLegacyLeadStatuses(user: User | null): {
+    totalScanned: number;
+    migrated: number;
+    flaggedForReview: number;
+    unchanged: number;
+  } {
+    const rawLeads = this.getItem<TravelLead[]>('leads', []);
+    if (!Array.isArray(rawLeads) || rawLeads.length === 0) {
+      return { totalScanned: 0, migrated: 0, flaggedForReview: 0, unchanged: 0 };
     }
-    return DEFAULT_LEAD_STAGES;
+
+    let migrated = 0;
+    let flaggedForReview = 0;
+    let unchanged = 0;
+    const actor = {
+      uid: (user as any)?.firebaseUid || user?.id || 'system-migration',
+      name: user?.name || 'Lead Status Migration',
+      role: user?.role || 'SYSTEM'
+    };
+
+    const nextLeads = rawLeads.map((lead) => {
+      const result = migrateLeadRecordStatus(lead, actor);
+      if (result.action === 'MIGRATED') {
+        migrated += 1;
+        this.syncFirestoreDoc('leads', result.lead.id, result.lead);
+      } else if (result.action === 'FLAGGED_FOR_REVIEW') {
+        flaggedForReview += 1;
+        this.syncFirestoreDoc('leads', result.lead.id, result.lead);
+      } else {
+        unchanged += 1;
+      }
+      return result.lead;
+    });
+
+    if (migrated > 0 || flaggedForReview > 0) {
+      this.setItem('leads', nextLeads);
+      this.logAudit(
+        user,
+        'SETTINGS_UPDATED',
+        'TravelLead',
+        'bulk-status-migration',
+        `Migrated ${migrated} legacy lead records to unified 8-status model (${flaggedForReview} flagged for review, ${unchanged} unchanged).`
+      );
+    }
+
+    return {
+      totalScanned: rawLeads.length,
+      migrated,
+      flaggedForReview,
+      unchanged
+    };
   }
 
   public saveLeadStage(stage: LeadStageConfig, user: User | null): LeadStageConfig {

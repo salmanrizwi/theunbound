@@ -1,13 +1,9 @@
 import React from 'react';
-import { 
-  CheckCircle, Clock, AlertTriangle, ArrowRight, User as UserIcon, 
-  Link as LinkIcon, MoreHorizontal
-} from 'lucide-react';
-import { CalendarTask, TaskStatus } from '../../../types';
-import { 
-  getTaskImportanceBadgeColor, 
-  getTaskLateInfo, 
-  getTaskProgressLabel 
+import { Link as LinkIcon } from 'lucide-react';
+import { CalendarTask, TaskImportance, TaskStatus } from '../../../types';
+import {
+  getTaskImportanceLabel,
+  getTaskLateInfo
 } from './taskConstants';
 
 interface TaskKanbanViewProps {
@@ -16,6 +12,20 @@ interface TaskKanbanViewProps {
   onUpdateStatus: (task: CalendarTask, newStatus: TaskStatus) => void;
   onNavigateToRecord: (entityType?: string, entityId?: string) => void;
 }
+
+const getPriorityDot = (importance?: TaskImportance | string) => {
+  switch (importance) {
+    case 'URGENT':
+      return { dot: 'bg-rose-500', text: 'text-rose-700 font-medium' };
+    case 'IMPORTANT':
+    case 'HIGH':
+      return { dot: 'bg-amber-500', text: 'text-amber-700 font-medium' };
+    case 'LOW':
+      return { dot: 'bg-slate-300', text: 'text-slate-500' };
+    default:
+      return { dot: 'bg-[#00C6A6]', text: 'text-slate-600' };
+  }
+};
 
 export const TaskKanbanView: React.FC<TaskKanbanViewProps> = ({
   tasks,
@@ -28,31 +38,31 @@ export const TaskKanbanView: React.FC<TaskKanbanViewProps> = ({
   const columns: Array<{
     id: TaskStatus;
     title: string;
-    badgeColor: string;
+    dotColor: string;
     filter: (t: CalendarTask) => boolean;
   }> = [
     {
       id: 'TO_DO',
       title: 'To Do',
-      badgeColor: 'bg-blue-100 text-blue-800 border-blue-200',
+      dotColor: 'bg-sky-500',
       filter: (t) => t.status === 'TO_DO' || t.status === 'OPEN' || t.status === 'PENDING' || t.status === 'OVERDUE'
     },
     {
       id: 'IN_PROGRESS',
       title: 'In Progress',
-      badgeColor: 'bg-amber-100 text-amber-800 border-amber-200',
+      dotColor: 'bg-amber-500',
       filter: (t) => t.status === 'IN_PROGRESS'
     },
     {
       id: 'WAITING_FOR_REPLY',
       title: 'Waiting for Reply',
-      badgeColor: 'bg-purple-100 text-purple-800 border-purple-200',
+      dotColor: 'bg-violet-500',
       filter: (t) => t.status === 'WAITING_FOR_REPLY'
     },
     {
       id: 'COMPLETED',
       title: 'Completed',
-      badgeColor: 'bg-emerald-100 text-emerald-800 border-emerald-200',
+      dotColor: 'bg-emerald-500',
       filter: (t) => t.status === 'COMPLETED'
     }
   ];
@@ -65,20 +75,21 @@ export const TaskKanbanView: React.FC<TaskKanbanViewProps> = ({
         return (
           <div
             key={col.id}
-            className="bg-slate-100/70 rounded-3xl border border-slate-200 p-4 flex flex-col min-h-[500px]"
+            className="bg-slate-50/75 rounded-xl border border-slate-200/80 p-3.5 flex flex-col min-h-[480px]"
           >
             {/* Column Header */}
-            <div className="flex items-center justify-between pb-3 mb-3 border-b border-slate-200">
-              <div className="flex items-center space-x-2">
-                <span className="font-extrabold text-sm text-slate-800">{col.title}</span>
-                <span className={`text-[11px] font-extrabold px-2 py-0.5 rounded-full border ${col.badgeColor}`}>
-                  {colTasks.length}
-                </span>
+            <div className="flex items-center justify-between pb-3 mb-3 border-b border-slate-200/70">
+              <div className="flex items-center gap-2">
+                <span className={`w-2 h-2 rounded-full ${col.dotColor}`} />
+                <span className="font-semibold text-xs text-slate-800">{col.title}</span>
               </div>
+              <span className="text-xs font-semibold text-slate-500 tabular-nums">
+                {colTasks.length}
+              </span>
             </div>
 
             {/* Task Cards */}
-            <div className="space-y-3 overflow-y-auto flex-1">
+            <div className="space-y-2.5 overflow-y-auto flex-1">
               {colTasks.length === 0 ? (
                 <div className="py-12 text-center text-xs text-slate-400">
                   No tasks in this column
@@ -87,78 +98,98 @@ export const TaskKanbanView: React.FC<TaskKanbanViewProps> = ({
                 colTasks.map(task => {
                   const lateInfo = getTaskLateInfo(task);
                   const isCompleted = task.status === 'COMPLETED';
+                  const rawImportance = task.importance || task.priority;
+                  const priorityStyle = getPriorityDot(rawImportance);
+                  const descriptionText =
+                    typeof task.description === 'string'
+                      ? task.description
+                      : typeof task.notes === 'string'
+                        ? task.notes
+                        : '';
 
                   return (
                     <div
                       key={task.id}
                       onClick={() => onSelectTask(task)}
-                      className="bg-white rounded-2xl border border-slate-200 hover:border-slate-300 p-4 shadow-2xs hover:shadow-xs transition-all cursor-pointer space-y-3 group"
+                      className={`bg-white rounded-xl border p-3.5 transition-all cursor-pointer space-y-2.5 group ${
+                        lateInfo.isOverdue && !isCompleted
+                          ? 'border-rose-200/90 hover:border-rose-300'
+                          : 'border-slate-200/90 hover:border-slate-300 hover:shadow-xs'
+                      }`}
                     >
-                      {/* Importance & Late badges */}
-                      <div className="flex items-center justify-between gap-1 text-[10px]">
-                        <span className={`px-2 py-0.5 rounded-md border font-bold ${getTaskImportanceBadgeColor(task.importance || task.priority)}`}>
-                          {task.importance || task.priority || 'Normal'}
-                        </span>
-
-                        <span className={`px-2 py-0.5 rounded-md border text-[10px] ${lateInfo.badgeClass}`}>
-                          {lateInfo.timeLabel}
-                        </span>
-                      </div>
-
-                      {/* Title & Notes */}
+                      {/* Title & Notes first for clear hierarchy */}
                       <div>
-                        <h4 className={`text-xs font-bold text-slate-900 leading-snug group-hover:text-[#008972] transition-colors ${
-                          isCompleted ? 'line-through text-slate-400' : ''
-                        }`}>
+                        <h4
+                          className={`text-[13px] font-semibold leading-snug group-hover:text-[#008f77] transition-colors ${
+                            isCompleted ? 'line-through text-slate-400' : 'text-slate-900'
+                          }`}
+                        >
                           {task.title}
                         </h4>
-                        {(task.description || task.notes) && (
-                          <p className="text-[11px] text-slate-500 line-clamp-2 mt-1">
-                            {typeof task.description === 'string'
-                              ? task.description
-                              : typeof task.notes === 'string'
-                                ? task.notes
-                                : ''}
+                        {descriptionText && (
+                          <p className="text-xs text-slate-500 line-clamp-2 mt-1 leading-relaxed">
+                            {descriptionText}
                           </p>
                         )}
                       </div>
 
+                      {/* Subtle Priority & Due indicator */}
+                      <div className="flex items-center justify-between gap-2 text-[11px]">
+                        <span className={`inline-flex items-center gap-1.5 ${priorityStyle.text}`}>
+                          <span className={`w-1.5 h-1.5 rounded-full ${priorityStyle.dot}`} />
+                          <span>{getTaskImportanceLabel(rawImportance as TaskImportance)}</span>
+                        </span>
+
+                        <span
+                          className={`tabular-nums truncate ${
+                            lateInfo.isOverdue && !isCompleted
+                              ? 'text-rose-600 font-medium'
+                              : lateInfo.isDueSoon && !isCompleted
+                                ? 'text-amber-600 font-medium'
+                                : 'text-slate-400'
+                          }`}
+                        >
+                          {lateInfo.timeLabel}
+                        </span>
+                      </div>
+
                       {/* Related Record Link */}
                       {(task.leadNumber || task.bookingReference || task.quoteNumber || task.customerName) && (
-                        <div
+                        <button
+                          type="button"
                           onClick={(e) => {
                             e.stopPropagation();
                             onNavigateToRecord(task.entityType, task.entityId || task.bookingId || task.leadId || task.quoteId);
                           }}
-                          className="inline-flex items-center space-x-1.5 px-2 py-1 bg-slate-50 hover:bg-[#008972]/10 hover:text-[#008972] rounded-lg text-[11px] font-medium text-slate-600 border border-slate-200 transition-colors"
+                          className="inline-flex items-center gap-1.5 text-[11px] font-medium text-slate-600 hover:text-[#008f77] transition-colors max-w-full cursor-pointer"
                         >
-                          <LinkIcon className="w-3 h-3 text-slate-400" />
-                          <span className="truncate max-w-[160px]">
+                          <LinkIcon className="w-3 h-3 text-slate-400 shrink-0" />
+                          <span className="truncate">
                             {task.bookingReference || task.quoteNumber || task.leadNumber || task.customerName}
                           </span>
-                        </div>
+                        </button>
                       )}
 
                       {/* Assignee & Date */}
-                      <div className="flex items-center justify-between pt-2 border-t border-slate-100 text-[11px] text-slate-500">
-                        <div className="flex items-center space-x-1.5 truncate max-w-[140px]">
-                          <div className="w-5 h-5 rounded-full bg-slate-200 text-slate-700 flex items-center justify-center text-[10px] font-bold">
+                      <div className="flex items-center justify-between pt-2.5 border-t border-slate-100 text-[11px] text-slate-500">
+                        <div className="flex items-center gap-1.5 min-w-0">
+                          <div className="w-5 h-5 rounded-full bg-slate-100 border border-slate-200/80 text-slate-600 flex items-center justify-center text-[10px] font-semibold shrink-0">
                             {(task.assignedToName || 'U').charAt(0).toUpperCase()}
                           </div>
                           <span className="truncate">{task.assignedToName || 'Unassigned'}</span>
                         </div>
 
                         {task.startDate && (
-                          <span className="text-[10px] font-semibold text-slate-500">
+                          <span className="text-[11px] font-medium text-slate-400 tabular-nums shrink-0">
                             {new Date(task.startDate).toLocaleDateString(undefined, { month: 'short', day: 'numeric' })}
                           </span>
                         )}
                       </div>
 
                       {/* Quick Move Status Buttons */}
-                      <div className="pt-2 border-t border-slate-100 flex items-center justify-between text-[10px]">
-                        <span className="text-slate-400 font-medium">Move to:</span>
-                        <div className="flex items-center space-x-1">
+                      <div className="pt-2 border-t border-slate-100 flex items-center justify-between gap-1 text-[11px]">
+                        <span className="text-slate-400">Move:</span>
+                        <div className="flex flex-wrap items-center justify-end gap-1">
                           {col.id !== 'TO_DO' && (
                             <button
                               type="button"
@@ -166,7 +197,7 @@ export const TaskKanbanView: React.FC<TaskKanbanViewProps> = ({
                                 e.stopPropagation();
                                 onUpdateStatus(task, 'TO_DO');
                               }}
-                              className="px-1.5 py-0.5 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded transition-colors cursor-pointer"
+                              className="px-1.5 py-0.5 text-slate-600 hover:text-slate-900 bg-slate-100/80 hover:bg-slate-200/80 rounded transition-colors cursor-pointer"
                             >
                               To Do
                             </button>
@@ -178,7 +209,7 @@ export const TaskKanbanView: React.FC<TaskKanbanViewProps> = ({
                                 e.stopPropagation();
                                 onUpdateStatus(task, 'IN_PROGRESS');
                               }}
-                              className="px-1.5 py-0.5 bg-amber-50 hover:bg-amber-100 text-amber-800 rounded transition-colors cursor-pointer"
+                              className="px-1.5 py-0.5 text-amber-700 bg-amber-50/80 hover:bg-amber-100 rounded transition-colors cursor-pointer"
                             >
                               In Progress
                             </button>
@@ -190,7 +221,7 @@ export const TaskKanbanView: React.FC<TaskKanbanViewProps> = ({
                                 e.stopPropagation();
                                 onUpdateStatus(task, 'WAITING_FOR_REPLY');
                               }}
-                              className="px-1.5 py-0.5 bg-purple-50 hover:bg-purple-100 text-purple-800 rounded transition-colors cursor-pointer"
+                              className="px-1.5 py-0.5 text-violet-700 bg-violet-50/80 hover:bg-violet-100 rounded transition-colors cursor-pointer"
                             >
                               Waiting
                             </button>
@@ -202,7 +233,7 @@ export const TaskKanbanView: React.FC<TaskKanbanViewProps> = ({
                                 e.stopPropagation();
                                 onUpdateStatus(task, 'COMPLETED');
                               }}
-                              className="px-1.5 py-0.5 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 font-bold rounded transition-colors cursor-pointer"
+                              className="px-1.5 py-0.5 text-[#007a66] bg-[#00C6A6]/12 hover:bg-[#00C6A6]/20 font-medium rounded transition-colors cursor-pointer"
                             >
                               Done
                             </button>

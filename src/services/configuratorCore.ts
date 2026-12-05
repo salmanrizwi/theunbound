@@ -250,48 +250,68 @@ export function normalizeProductCategory(rawCategory: string | undefined | null)
   return 'Private Tours';
 }
 
+function matchCategoryStringToEnum(rawCat: unknown): ProductCategoryEnum | null {
+  if (!rawCat || typeof rawCat !== 'string') return null;
+  const trimmed = rawCat.trim();
+  if (!trimmed) return null;
+  const upper = trimmed.toUpperCase().replace(/[\s\-\/]+/g, '_');
+  const lower = trimmed.toLowerCase();
+
+  if (upper === 'PRIVATE_TOURS' || upper === 'PRIVATE_TOUR' || upper === 'PRIVATE_TOUR_CONFIGURATOR') return 'PRIVATE_TOURS';
+  if (upper === 'GROUP_TOURS' || upper === 'GROUP_TOUR' || upper === 'GROUP_TOUR_CONFIGURATOR') return 'GROUP_TOURS';
+  if (upper === 'TRANSFERS' || upper === 'TRANSFER' || upper === 'TRANSPORT' || upper === 'TRANSPORTS' || upper === 'TRANSFER_CONFIGURATOR') return 'TRANSFERS';
+  if (upper === 'TICKETS' || upper === 'TICKET' || upper === 'ACTIVITY' || upper === 'ACTIVITIES' || upper === 'ATTRACTION' || upper === 'ATTRACTIONS' || upper === 'TICKET_CONFIGURATOR') return 'TICKETS';
+  if (upper === 'PRIVATE_YACHT' || upper === 'YACHT' || upper === 'BOAT' || upper === 'PRIVATE_YACHT_CONFIGURATOR') return 'PRIVATE_YACHT';
+  if (upper === 'FERRIES' || upper === 'FERRY' || upper === 'FERRY_CONFIGURATOR') return 'FERRIES';
+  if (upper === 'GUIDES' || upper === 'GUIDE' || upper === 'INTERPRETER' || upper === 'GUIDE_CONFIGURATOR') return 'GUIDES';
+  if (upper === 'HOTELS' || upper === 'HOTEL' || upper === 'ACCOMMODATION' || upper === 'ACCOMMODATIONS' || upper === 'HOTEL_ACCOMMODATION' || upper === 'HOTEL_CONFIGURATOR') return 'HOTELS';
+  if (upper === 'VISA_ANCILLARY' || upper === 'VISA_ANCILLARY_SERVICES' || upper === 'VISA' || upper === 'VISAS' || upper === 'ANCILLARY' || upper === 'VISA_SERVICES' || upper === 'VISA_ANCILLARY_CONFIGURATOR') return 'VISA_ANCILLARY';
+  if (upper === 'RAIL_SHINKANSEN' || upper === 'SHINKANSEN' || upper === 'RAIL' || upper === 'TRAIN' || upper === 'JAPAN_RAIL' || upper === 'SHINKANSEN_DYNAMIC_JOURNEY_CONFIGURATOR') return 'RAIL';
+  if (upper === 'LUNCH_DINNER_RESTAURANT' || upper === 'RESTAURANT' || upper === 'RESTAURANTS' || upper === 'DINING' || upper === 'RESTAURANT_CONFIGURATOR') return 'RESTAURANT';
+
+  if (lower === 'private tours' || lower === 'private tour') return 'PRIVATE_TOURS';
+  if (lower === 'group tours' || lower === 'group tour' || lower === 'day trips' || lower === 'day trip' || lower === 'tours' || lower === 'tour') return 'GROUP_TOURS';
+  if (lower === 'transfers' || lower === 'transfer' || lower === 'transport') return 'TRANSFERS';
+  if (lower === 'tickets' || lower === 'ticket' || lower === 'activities' || lower === 'activity' || lower === 'attractions' || lower === 'attraction' || lower === 'museum' || lower === 'theme park') return 'TICKETS';
+  if (lower === 'private yacht' || lower === 'yacht' || lower === 'boat' || lower === 'charter' || lower === 'cruise') return 'PRIVATE_YACHT';
+  if (lower === 'ferries' || lower === 'ferry' || lower === 'sea lines') return 'FERRIES';
+  if (lower === 'guides' || lower === 'guide' || lower === 'licensed guide' || lower === 'interpreter') return 'GUIDES';
+  if (lower === 'hotels' || lower === 'hotel' || lower === 'accommodation' || lower === 'accommodations' || lower === 'resort' || lower === 'ryokan') return 'HOTELS';
+  if (lower === 'visa & ancillary services' || lower === 'visa' || lower === 'visas' || lower === 'ancillary' || lower === 'visa & ancillary') return 'VISA_ANCILLARY';
+  if (lower === 'rail / shinkansen' || lower === 'rail' || lower === 'shinkansen' || lower === 'bullet train') return 'RAIL';
+  if (lower === 'lunch / dinner restaurant' || lower === 'restaurant' || lower === 'restaurants' || lower === 'dining' || lower === 'fine dining') return 'RESTAURANT';
+
+  return null;
+}
+
 export function resolveProductCategoryEnum(itemOrProduct: any): ProductCategoryEnum | null {
   if (!itemOrProduct) return null;
 
-  const rawCat =
-    itemOrProduct.product_category ||
-    itemOrProduct.productCategory ||
-    itemOrProduct.category_id ||
-    itemOrProduct.category ||
-    itemOrProduct.product?.product_category ||
-    itemOrProduct.product?.productCategory ||
-    itemOrProduct.product?.category_id ||
-    itemOrProduct.product?.category ||
-    itemOrProduct.configuration?.product_category;
+  const candidateCategories = [
+    itemOrProduct.product_category,
+    itemOrProduct.productCategory,
+    itemOrProduct.resolvedProductCategoryEnum,
+    itemOrProduct.resolvedCategoryLabel,
+    itemOrProduct.sourceCategoryLabel,
+    itemOrProduct.category_id,
+    itemOrProduct.category,
+    itemOrProduct.product?.product_category,
+    itemOrProduct.product?.productCategory,
+    itemOrProduct.product?.category_id,
+    itemOrProduct.product?.category,
+    itemOrProduct.configuration?.product_category,
+    itemOrProduct.configuration?.configurator_type,
+    itemOrProduct.configuration_snapshot?.product_category,
+    itemOrProduct.configuration_snapshot?.configurator_type,
+    itemOrProduct.configuration_payload?.product_category,
+    itemOrProduct.configuration_payload?.configurator_type,
+    itemOrProduct.metadata?.configurator_type,
+    itemOrProduct.service_type
+  ];
 
-  if (rawCat && typeof rawCat === 'string') {
-    const trimmed = rawCat.trim();
-    const upper = trimmed.toUpperCase().replace(/[\s\-\/]+/g, '_');
-    const lower = trimmed.toLowerCase();
-
-    if (upper === 'PRIVATE_TOURS' || upper === 'PRIVATE_TOUR') return 'PRIVATE_TOURS';
-    if (upper === 'GROUP_TOURS' || upper === 'GROUP_TOUR') return 'GROUP_TOURS';
-    if (upper === 'TRANSFERS' || upper === 'TRANSFER' || upper === 'TRANSPORT' || upper === 'TRANSPORTS') return 'TRANSFERS';
-    if (upper === 'TICKETS' || upper === 'TICKET' || upper === 'ACTIVITY' || upper === 'ACTIVITIES' || upper === 'ATTRACTION' || upper === 'ATTRACTIONS') return 'TICKETS';
-    if (upper === 'PRIVATE_YACHT' || upper === 'YACHT' || upper === 'BOAT') return 'PRIVATE_YACHT';
-    if (upper === 'FERRIES' || upper === 'FERRY') return 'FERRIES';
-    if (upper === 'GUIDES' || upper === 'GUIDE' || upper === 'INTERPRETER') return 'GUIDES';
-    if (upper === 'HOTELS' || upper === 'HOTEL' || upper === 'ACCOMMODATION' || upper === 'ACCOMMODATIONS' || upper === 'HOTEL_ACCOMMODATION') return 'HOTELS';
-    if (upper === 'VISA_ANCILLARY' || upper === 'VISA_ANCILLARY_SERVICES' || upper === 'VISA' || upper === 'VISAS' || upper === 'ANCILLARY' || upper === 'VISA_SERVICES') return 'VISA_ANCILLARY';
-    if (upper === 'RAIL_SHINKANSEN' || upper === 'SHINKANSEN' || upper === 'RAIL' || upper === 'TRAIN' || upper === 'JAPAN_RAIL') return 'RAIL';
-    if (upper === 'LUNCH_DINNER_RESTAURANT' || upper === 'RESTAURANT' || upper === 'RESTAURANTS' || upper === 'DINING') return 'RESTAURANT';
-
-    if (lower === 'private tours' || lower === 'private tour') return 'PRIVATE_TOURS';
-    if (lower === 'group tours' || lower === 'group tour' || lower === 'day trips' || lower === 'day trip' || lower === 'tours' || lower === 'tour') return 'GROUP_TOURS';
-    if (lower === 'transfers' || lower === 'transfer' || lower === 'transport') return 'TRANSFERS';
-    if (lower === 'tickets' || lower === 'ticket' || lower === 'activities' || lower === 'activity' || lower === 'attractions' || lower === 'attraction' || lower === 'museum' || lower === 'theme park') return 'TICKETS';
-    if (lower === 'private yacht' || lower === 'yacht' || lower === 'boat' || lower === 'charter' || lower === 'cruise') return 'PRIVATE_YACHT';
-    if (lower === 'ferries' || lower === 'ferry' || lower === 'sea lines') return 'FERRIES';
-    if (lower === 'guides' || lower === 'guide' || lower === 'licensed guide' || lower === 'interpreter') return 'GUIDES';
-    if (lower === 'hotels' || lower === 'hotel' || lower === 'accommodation' || lower === 'accommodations' || lower === 'resort' || lower === 'ryokan') return 'HOTELS';
-    if (lower === 'visa & ancillary services' || lower === 'visa' || lower === 'visas' || lower === 'ancillary' || lower === 'visa & ancillary') return 'VISA_ANCILLARY';
-    if (lower === 'rail / shinkansen' || lower === 'rail' || lower === 'shinkansen' || lower === 'bullet train') return 'RAIL';
-    if (lower === 'lunch / dinner restaurant' || lower === 'restaurant' || lower === 'restaurants' || lower === 'dining' || lower === 'fine dining') return 'RESTAURANT';
+  for (const candidate of candidateCategories) {
+    const matched = matchCategoryStringToEnum(candidate);
+    if (matched) return matched;
   }
 
   if (

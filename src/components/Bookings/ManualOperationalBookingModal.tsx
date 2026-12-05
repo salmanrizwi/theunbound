@@ -9,6 +9,7 @@ import {
 } from '../../types';
 import { AppDatabase } from '../../services/db';
 import { formatCurrency } from '../../services/pricingEngine';
+import { AUTHORITATIVE_BOOKING_CATEGORY_DEFINITIONS } from '../../services/productCategorySyncService';
 import { 
   X, 
   Plus, 
@@ -69,17 +70,25 @@ interface TempServiceItem {
   customerFacingNotes?: string;
 }
 
-const SERVICE_CATEGORIES = [
-  { id: 'Hotel accommodation', label: 'Hotel Accommodation', icon: Building2 },
-  { id: 'Private transfer', label: 'Private Transfer', icon: Car },
-  { id: 'Guided tour', label: 'Guided Tour', icon: Compass },
-  { id: 'Activity/experience', label: 'Activity / Experience', icon: Sparkles },
-  { id: 'Rail ticket', label: 'Rail / Train Service', icon: Plane },
-  { id: 'Guide service', label: 'Licensed Guide', icon: Users },
-  { id: 'Visa assistance', label: 'Visa Service', icon: FileCheck },
-  { id: 'Private Yacht charter', label: 'Private Yacht Charter', icon: Ship },
-  { id: 'Other approved travel service', label: 'Other Travel Service', icon: FileText }
-];
+const CATEGORY_ICON_BY_ID: Record<string, any> = {
+  HOTELS: Building2,
+  TRANSFERS: Car,
+  PRIVATE_TOURS: Compass,
+  GROUP_TOURS: Compass,
+  TICKETS: Sparkles,
+  RAIL: Plane,
+  GUIDES: Users,
+  VISA_ANCILLARY: FileCheck,
+  PRIVATE_YACHT: Ship,
+  FERRIES: Ship,
+  RESTAURANT: FileText
+};
+
+const SERVICE_CATEGORIES = AUTHORITATIVE_BOOKING_CATEGORY_DEFINITIONS.map(def => ({
+  id: def.label,
+  label: def.label,
+  icon: CATEGORY_ICON_BY_ID[def.id] || FileText
+}));
 
 export const ManualOperationalBookingModal: React.FC<ManualOperationalBookingModalProps> = ({
   isOpen,
@@ -119,7 +128,7 @@ export const ManualOperationalBookingModal: React.FC<ManualOperationalBookingMod
   const [items, setItems] = useState<TempServiceItem[]>([
     {
       id: `temp-${Date.now()}-1`,
-      category: 'Private transfer',
+      category: 'Transfers',
       isManualServiceItem: true,
       productId: 'MAN-TRANSFER-01',
       productName: 'Airport Private Arrival Transfer & Greeter',

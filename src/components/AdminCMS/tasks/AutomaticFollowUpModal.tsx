@@ -94,59 +94,55 @@ export const AutomaticFollowUpModal: React.FC<AutomaticFollowUpModalProps> = ({
   }, [isOpen, onClose]);
 
   return createPortal(
-    <div 
-      className="fixed inset-0 z-[9999] flex items-center justify-center p-3 sm:p-4 bg-slate-900/25 backdrop-blur-xs animate-in fade-in duration-150"
+    <div
+      className="fixed inset-0 z-[9999] flex items-center justify-center p-3 sm:p-4 bg-slate-900/25 backdrop-blur-2xs animate-in fade-in duration-150"
       onClick={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
       role="dialog"
       aria-modal="true"
     >
-      <div 
-        className="w-full max-w-2xl bg-white rounded-3xl shadow-2xl border border-slate-200 overflow-hidden max-h-[92vh] flex flex-col my-auto"
+      <div
+        className="w-full max-w-2xl bg-white rounded-2xl shadow-2xl border border-slate-200/90 overflow-hidden max-h-[92vh] flex flex-col my-auto"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Modal Header */}
-        <div className="p-4 sm:p-5 bg-slate-50 border-b border-slate-100 flex items-center justify-between shrink-0">
-          <div className="flex items-center space-x-3">
-            <div className="w-10 h-10 rounded-2xl bg-[#00C6A6]/15 text-[#008f77] flex items-center justify-center font-bold shadow-xs">
-              <Zap className="w-5 h-5 text-[#00C6A6]" />
-            </div>
-            <div>
-              <h3 className="text-base sm:text-lg font-extrabold text-slate-900">
-                {ruleToEdit ? 'Edit Automatic Follow-Up' : 'New Automatic Follow-Up'}
-              </h3>
-              <p className="text-xs text-slate-500">
-                Simple 4-step guided setup to automatically create tasks and reminders
-              </p>
-            </div>
+        <div className="px-6 py-4 bg-white border-b border-slate-200 flex items-center justify-between shrink-0">
+          <div>
+            <h3 className="text-base font-semibold text-slate-900">
+              {ruleToEdit ? 'Edit Automatic Follow-Up' : 'New Automatic Follow-Up'}
+            </h3>
+            <p className="text-xs text-slate-500 mt-0.5">
+              4-step setup to automatically create tasks and reminders
+            </p>
           </div>
           <button
+            type="button"
             onClick={onClose}
-            className="w-8 h-8 rounded-xl text-slate-400 hover:text-slate-700 hover:bg-slate-200/60 flex items-center justify-center transition-colors cursor-pointer"
+            className="w-8 h-8 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-100 flex items-center justify-center transition-colors cursor-pointer"
           >
             <X className="w-4 h-4" />
           </button>
         </div>
 
         {/* Step Progress Bar */}
-        <div className="bg-slate-100/70 px-6 py-2.5 border-b border-slate-200/60 flex items-center justify-between text-xs">
+        <div className="bg-slate-50/70 px-6 py-3 border-b border-slate-200/70 flex items-center justify-between text-xs">
           {[
-            { num: 1, label: '1. When' },
-            { num: 2, label: '2. What' },
-            { num: 3, label: '3. Who' },
-            { num: 4, label: '4. Complete Within' }
+            { num: 1, label: 'When' },
+            { num: 2, label: 'What' },
+            { num: 3, label: 'Who' },
+            { num: 4, label: 'Complete Within' }
           ].map(s => (
             <button
               key={s.num}
               type="button"
               onClick={() => setStep(s.num as any)}
-              className={`font-bold transition-colors cursor-pointer flex items-center space-x-1.5 ${
-                step === s.num ? 'text-[#008972]' : step > s.num ? 'text-slate-700' : 'text-slate-400'
+              className={`font-medium transition-colors cursor-pointer flex items-center gap-2 ${
+                step === s.num ? 'text-slate-900 font-semibold' : step > s.num ? 'text-slate-600' : 'text-slate-400'
               }`}
             >
-              <span className={`w-5 h-5 rounded-full text-[10px] flex items-center justify-center ${
-                step === s.num ? 'bg-[#008972] text-white' : step > s.num ? 'bg-slate-300 text-slate-700' : 'bg-slate-200 text-slate-400'
+              <span className={`w-5 h-5 rounded-full text-[11px] font-semibold tabular-nums flex items-center justify-center ${
+                step === s.num ? 'bg-[#00C6A6] text-white' : step > s.num ? 'bg-slate-200 text-slate-700' : 'bg-slate-100 text-slate-400'
               }`}>
                 {s.num}
               </span>
@@ -161,43 +157,43 @@ export const AutomaticFollowUpModal: React.FC<AutomaticFollowUpModalProps> = ({
           {step === 1 && (
             <div className="space-y-4">
               <div>
-                <h4 className="text-sm font-extrabold text-slate-900">Step 1: When should this happen?</h4>
+                <h4 className="text-sm font-semibold text-slate-900">Step 1: When should this happen?</h4>
                 <p className="text-xs text-slate-500 mt-0.5">
                   Select the customer or operations event that triggers this automatic follow-up.
                 </p>
               </div>
 
               <div className="space-y-1.5">
-                <label className="block text-xs font-bold text-slate-700 uppercase tracking-wider">
+                <label className="block text-xs font-semibold text-slate-700">
                   Follow-Up Process Name
                 </label>
                 <input
                   type="text"
                   value={ruleName}
                   onChange={(e) => setRuleName(e.target.value)}
-                  placeholder="e.g. Lead Follow-Up: 24h Inquiry Response"
-                  className="w-full px-3.5 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs text-slate-900 focus:outline-hidden"
+                  placeholder="e.g. Lead Follow-Up: 24h Enquiry Response"
+                  className="w-full px-3.5 py-2 bg-white border border-slate-200 rounded-xl text-xs text-slate-900 placeholder:text-slate-400 focus:border-[#00C6A6] focus:outline-hidden"
                 />
               </div>
 
-              <div className="space-y-2 pt-2">
-                <label className="block text-xs font-bold text-slate-700 uppercase tracking-wider">
-                  Choose Trigger Event
+              <div className="space-y-2 pt-1">
+                <label className="block text-xs font-semibold text-slate-700">
+                  Trigger Event
                 </label>
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                   {TRIGGER_OPTIONS.map(opt => (
                     <button
                       key={opt.id}
                       type="button"
                       onClick={() => setTriggerEvent(opt.id)}
-                      className={`p-3 rounded-2xl border text-left transition-all cursor-pointer ${
+                      className={`p-3.5 rounded-xl border text-left transition-colors cursor-pointer ${
                         triggerEvent === opt.id
-                          ? 'border-[#008972] bg-[#008972]/5 ring-2 ring-[#008972]/30 shadow-xs'
+                          ? 'border-[#00C6A6] bg-[#00C6A6]/[0.05] ring-1 ring-[#00C6A6]/30'
                           : 'border-slate-200 bg-white hover:bg-slate-50'
                       }`}
                     >
-                      <div className="font-bold text-xs text-slate-900">{opt.label}</div>
-                      <div className="text-[11px] text-slate-500 mt-1">{opt.desc}</div>
+                      <div className="font-semibold text-xs text-slate-900">{opt.label}</div>
+                      <div className="text-[11px] text-slate-500 mt-1 leading-relaxed">{opt.desc}</div>
                     </button>
                   ))}
                 </div>
@@ -209,13 +205,13 @@ export const AutomaticFollowUpModal: React.FC<AutomaticFollowUpModalProps> = ({
           {step === 2 && (
             <div className="space-y-4">
               <div>
-                <h4 className="text-sm font-extrabold text-slate-900">Step 2: What should happen?</h4>
+                <h4 className="text-sm font-semibold text-slate-900">Step 2: What should happen?</h4>
                 <p className="text-xs text-slate-500 mt-0.5">
                   Choose the follow-up action to create when the event occurs.
                 </p>
               </div>
 
-              <div className="grid grid-cols-2 gap-2.5">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                 {[
                   { id: 'TASK', label: 'Create Task & Calendar Event', desc: 'Adds task to team board and syncs with Google Calendar' },
                   { id: 'NOTIFICATION', label: 'In-App Follow-Up Alert', desc: 'Sends direct alert to assigned team member in Action Center' },
@@ -226,20 +222,20 @@ export const AutomaticFollowUpModal: React.FC<AutomaticFollowUpModalProps> = ({
                     key={act.id}
                     type="button"
                     onClick={() => setActionType(act.id as any)}
-                    className={`p-3.5 rounded-2xl border text-left transition-all cursor-pointer ${
+                    className={`p-3.5 rounded-xl border text-left transition-colors cursor-pointer ${
                       actionType === act.id
-                        ? 'border-[#008972] bg-[#008972]/5 ring-2 ring-[#008972]/30 shadow-xs'
+                        ? 'border-[#00C6A6] bg-[#00C6A6]/[0.05] ring-1 ring-[#00C6A6]/30'
                         : 'border-slate-200 bg-white hover:bg-slate-50'
                     }`}
                   >
-                    <div className="font-bold text-xs text-slate-900">{act.label}</div>
-                    <div className="text-[11px] text-slate-500 mt-1">{act.desc}</div>
+                    <div className="font-semibold text-xs text-slate-900">{act.label}</div>
+                    <div className="text-[11px] text-slate-500 mt-1 leading-relaxed">{act.desc}</div>
                   </button>
                 ))}
               </div>
 
-              <div className="space-y-1.5 pt-2">
-                <label className="block text-xs font-bold text-slate-700 uppercase tracking-wider">
+              <div className="space-y-1.5 pt-1">
+                <label className="block text-xs font-semibold text-slate-700">
                   Generated Task Title Template
                 </label>
                 <input
@@ -247,9 +243,9 @@ export const AutomaticFollowUpModal: React.FC<AutomaticFollowUpModalProps> = ({
                   value={titleTemplate}
                   onChange={(e) => setTitleTemplate(e.target.value)}
                   placeholder="e.g. Follow up with {{clientName}} — {{bookingReference}}"
-                  className="w-full px-3.5 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs text-slate-900 font-mono focus:outline-hidden"
+                  className="w-full px-3.5 py-2 bg-white border border-slate-200 rounded-xl text-xs text-slate-900 font-mono focus:border-[#00C6A6] focus:outline-hidden"
                 />
-                <span className="text-[10px] text-slate-400 block">
+                <span className="text-[11px] text-slate-400 block">
                   Tags: <code>{'{{clientName}}'}</code>, <code>{'{{bookingReference}}'}</code>, <code>{'{{destination}}'}</code>
                 </span>
               </div>
@@ -260,13 +256,13 @@ export const AutomaticFollowUpModal: React.FC<AutomaticFollowUpModalProps> = ({
           {step === 3 && (
             <div className="space-y-4">
               <div>
-                <h4 className="text-sm font-extrabold text-slate-900">Step 3: Who should do this?</h4>
+                <h4 className="text-sm font-semibold text-slate-900">Step 3: Who should do this?</h4>
                 <p className="text-xs text-slate-500 mt-0.5">
                   Select which team or specific person will be assigned this follow-up.
                 </p>
               </div>
 
-              <div className="grid grid-cols-2 gap-2.5">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                 {[
                   { id: 'LEAD_OWNER', label: 'Lead / Sales Owner', desc: 'Assigned to the sales consultant managing the enquiry' },
                   { id: 'OPERATIONS', label: 'Operations Team', desc: 'Assigned to operations desk for hotel/voucher fulfillment' },
@@ -277,39 +273,39 @@ export const AutomaticFollowUpModal: React.FC<AutomaticFollowUpModalProps> = ({
                     key={target.id}
                     type="button"
                     onClick={() => setAssigneeTarget(target.id as any)}
-                    className={`p-3.5 rounded-2xl border text-left transition-all cursor-pointer ${
+                    className={`p-3.5 rounded-xl border text-left transition-colors cursor-pointer ${
                       assigneeTarget === target.id
-                        ? 'border-[#008972] bg-[#008972]/5 ring-2 ring-[#008972]/30 shadow-xs'
+                        ? 'border-[#00C6A6] bg-[#00C6A6]/[0.05] ring-1 ring-[#00C6A6]/30'
                         : 'border-slate-200 bg-white hover:bg-slate-50'
                     }`}
                   >
-                    <div className="font-bold text-xs text-slate-900">{target.label}</div>
-                    <div className="text-[11px] text-slate-500 mt-1">{target.desc}</div>
+                    <div className="font-semibold text-xs text-slate-900">{target.label}</div>
+                    <div className="text-[11px] text-slate-500 mt-1 leading-relaxed">{target.desc}</div>
                   </button>
                 ))}
               </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-2">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
                 <div>
-                  <label className="block text-xs font-bold text-slate-700 uppercase tracking-wider mb-1">
+                  <label className="block text-xs font-semibold text-slate-700 mb-1.5">
                     Default Assignee Name
                   </label>
                   <input
                     type="text"
                     value={assigneeName}
                     onChange={(e) => setAssigneeName(e.target.value)}
-                    className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs text-slate-900 focus:outline-hidden"
+                    className="w-full px-3 py-2 bg-white border border-slate-200 rounded-xl text-xs text-slate-900 focus:border-[#00C6A6] focus:outline-hidden"
                   />
                 </div>
                 <div>
-                  <label className="block text-xs font-bold text-slate-700 uppercase tracking-wider mb-1">
+                  <label className="block text-xs font-semibold text-slate-700 mb-1.5">
                     Default Assignee Email
                   </label>
                   <input
                     type="email"
                     value={assigneeEmail}
                     onChange={(e) => setAssigneeEmail(e.target.value)}
-                    className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs text-slate-900 focus:outline-hidden"
+                    className="w-full px-3 py-2 bg-white border border-slate-200 rounded-xl text-xs text-slate-900 focus:border-[#00C6A6] focus:outline-hidden"
                   />
                 </div>
               </div>
@@ -320,7 +316,7 @@ export const AutomaticFollowUpModal: React.FC<AutomaticFollowUpModalProps> = ({
           {step === 4 && (
             <div className="space-y-4">
               <div>
-                <h4 className="text-sm font-extrabold text-slate-900">Step 4: When should it be completed?</h4>
+                <h4 className="text-sm font-semibold text-slate-900">Step 4: When should it be completed?</h4>
                 <p className="text-xs text-slate-500 mt-0.5">
                   Set the expected response time and late task reminder.
                 </p>
@@ -332,28 +328,28 @@ export const AutomaticFollowUpModal: React.FC<AutomaticFollowUpModalProps> = ({
                     key={opt.hours}
                     type="button"
                     onClick={() => setCompleteWithinHours(opt.hours)}
-                    className={`p-3.5 rounded-2xl border text-left transition-all cursor-pointer ${
+                    className={`p-3.5 rounded-xl border text-left transition-colors cursor-pointer ${
                       completeWithinHours === opt.hours
-                        ? 'border-[#008972] bg-[#008972]/5 ring-2 ring-[#008972]/30 shadow-xs'
+                        ? 'border-[#00C6A6] bg-[#00C6A6]/[0.05] ring-1 ring-[#00C6A6]/30'
                         : 'border-slate-200 bg-white hover:bg-slate-50'
                     }`}
                   >
-                    <div className="font-bold text-xs text-slate-900">{opt.label}</div>
-                    <div className="text-[11px] text-slate-500 mt-1">{opt.desc}</div>
+                    <div className="font-semibold text-xs text-slate-900">{opt.label}</div>
+                    <div className="text-[11px] text-slate-500 mt-1 leading-relaxed">{opt.desc}</div>
                   </button>
                 ))}
               </div>
 
               {/* What happens if the task is late? */}
-              <div className="p-4 bg-amber-50/70 border border-amber-200 rounded-2xl space-y-2">
-                <div className="flex items-center space-x-2 text-xs font-bold text-amber-900">
+              <div className="p-4 bg-amber-50/60 border border-amber-200/80 rounded-xl space-y-2">
+                <div className="flex items-center gap-2 text-xs font-semibold text-amber-900">
                   <AlertTriangle className="w-4 h-4 text-amber-600" />
                   <span>What happens if this task is late?</span>
                 </div>
-                <p className="text-[11px] text-amber-800">
-                  If this follow-up is not completed within {completeWithinHours} hours, it will automatically appear in the <strong>Overdue (Needs Attention)</strong> view, and send an escalation reminder.
+                <p className="text-xs text-amber-800 leading-relaxed">
+                  If this follow-up is not completed within {completeWithinHours} hours, it will automatically appear in the <strong>Overdue</strong> view and send an escalation reminder.
                 </p>
-                <label className="flex items-center space-x-2 text-xs text-amber-900 font-semibold cursor-pointer pt-1">
+                <label className="flex items-center gap-2 text-xs text-amber-900 font-medium cursor-pointer pt-1">
                   <input
                     type="checkbox"
                     checked={lateEscalation}
@@ -368,13 +364,13 @@ export const AutomaticFollowUpModal: React.FC<AutomaticFollowUpModalProps> = ({
         </div>
 
         {/* Footer Navigation */}
-        <div className="p-4 bg-slate-50 border-t border-slate-100 flex items-center justify-between">
+        <div className="px-6 py-4 bg-slate-50/70 border-t border-slate-200 flex items-center justify-between">
           <div>
             {step > 1 ? (
               <button
                 type="button"
                 onClick={() => setStep((step - 1) as any)}
-                className="px-4 py-2 text-xs font-bold text-slate-600 hover:text-slate-800 bg-white border border-slate-200 rounded-xl cursor-pointer flex items-center space-x-1.5"
+                className="px-4 py-2 text-xs font-medium text-slate-700 hover:text-slate-900 bg-white hover:bg-slate-50 border border-slate-200 rounded-xl cursor-pointer inline-flex items-center gap-1.5"
               >
                 <ArrowLeft className="w-3.5 h-3.5" />
                 <span>Back</span>
@@ -383,7 +379,7 @@ export const AutomaticFollowUpModal: React.FC<AutomaticFollowUpModalProps> = ({
               <button
                 type="button"
                 onClick={onClose}
-                className="px-4 py-2 text-xs font-bold text-slate-500 hover:text-slate-700 bg-slate-100 rounded-xl cursor-pointer"
+                className="px-4 py-2 text-xs font-medium text-slate-600 hover:text-slate-900 bg-white hover:bg-slate-50 border border-slate-200 rounded-xl cursor-pointer"
               >
                 Cancel
               </button>
@@ -395,7 +391,7 @@ export const AutomaticFollowUpModal: React.FC<AutomaticFollowUpModalProps> = ({
               <button
                 type="button"
                 onClick={() => setStep((step + 1) as any)}
-                className="px-5 py-2 text-xs font-bold text-white bg-slate-900 hover:bg-slate-800 rounded-xl shadow-xs cursor-pointer flex items-center space-x-1.5"
+                className="px-5 py-2 text-xs font-semibold text-white bg-[#00C6A6] hover:bg-[#00a88d] rounded-xl cursor-pointer inline-flex items-center gap-1.5"
               >
                 <span>Continue</span>
                 <ArrowRight className="w-3.5 h-3.5" />
@@ -404,7 +400,7 @@ export const AutomaticFollowUpModal: React.FC<AutomaticFollowUpModalProps> = ({
               <button
                 type="button"
                 onClick={handleFinish}
-                className="px-6 py-2.5 text-xs font-bold text-white bg-[#008972] hover:bg-[#00705d] rounded-xl shadow-xs cursor-pointer flex items-center space-x-1.5"
+                className="px-5 py-2 text-xs font-semibold text-white bg-[#00C6A6] hover:bg-[#00a88d] rounded-xl cursor-pointer inline-flex items-center gap-1.5"
               >
                 <CheckSquare className="w-4 h-4" />
                 <span>Save Automatic Follow-Up</span>

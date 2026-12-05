@@ -1,302 +1,447 @@
-import React from 'react';
-import { 
-  DollarSign, 
-  CreditCard, 
-  TrendingUp, 
-  AlertCircle, 
-  Lock, 
-  ArrowUpRight, 
-  ChevronRight, 
-  PieChart, 
-  Wallet, 
-  Receipt, 
-  ShieldCheck,
-  Building
+import React, { useMemo, useState } from 'react';
+import {
+  AlertCircle,
+  Lock,
+  ChevronRight,
+  Search,
+  ExternalLink
 } from 'lucide-react';
-import { Booking, CurrencyCode, User } from '../../../types';
-import { displayCurrencyService, formatDisplayMoney } from '../../../services/displayCurrencyService';
-import { resolveAuthoritativeBookingFinancials } from '../../../services/bookingManualDiscountEngine';
+import {
+  AuthoritativeFinancialSnapshot,
+  DashboardNavigationFilter,
+  PaymentDueGroup,
+  formatReadableDateGB
+} from '../../../services/dashboardMetricsService';
+import { formatDisplayMoney } from '../../../services/displayCurrencyService';
 
 interface FinancialSnapshotSectionProps {
-  bookings: Booking[];
-  currency: CurrencyCode;
-  currentUser: User | null;
-  onNavigate: (section: string, subTab?: string, recordId?: string) => void;
+  snapshot: AuthoritativeFinancialSnapshot;
+  columnSpan?: 'full' | 'half';
+  onNavigate: (
+    section: string,
+    subTab?: string,
+    recordId?: string,
+    filterPreset?: DashboardNavigationFilter
+  ) => void;
 }
 
+type DueTabKey = 'ALL_DUE' | PaymentDueGroup;
+
+const DUE_TABS: { id: DueTabKey; label: string }[] = [
+  { id: 'ALL_DUE', label: 'All Payment Due' },
+  { id: 'OVERDUE', label: 'Overdue' },
+  { id: 'DUE_TODAY', label: 'Due Today' },
+  { id: 'DUE_NEXT_7_DAYS', label: 'Next 7 Days' },
+  { id: 'UPCOMING', label: 'Upcoming' },
+  { id: 'NO_PAYMENT_DUE', label: 'Settled / No Due' }
+];
+
+const PAGE_SIZE = 8;
+
 export const FinancialSnapshotSection: React.FC<FinancialSnapshotSectionProps> = ({
-  bookings,
-  currency,
-  currentUser,
+  snapshot,
+  columnSpan = 'full',
   onNavigate
 }) => {
-  // Role authorization check: Admin, Finance, or explicit canAccessFinancials flag
-  const isAuthorized = currentUser 
-    ? (currentUser.role === 'ADMIN' || currentUser.role === 'FINANCE' || currentUser.permissions?.canAccessFinancials === true)
-    : false;
+  const [activeDueTab, setActiveDueTab] = useState<DueTabKey>('ALL_DUE');
+  const [searchQuery, setSearchQuery] = useState<string>('');
+  const [page, setPage] = useState<number>(1);
 
-  // Aggregate authoritative metrics across all bookings in selected currency
-  const activeBookings = bookings.filter(b => b.status !== 'CANCELLED');
-  const confirmedBookings = activeBookings.filter(b => b.status === 'CONFIRMED');
+  const allRatesUnavailable =
+    snapshot.hasUnavailableRates &&
+    snapshot.convertedCount === 0 &&
+    snapshot.activeBookingsCount > 0;
 
-  let totalGrossBookingValue = 0;
-  let totalReceivedPayments = 0;
-  let totalOutstandingReceivables = 0;
-  let totalOverdueReceivables = 0;
-  let totalSupplierPayables = 0;
-  let depositPaymentsReceived = 0;
-  let balancePaymentsPending = 0;
-  let unavailableRatesCount = 0;
-  let convertedRecordsCount = 0;
-
-  const todayStr = new Date().toISOString().split('T')[0];
-
-  activeBookings.forEach(b => {
-    const fin = resolveAuthoritativeBookingFinancials(b);
-    const bookingCurrency = fin.currency || b.currency || 'USD';
-    const sellingPrice = fin.current_selling_price;
-    const sellingConv = displayCurrencyService.convertForDisplay(sellingPrice, bookingCurrency, currency);
-    if (sellingConv.status === 'UNAVAILABLE' || sellingConv.convertedAmount === null) {
-      unavailableRatesCount += 1;
-    } else {
-      convertedRecordsCount += 1;
-      totalGrossBookingValue += sellingConv.convertedAmount;
+  const formatMoney = (val: number, curr = snapshot.currency, fxUnavailable = false) => {
+    if (allRatesUnavailable || fxUnavailable) {
+      return `${curr} ${Number(val || 0).toLocaleString()} (FX N/A)`;
     }
+    return formatDisplayMoney(val, curr);
+  };
 
-    // Payments received calculation (authoritative verified payments)
-    if (fin.verifiedPaidAmount > 0) {
-      const paidConv = displayCurrencyService.convertForDisplay(fin.verifiedPaidAmount, bookingCurrency, currency);
-      if (paidConv.status !== 'UNAVAILABLE' && paidConv.convertedAmount !== null) {
-        totalReceivedPayments += paidConv.convertedAmount;
-      } else {
-        unavailableRatesCount += 1;
+  const filteredRows = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    return snapshot.paymentDueRows.filter((row) => {
+      if (activeDueTab === 'ALL_DUE') {
+        if (row.dueGroup === 'NO_PAYMENT_DUE') return false;
+      } else if (row.dueGroup !== activeDueTab) {
+        return false;
       }
-    }
 
-    // Outstanding calculation (strictly derived from current_selling_price - verifiedPaidAmount)
-    if (fin.outstandingBalance > 0) {
-      const remConv = displayCurrencyService.convertForDisplay(fin.outstandingBalance, bookingCurrency, currency);
-      if (remConv.status !== 'UNAVAILABLE' && remConv.convertedAmount !== null) {
-        totalOutstandingReceivables += remConv.convertedAmount;
-        const isOverdue = b.paymentStatus === 'OVERDUE' || (b.paymentCutoffDate && b.paymentCutoffDate < todayStr);
-        if (isOverdue) {
-          totalOverdueReceivables += remConv.convertedAmount;
-        }
-      } else {
-        unavailableRatesCount += 1;
+      if (q) {
+        const hay = `${row.bookingReference} ${row.clientName} ${row.agencyName} ${row.destination} ${row.instalmentLabel} ${row.paymentStatus}`.toLowerCase();
+        if (!hay.includes(q)) return false;
       }
-    }
-
-    // Schedule breakdown (synchronized payment schedule tranches)
-    const scheduleInstallments = fin.paymentSchedule?.installments || [];
-    scheduleInstallments.forEach(tranche => {
-      const trConv = displayCurrencyService.convertForDisplay(tranche.amount || 0, bookingCurrency, currency);
-      if (trConv.status === 'UNAVAILABLE' || trConv.convertedAmount === null) {
-        unavailableRatesCount += 1;
-        return;
-      }
-      const trancheConverted = trConv.convertedAmount;
-      const titleLower = (tranche.title || '').toLowerCase();
-      if (tranche.status === 'PAID') {
-        if (titleLower.includes('deposit') || tranche.installmentNumber === 1) {
-          depositPaymentsReceived += trancheConverted;
-        }
-      } else {
-        if (titleLower.includes('balance') || tranche.installmentNumber > 1) {
-          balancePaymentsPending += trancheConverted;
-        }
-      }
+      return true;
     });
+  }, [snapshot.paymentDueRows, activeDueTab, searchQuery]);
 
-    // Internal supplier cost calculation (strictly for authorized roles; locked Supplier Nett Cost)
-    if (isAuthorized && fin.supplierNettCost > 0) {
-      const costConv = displayCurrencyService.convertForDisplay(fin.supplierNettCost, bookingCurrency, currency);
-      if (costConv.status !== 'UNAVAILABLE' && costConv.convertedAmount !== null) {
-        totalSupplierPayables += costConv.convertedAmount;
-      } else {
-        unavailableRatesCount += 1;
-      }
-    }
-  });
+  const totalPages = Math.max(1, Math.ceil(filteredRows.length / PAGE_SIZE));
+  const safePage = Math.min(page, totalPages);
+  const pageRows = filteredRows.slice((safePage - 1) * PAGE_SIZE, safePage * PAGE_SIZE);
 
-  const allRatesUnavailable = unavailableRatesCount > 0 && convertedRecordsCount === 0 && activeBookings.length > 0;
-  const formatSnapshotMoney = (val: number) => allRatesUnavailable ? 'FX Unavailable' : formatDisplayMoney(val, currency);
+  const allDueCount =
+    snapshot.dueGroupCounts.OVERDUE +
+    snapshot.dueGroupCounts.DUE_TODAY +
+    snapshot.dueGroupCounts.DUE_NEXT_7_DAYS +
+    snapshot.dueGroupCounts.UPCOMING;
 
-  const estimatedGrossMargin = totalGrossBookingValue - totalSupplierPayables;
-  const marginPercentage = totalGrossBookingValue > 0 
-    ? Math.round((estimatedGrossMargin / totalGrossBookingValue) * 100) 
-    : 0;
-
-  const collectionRate = totalGrossBookingValue > 0
-    ? Math.round((totalReceivedPayments / totalGrossBookingValue) * 100)
-    : 0;
+  if (!snapshot.isAuthorized) {
+    return (
+      <div
+        id="cms-financial-snapshot-section"
+        className="p-8 bg-slate-50 rounded-xl border border-slate-200 text-center space-y-2.5"
+      >
+        <Lock className="w-5 h-5 text-slate-400 mx-auto" />
+        <h3 className="text-sm font-bold text-slate-900">Financial Snapshot Restricted</h3>
+        <p className="text-xs text-slate-500 max-w-md mx-auto">
+          Booking revenue, verified receipts, instalment balances, supplier payables, and margin figures are restricted to authorised Admin and Finance users.
+        </p>
+      </div>
+    );
+  }
 
   return (
-    <section id="cms-financial-snapshot-section" className="bg-white rounded-3xl border border-slate-200/90 p-5 sm:p-7 shadow-xs space-y-6">
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-slate-100 pb-4">
-        <div>
-          <div className="flex items-center space-x-2.5">
-            <div className="w-8 h-8 rounded-xl bg-emerald-50 text-emerald-600 flex items-center justify-center font-bold">
-              <DollarSign className="w-4 h-4" />
-            </div>
-            <h2 className="text-base sm:text-lg font-extrabold text-slate-900 tracking-tight">
-              Authoritative Financial Snapshot
-            </h2>
+    <div id="cms-financial-snapshot-section" className="space-y-5">
+      {/* Reconciliation or FX Warning Strip */}
+      {(snapshot.reconciliationIssuesCount > 0 || snapshot.hasUnavailableRates) && (
+        <div className="px-3.5 py-2.5 rounded-xl bg-amber-50 border border-amber-200 flex flex-wrap items-center justify-between gap-2 text-xs text-amber-900">
+          <div className="flex items-center gap-2">
+            <AlertCircle className="w-4 h-4 text-amber-600 shrink-0" />
+            <span>
+              {snapshot.reconciliationIssuesCount > 0 && (
+                <strong className="font-semibold">
+                  {snapshot.reconciliationIssuesCount} booking financial record(s) flagged for review.
+                </strong>
+              )}
+              {snapshot.reconciliationIssuesCount > 0 && snapshot.hasUnavailableRates ? ' ' : ''}
+              {snapshot.hasUnavailableRates && (
+                <span>
+                  {snapshot.unavailableCount} currency conversion(s) could not resolve to {snapshot.currency}.
+                </span>
+              )}
+            </span>
           </div>
-          <p className="text-xs text-slate-500 mt-1">
-            Customer receivables, settlement compliance, deposit tranches and operational payables.
-          </p>
+          <span className="text-[11px] font-medium text-amber-800">
+            Verify in Booking Payments Desk
+          </span>
+        </div>
+      )}
+
+      {/* Primary Financial KPI Row */}
+      <div
+        className={
+          columnSpan === 'half'
+            ? 'grid grid-cols-1 sm:grid-cols-2 gap-3'
+            : 'grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-3.5'
+        }
+      >
+        <div className="p-4 rounded-xl bg-slate-50/70 border border-slate-200/80 space-y-1">
+          <div className="text-xs font-semibold text-slate-500">Confirmed Booking Value</div>
+          <div className="text-xl font-bold text-slate-900 tabular-nums">
+            {formatMoney(snapshot.confirmedBookingValue)}
+          </div>
+          <div className="text-[11px] text-slate-500 tabular-nums">
+            {snapshot.confirmedBookingsCount} confirmed · Active total {formatMoney(snapshot.activeBookingValue)}
+          </div>
         </div>
 
-        <div className="flex items-center space-x-2">
-          {unavailableRatesCount > 0 && (
-            <span className="inline-flex items-center space-x-1 px-2.5 py-1 rounded-xl bg-amber-50 border border-amber-200 text-amber-800 text-[11px] font-bold">
-              <AlertCircle className="w-3.5 h-3.5 text-amber-600" />
-              <span>{unavailableRatesCount} FX rate(s) unavailable</span>
-            </span>
-          )}
-          <button
-            id="btn-goto-finance-ledger"
-            onClick={() => onNavigate('BOOKING_MANAGEMENT', 'PAYMENTS')}
-            className="flex items-center space-x-1 px-3.5 py-1.5 bg-slate-50 hover:bg-slate-100 border border-slate-200 text-slate-700 rounded-xl text-xs font-bold transition-all cursor-pointer"
+        <div className="p-4 rounded-xl bg-slate-50/70 border border-slate-200/80 space-y-1">
+          <div className="text-xs font-semibold text-slate-500">Amount Received (Verified)</div>
+          <div className="text-xl font-bold text-[#008972] tabular-nums">
+            {formatMoney(snapshot.amountReceived)}
+          </div>
+          <div className="text-[11px] text-slate-500 tabular-nums">
+            {snapshot.collectionRate}% collected · Verified receipts only
+          </div>
+        </div>
+
+        <div className="p-4 rounded-xl bg-slate-50/70 border border-slate-200/80 space-y-1">
+          <div className="text-xs font-semibold text-slate-500">Outstanding Balance</div>
+          <div className="text-xl font-bold text-amber-700 tabular-nums">
+            {formatMoney(snapshot.outstandingAmount)}
+          </div>
+          <div className="text-[11px] text-slate-500 tabular-nums">
+            {snapshot.bookingsWithPaymentPendingCount} booking(s) pending payment
+          </div>
+        </div>
+
+        <div className="p-4 rounded-xl bg-slate-50/70 border border-slate-200/80 space-y-1">
+          <div className="text-xs font-semibold text-slate-500">Payments Overdue</div>
+          <div
+            className={`text-xl font-bold tabular-nums ${
+              snapshot.paymentsOverdueAmount > 0 ? 'text-rose-700' : 'text-slate-900'
+            }`}
           >
-            <span>View Payments Ledger</span>
-            <ChevronRight className="w-3.5 h-3.5 text-slate-400" />
-          </button>
+            {formatMoney(snapshot.paymentsOverdueAmount)}
+          </div>
+          <div className="text-[11px] text-slate-500 tabular-nums">
+            {snapshot.overdueTranchesCount} overdue · {formatMoney(snapshot.paymentsDueTodayAmount)} due today
+          </div>
         </div>
       </div>
 
-      {!isAuthorized ? (
-        /* Role-gated fallback */
-        <div className="p-8 bg-slate-50 rounded-2xl border border-slate-200 text-center space-y-3">
-          <div className="w-12 h-12 rounded-2xl bg-slate-100 text-slate-500 flex items-center justify-center mx-auto border border-slate-200">
-            <Lock className="w-6 h-6" />
+      {/* Secondary Due Horizon + Collection & Margin Strip */}
+      <div
+        className={
+          columnSpan === 'half'
+            ? 'grid grid-cols-1 gap-3'
+            : 'grid grid-cols-1 lg:grid-cols-3 gap-3.5'
+        }
+      >
+        <div className="p-3.5 rounded-xl bg-white border border-slate-200/80 space-y-2">
+          <div className="flex items-center justify-between text-xs">
+            <span className="font-semibold text-slate-700">Due Horizon Breakdown</span>
+            <span className="text-[11px] text-slate-500 tabular-nums">Next 7d & Upcoming</span>
           </div>
-          <h3 className="text-sm font-extrabold text-slate-800">Financial Ledger Access Restricted</h3>
-          <p className="text-xs text-slate-500 max-w-md mx-auto leading-relaxed">
-            Internal pricing margins, net supplier settlements, and organizational receivables are restricted to Admin and Finance management profiles.
-          </p>
+          <div className="grid grid-cols-2 gap-2 text-xs tabular-nums">
+            <div>
+              <div className="text-[11px] text-slate-500">Due Next 7 Days</div>
+              <div className="font-bold text-slate-900">{formatMoney(snapshot.paymentsDueSoonAmount)}</div>
+              <div className="text-[10px] text-slate-400">{snapshot.dueSoonTranchesCount} instalment(s)</div>
+            </div>
+            <div>
+              <div className="text-[11px] text-slate-500">Upcoming Instalments</div>
+              <div className="font-bold text-slate-900">{formatMoney(snapshot.upcomingInstalmentsAmount)}</div>
+              <div className="text-[10px] text-slate-400">{snapshot.upcomingTranchesCount} instalment(s)</div>
+            </div>
+          </div>
         </div>
-      ) : (
-        <div className="space-y-6">
-          {/* Top 4 Core Financial KPI Blocks */}
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-            {/* 1. Gross Booking Value */}
-            <div className="bg-slate-50/80 rounded-2xl border border-slate-200/80 p-4 space-y-2">
-              <div className="flex items-center justify-between text-xs font-bold text-slate-400">
-                <span>Gross Booking Value</span>
-                <Wallet className="w-4 h-4 text-emerald-600" />
-              </div>
-              <div className={`text-2xl font-black tracking-tight ${allRatesUnavailable ? 'text-amber-700' : 'text-slate-900'}`}>
-                {formatSnapshotMoney(totalGrossBookingValue)}
-              </div>
-              <div className="text-[11px] text-slate-500 flex items-center space-x-1.5">
-                <span>{confirmedBookings.length} confirmed bookings</span>
-              </div>
+
+        <div className="p-3.5 rounded-xl bg-white border border-slate-200/80 space-y-2">
+          <div className="flex items-center justify-between text-xs">
+            <span className="font-semibold text-slate-700">Collection Progress</span>
+            <span className="font-bold text-[#008972] tabular-nums">{snapshot.collectionRate}%</span>
+          </div>
+          <div className="w-full bg-slate-100 h-2 rounded-full overflow-hidden flex">
+            <div
+              style={{ width: `${Math.min(100, snapshot.collectionRate)}%` }}
+              className="bg-[#00C6A6] h-full"
+            />
+            <div
+              style={{ width: `${Math.min(100, Math.max(0, 100 - snapshot.collectionRate))}%` }}
+              className="bg-amber-400 h-full"
+            />
+          </div>
+          <div className="flex items-center justify-between text-[11px] text-slate-500 tabular-nums">
+            <span>Received: {formatMoney(snapshot.amountReceived)}</span>
+            <span>Due: {formatMoney(snapshot.outstandingAmount)}</span>
+          </div>
+        </div>
+
+        <div className="p-3.5 rounded-xl bg-white border border-slate-200/80 space-y-2">
+          <div className="flex items-center justify-between text-xs">
+            <span className="font-semibold text-slate-700">Supplier Payables & Margin</span>
+            <span className="font-bold text-slate-900 tabular-nums">{snapshot.marginPercentage}% est.</span>
+          </div>
+          <div className="grid grid-cols-2 gap-2 text-xs tabular-nums">
+            <div>
+              <div className="text-[11px] text-slate-500">Supplier Cost Base</div>
+              <div className="font-bold text-slate-800">{formatMoney(snapshot.supplierPayables)}</div>
+            </div>
+            <div>
+              <div className="text-[11px] text-slate-500">Est. Gross Margin</div>
+              <div className="font-bold text-[#008972]">{formatMoney(snapshot.estimatedGrossMargin)}</div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      {/* Booking & Payment Due Visibility Table */}
+      <div className="space-y-3 pt-1">
+        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+          <div>
+            <h3 className="text-xs sm:text-sm font-bold text-slate-900">
+              Booking & Payment Due Schedule
+            </h3>
+            <p className="text-[11px] text-slate-500">
+              Authoritative instalments and booking balances synced to Booking Payment Schedules.
+            </p>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="relative">
+              <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
+              <input
+                type="text"
+                id="financial-due-search-input"
+                value={searchQuery}
+                onChange={(e) => {
+                  setSearchQuery(e.target.value);
+                  setPage(1);
+                }}
+                placeholder="Search booking, client, agency..."
+                className="pl-8 pr-3 py-1.5 bg-slate-50 border border-slate-200 rounded-lg text-xs text-slate-800 placeholder:text-slate-400 focus:bg-white focus:border-[#00C6A6] outline-hidden w-56"
+              />
             </div>
 
-            {/* 2. Received Payments */}
-            <div className="bg-slate-50/80 rounded-2xl border border-slate-200/80 p-4 space-y-2">
-              <div className="flex items-center justify-between text-xs font-bold text-slate-400">
-                <span>Realized Receipts</span>
-                <Receipt className="w-4 h-4 text-[#008972]" />
-              </div>
-              <div className={`text-2xl font-black tracking-tight ${allRatesUnavailable ? 'text-amber-700' : 'text-[#008972]'}`}>
-                {formatSnapshotMoney(totalReceivedPayments)}
-              </div>
-              <div className="text-[11px] text-slate-500 flex items-center space-x-1.5">
-                <span className="font-bold text-emerald-700">{collectionRate}% collection rate</span>
-              </div>
+            <button
+              type="button"
+              id="btn-goto-finance-ledger"
+              onClick={() => onNavigate('BOOKING_MANAGEMENT', 'BOOKINGS')}
+              className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-slate-50 hover:bg-slate-100 border border-slate-200 text-xs font-semibold text-slate-700 cursor-pointer"
+            >
+              <span>All Bookings</span>
+              <ChevronRight className="w-3.5 h-3.5 text-slate-400" />
+            </button>
+          </div>
+        </div>
+
+        {/* Due Date Group Tabs */}
+        <div className="flex flex-wrap items-center gap-1.5">
+          {DUE_TABS.map((tab) => {
+            const count =
+              tab.id === 'ALL_DUE' ? allDueCount : snapshot.dueGroupCounts[tab.id];
+            const isSelected = activeDueTab === tab.id;
+            return (
+              <button
+                key={tab.id}
+                type="button"
+                id={`fin-due-tab-${tab.id.toLowerCase()}`}
+                onClick={() => {
+                  setActiveDueTab(tab.id);
+                  setPage(1);
+                }}
+                className={`px-2.5 py-1.5 rounded-lg text-xs font-semibold transition-colors cursor-pointer tabular-nums ${
+                  isSelected
+                    ? 'bg-slate-900 text-white'
+                    : tab.id === 'OVERDUE' && count > 0
+                      ? 'bg-rose-50 hover:bg-rose-100 text-rose-800 border border-rose-200'
+                      : 'bg-slate-50 hover:bg-slate-100 text-slate-600 border border-slate-200/80'
+                }`}
+              >
+                {tab.label} ({count})
+              </button>
+            );
+          })}
+        </div>
+
+        {/* Structured Table */}
+        {filteredRows.length === 0 ? (
+          <div className="py-8 px-4 text-center rounded-xl bg-slate-50/70 border border-slate-200/70 text-xs text-slate-500">
+            No booking payment records match this filter.
+          </div>
+        ) : (
+          <div className="border border-slate-200/90 rounded-xl overflow-hidden">
+            <div className="overflow-x-auto">
+              <table className="w-full text-left border-collapse text-xs">
+                <thead>
+                  <tr className="bg-slate-50 border-b border-slate-200 text-[11px] font-semibold text-slate-500 uppercase tracking-wider">
+                    <th className="py-2.5 px-3 whitespace-nowrap">Booking ID</th>
+                    <th className="py-2.5 px-3 whitespace-nowrap">Client / Agency</th>
+                    <th className="py-2.5 px-3 whitespace-nowrap">Destination</th>
+                    <th className="py-2.5 px-3 whitespace-nowrap">Due Date</th>
+                    <th className="py-2.5 px-3 whitespace-nowrap">Instalment</th>
+                    <th className="py-2.5 px-3 whitespace-nowrap text-right">Due Amount</th>
+                    <th className="py-2.5 px-3 whitespace-nowrap text-right">Paid</th>
+                    <th className="py-2.5 px-3 whitespace-nowrap text-right">Outstanding</th>
+                    <th className="py-2.5 px-3 whitespace-nowrap">Status</th>
+                    <th className="py-2.5 px-3 whitespace-nowrap text-right">Action</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100 bg-white">
+                  {pageRows.map((row) => {
+                    const statusColor =
+                      row.paymentStatus === 'OVERDUE'
+                        ? 'text-rose-700 font-bold'
+                        : row.paymentStatus === 'DUE_TODAY'
+                          ? 'text-amber-700 font-bold'
+                          : row.paymentStatus === 'REVIEW_REQUIRED'
+                            ? 'text-amber-800 font-bold'
+                            : row.paymentStatus === 'PAID'
+                              ? 'text-[#008972] font-semibold'
+                              : 'text-slate-700 font-semibold';
+
+                    return (
+                      <tr key={row.id} className="hover:bg-slate-50/70 transition-colors">
+                        <td className="py-2.5 px-3 font-mono font-semibold text-slate-900 whitespace-nowrap">
+                          {row.bookingReference}
+                        </td>
+                        <td className="py-2.5 px-3 min-w-[150px]">
+                          <div className="font-semibold text-slate-900 truncate max-w-[200px]">
+                            {row.clientName}
+                          </div>
+                          <div className="text-[11px] text-slate-500 truncate max-w-[200px]">
+                            {row.agencyName}
+                          </div>
+                        </td>
+                        <td className="py-2.5 px-3 text-slate-700 whitespace-nowrap">
+                          {row.destination}
+                        </td>
+                        <td className="py-2.5 px-3 whitespace-nowrap tabular-nums text-slate-700">
+                          {row.dueDate ? formatReadableDateGB(row.dueDate) : 'Not scheduled'}
+                        </td>
+                        <td className="py-2.5 px-3 text-slate-700 whitespace-nowrap">
+                          {row.instalmentLabel}
+                        </td>
+                        <td className="py-2.5 px-3 text-right tabular-nums text-slate-700 whitespace-nowrap">
+                          {formatMoney(row.dueAmount, row.currency, row.fxUnavailable)}
+                        </td>
+                        <td className="py-2.5 px-3 text-right tabular-nums text-[#008972] whitespace-nowrap">
+                          {formatMoney(row.amountPaid, row.currency, row.fxUnavailable)}
+                        </td>
+                        <td className="py-2.5 px-3 text-right tabular-nums font-bold text-slate-900 whitespace-nowrap">
+                          {formatMoney(row.outstandingAmount, row.currency, row.fxUnavailable)}
+                        </td>
+                        <td className="py-2.5 px-3 whitespace-nowrap">
+                          <span className={statusColor} title={row.reviewReason}>
+                            {row.paymentStatus.replace(/_/g, ' ')}
+                          </span>
+                        </td>
+                        <td className="py-2.5 px-3 text-right whitespace-nowrap">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              onNavigate('BOOKING_MANAGEMENT', 'BOOKINGS', row.bookingId, {
+                                bookingDeskSection: 'PAYMENTS'
+                              })
+                            }
+                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-slate-200 bg-white hover:bg-slate-900 hover:border-slate-900 text-slate-700 hover:text-white text-[11px] font-semibold transition-colors cursor-pointer"
+                          >
+                            <span>Open Booking</span>
+                            <ExternalLink className="w-3 h-3" />
+                          </button>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
             </div>
 
-            {/* 3. Outstanding Receivables */}
-            <div className="bg-slate-50/80 rounded-2xl border border-slate-200/80 p-4 space-y-2">
-              <div className="flex items-center justify-between text-xs font-bold text-slate-400">
-                <span>Outstanding Receivables</span>
-                <CreditCard className="w-4 h-4 text-amber-600" />
-              </div>
-              <div className="text-2xl font-black text-amber-700 tracking-tight">
-                {formatSnapshotMoney(totalOutstandingReceivables)}
-              </div>
-              <div className="text-[11px] text-slate-500">
-                {totalOverdueReceivables > 0 ? (
-                  <span className="text-rose-600 font-extrabold flex items-center space-x-1">
-                    <AlertCircle className="w-3 h-3" />
-                    <span>{formatSnapshotMoney(totalOverdueReceivables)} Overdue</span>
+            {/* Pagination Footer */}
+            {filteredRows.length > PAGE_SIZE && (
+              <div className="px-3.5 py-2.5 bg-slate-50 border-t border-slate-200/80 flex items-center justify-between text-xs text-slate-600 tabular-nums">
+                <span>
+                  Showing {(safePage - 1) * PAGE_SIZE + 1}–
+                  {Math.min(safePage * PAGE_SIZE, filteredRows.length)} of {filteredRows.length} records
+                </span>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    disabled={safePage <= 1}
+                    onClick={() => setPage((p) => Math.max(1, p - 1))}
+                    className="px-2.5 py-1 rounded-md border border-slate-200 bg-white hover:bg-slate-100 disabled:opacity-40 cursor-pointer font-semibold"
+                  >
+                    Previous
+                  </button>
+                  <span className="px-2 font-semibold text-slate-700">
+                    {safePage} / {totalPages}
                   </span>
-                ) : (
-                  <span className="text-emerald-600 font-bold">No overdue tranches</span>
-                )}
+                  <button
+                    type="button"
+                    disabled={safePage >= totalPages}
+                    onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
+                    className="px-2.5 py-1 rounded-md border border-slate-200 bg-white hover:bg-slate-100 disabled:opacity-40 cursor-pointer font-semibold"
+                  >
+                    Next
+                  </button>
+                </div>
               </div>
-            </div>
-
-            {/* 4. Estimated Ground Margin */}
-            <div className="bg-slate-50/80 rounded-2xl border border-slate-200/80 p-4 space-y-2">
-              <div className="flex items-center justify-between text-xs font-bold text-slate-400">
-                <span>Estimated Gross Margin</span>
-                <TrendingUp className="w-4 h-4 text-purple-600" />
-              </div>
-              <div className="text-2xl font-black text-purple-900 tracking-tight">
-                {marginPercentage}%
-              </div>
-              <div className="text-[11px] text-slate-500">
-                <span>Est. Net {formatSnapshotMoney(estimatedGrossMargin)}</span>
-              </div>
-            </div>
+            )}
           </div>
-
-          {/* Cashflow & Tranche Breakdown Progress Bars */}
-          <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
-            {/* Progress: Collection Status */}
-            <div className="p-4 bg-slate-50/60 rounded-2xl border border-slate-200/80 space-y-3">
-              <div className="flex items-center justify-between text-xs font-extrabold text-slate-800">
-                <span>Client Collection Health</span>
-                <span className="text-emerald-700">{collectionRate}% Received</span>
-              </div>
-              <div className="w-full bg-slate-200 h-2.5 rounded-full overflow-hidden flex">
-                <div 
-                  style={{ width: `${Math.min(100, collectionRate)}%` }} 
-                  className="bg-[#008972] h-full"
-                  title={`Collected: ${formatSnapshotMoney(totalReceivedPayments)}`}
-                />
-                <div 
-                  style={{ width: `${Math.min(100, Math.max(0, 100 - collectionRate))}%` }} 
-                  className="bg-amber-400 h-full"
-                  title={`Pending: ${formatSnapshotMoney(totalOutstandingReceivables)}`}
-                />
-              </div>
-              <div className="flex items-center justify-between text-[11px] text-slate-500">
-                <span className="flex items-center space-x-1.5">
-                  <span className="w-2 h-2 rounded-full bg-[#008972]" />
-                  <span>Collected: {formatSnapshotMoney(totalReceivedPayments)}</span>
-                </span>
-                <span className="flex items-center space-x-1.5">
-                  <span className="w-2 h-2 rounded-full bg-amber-400" />
-                  <span>Pending: {formatSnapshotMoney(totalOutstandingReceivables)}</span>
-                </span>
-              </div>
-            </div>
-
-            {/* Supplier Payables Commitment */}
-            <div className="p-4 bg-slate-50/60 rounded-2xl border border-slate-200/80 space-y-3">
-              <div className="flex items-center justify-between text-xs font-extrabold text-slate-800">
-                <span>Supplier Payables Commitment</span>
-                <span className="text-slate-600 font-mono text-xs">{formatSnapshotMoney(totalSupplierPayables)}</span>
-              </div>
-              <div className="w-full bg-slate-200 h-2.5 rounded-full overflow-hidden flex">
-                <div 
-                  style={{ width: `${Math.min(100, Math.max(10, Math.round((totalSupplierPayables / (totalGrossBookingValue || 1)) * 100)))}%` }} 
-                  className="bg-slate-700 h-full"
-                />
-              </div>
-              <div className="flex items-center justify-between text-[11px] text-slate-500">
-                <span>Hotels, ground transport, activities & guides</span>
-                <span className="font-bold text-slate-700">Contracted Cost Base</span>
-              </div>
-            </div>
-          </div>
-        </div>
-      )}
-    </section>
+        )}
+      </div>
+    </div>
   );
 };

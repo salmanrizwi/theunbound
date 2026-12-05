@@ -1,20 +1,16 @@
 import React, { useState } from 'react';
-import { 
-  BarChart3, 
-  TrendingUp, 
-  MapPin, 
-  Package, 
-  Layers, 
-  ArrowRight, 
-  Calendar,
-  DollarSign,
+import {
+  MapPin,
+  Package,
+  Layers,
   Compass,
-  CheckCircle2,
-  ChevronRight
+  AlertCircle
 } from 'lucide-react';
-import { 
-  BusinessPerformanceData, 
-  PerformanceGranularity 
+import {
+  BusinessPerformanceData,
+  DashboardNavigationFilter,
+  PerformanceGranularity,
+  formatReadableDateGB
 } from '../../../services/dashboardMetricsService';
 import { CurrencyCode } from '../../../types';
 import { CurrencyEngine } from '../../../services/currencyEngine';
@@ -24,132 +20,219 @@ interface BusinessPerformanceSectionProps {
   onSelectGranularity: (granularity: PerformanceGranularity) => void;
   baseCurrency: CurrencyCode;
   isAuthorizedForFinance: boolean;
-  onNavigate: (section: string, subTab?: string) => void;
+  columnSpan?: 'full' | 'half';
+  isLoading?: boolean;
+  errorMessage?: string | null;
+  onNavigate: (
+    section: string,
+    subTab?: string,
+    recordId?: string,
+    filterPreset?: DashboardNavigationFilter
+  ) => void;
 }
+
+const INTERVAL_OPTIONS: { id: PerformanceGranularity; label: string }[] = [
+  { id: 'DAILY', label: 'Daily' },
+  { id: 'WEEKLY', label: 'Weekly' },
+  { id: 'MONTHLY', label: 'Monthly' },
+  { id: 'QUARTERLY', label: 'Quarterly' },
+  { id: 'YEARLY', label: 'Yearly' }
+];
 
 export const BusinessPerformanceSection: React.FC<BusinessPerformanceSectionProps> = ({
   performance,
   onSelectGranularity,
   baseCurrency,
   isAuthorizedForFinance,
-  onNavigate
+  columnSpan = 'full',
+  isLoading = false,
+  errorMessage = null
 }) => {
   const [activeRankingsTab, setActiveRankingsTab] = useState<'DESTINATIONS' | 'PRODUCTS'>('DESTINATIONS');
   const fx = CurrencyEngine.getInstance();
-  const { timeline, funnel, rankings, granularity } = performance;
+  const { timeline, funnel, rankings, granularity, reportingContext } = performance;
 
-  // Compute max values for proportional bar scaling
-  const maxBookingCount = Math.max(...timeline.map(t => t.bookingsCount), 1);
-  const maxLeadsCount = Math.max(...timeline.map(t => t.leadsCount), 1);
-  const maxQuotesCount = Math.max(...timeline.map(t => t.quotesCount), 1);
+  const totalLeadsInWindow = timeline.reduce((s, b) => s + b.leadsCount, 0);
+  const totalQuotesInWindow = timeline.reduce((s, b) => s + b.quotesCount, 0);
+  const totalBookingsInWindow = timeline.reduce((s, b) => s + b.bookingsCount, 0);
+  const hasAnyActivity =
+    totalLeadsInWindow > 0 || totalQuotesInWindow > 0 || totalBookingsInWindow > 0;
+
+  const maxBucketValue = Math.max(
+    ...timeline.map((t) => Math.max(t.bookingsCount, t.leadsCount, t.quotesCount)),
+    1
+  );
+
+  if (errorMessage) {
+    return (
+      <div className="p-5 rounded-xl bg-rose-50 border border-rose-200 flex items-center gap-3 text-xs text-rose-800">
+        <AlertCircle className="w-4 h-4 shrink-0 text-rose-600" />
+        <div>
+          <div className="font-bold">Reporting query unavailable</div>
+          <div className="text-rose-700 mt-0.5">{errorMessage}</div>
+        </div>
+      </div>
+    );
+  }
 
   return (
-    <section id="cms-business-performance-section" className="bg-white rounded-3xl border border-slate-200/90 p-5 sm:p-7 shadow-xs space-y-6">
-      {/* Section Header with Granularity Switcher */}
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 border-b border-slate-100 pb-4">
-        <div>
-          <div className="flex items-center space-x-2.5">
-            <div className="w-8 h-8 rounded-xl bg-teal-50 text-[#008972] flex items-center justify-center font-bold">
-              <BarChart3 className="w-4 h-4" />
-            </div>
-            <h2 className="text-base sm:text-lg font-extrabold text-slate-900 tracking-tight">
-              Business Performance & Conversion Funnel
-            </h2>
-          </div>
-          <p className="text-xs text-slate-500 mt-1">
-            Authoritative longitudinal trajectory, drop-off dynamics, and destination demand rankings.
-          </p>
+    <div id="cms-business-performance-section" className="space-y-5">
+      {/* Central Reporting Context Bar + Synchronized 5-Interval Selector */}
+      <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 pb-3 border-b border-slate-100">
+        <div className="flex flex-wrap items-center gap-1 bg-slate-50 p-1 rounded-xl border border-slate-200/80 self-start">
+          {INTERVAL_OPTIONS.map((opt) => (
+            <button
+              key={opt.id}
+              type="button"
+              id={`granularity-toggle-${opt.id.toLowerCase()}`}
+              onClick={() => onSelectGranularity(opt.id)}
+              className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors cursor-pointer ${
+                granularity === opt.id
+                  ? 'bg-slate-900 text-white'
+                  : 'text-slate-600 hover:text-slate-900 hover:bg-white'
+              }`}
+            >
+              {opt.label}
+            </button>
+          ))}
         </div>
 
-        <div className="flex items-center gap-2 self-start sm:self-auto">
+        <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-slate-500 tabular-nums">
+          <span>
+            Window:{' '}
+            <strong className="text-slate-800 font-semibold">
+              {formatReadableDateGB(reportingContext.startDate)} – {formatReadableDateGB(reportingContext.endDate)}
+            </strong>
+          </span>
+          <span>·</span>
+          <span>{reportingContext.bucketCount} buckets</span>
+          <span>·</span>
+          <span>TZ: {reportingContext.timezone}</span>
+          <span>·</span>
+          <span>Cancelled excluded</span>
           {performance.hasUnavailableRates && (
-            <span className="px-2.5 py-1 rounded-xl bg-amber-50 border border-amber-200 text-amber-800 text-[11px] font-bold">
-              {performance.unavailableCount} FX rate(s) unavailable
+            <span className="text-amber-700 font-semibold">
+              · {performance.unavailableCount} FX rate(s) N/A
             </span>
           )}
-          {/* Granularity Toggle */}
-          <div className="flex items-center bg-slate-50 p-1 rounded-2xl border border-slate-200/80">
-            {(['DAILY', 'WEEKLY', 'MONTHLY'] as PerformanceGranularity[]).map(g => (
-              <button
-                key={g}
-                id={`granularity-toggle-${g.toLowerCase()}`}
-                onClick={() => onSelectGranularity(g)}
-                className={`px-3 py-1.5 rounded-xl text-xs font-bold transition-all cursor-pointer ${
-                  granularity === g
-                    ? 'bg-white text-slate-900 shadow-2xs font-extrabold'
-                    : 'text-slate-500 hover:text-slate-800'
-                }`}
-              >
-                {g.charAt(0) + g.slice(1).toLowerCase()}
-              </button>
-            ))}
+        </div>
+      </div>
+
+      {/* Synchronized Interval Summary Strip */}
+      <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+        <div className="p-3 rounded-xl bg-slate-50/70 border border-slate-200/80">
+          <div className="text-[11px] font-medium text-slate-500">Leads in Window</div>
+          <div className="text-lg font-bold text-slate-900 tabular-nums mt-0.5">{funnel.leads}</div>
+          <div className="text-[11px] text-slate-500 tabular-nums">
+            Lead conversion: {performance.leadConversionRate}%
+          </div>
+        </div>
+        <div className="p-3 rounded-xl bg-slate-50/70 border border-slate-200/80">
+          <div className="text-[11px] font-medium text-slate-500">Quotations Created</div>
+          <div className="text-lg font-bold text-slate-900 tabular-nums mt-0.5">{funnel.quotes}</div>
+          <div className="text-[11px] text-slate-500 tabular-nums">
+            {funnel.sharedQuotes} shared · {performance.quoteConversionRate}% booked
+          </div>
+        </div>
+        <div className="p-3 rounded-xl bg-slate-50/70 border border-slate-200/80">
+          <div className="text-[11px] font-medium text-slate-500">Active Bookings</div>
+          <div className="text-lg font-bold text-[#008972] tabular-nums mt-0.5">{funnel.bookings}</div>
+          <div className="text-[11px] text-slate-500 tabular-nums">
+            Overall lead → booking: {funnel.overallConversionRate}%
+          </div>
+        </div>
+        <div className="p-3 rounded-xl bg-slate-50/70 border border-slate-200/80">
+          <div className="text-[11px] font-medium text-slate-500">Confirmed Value</div>
+          <div className="text-lg font-bold text-slate-900 tabular-nums mt-0.5">
+            {isAuthorizedForFinance && performance.totalConfirmedRevenue !== undefined
+              ? fx.format(performance.totalConfirmedRevenue, baseCurrency)
+              : 'Restricted'}
+          </div>
+          <div className="text-[11px] text-slate-500 tabular-nums">
+            Confirmed bookings in window
           </div>
         </div>
       </div>
 
-      {/* Trajectory Timeline Visualization */}
+      {/* Trajectory Bar Chart */}
       <div className="space-y-2.5">
-        <div className="flex items-center justify-between text-xs font-bold text-slate-700">
-          <div className="flex items-center space-x-4">
-            <span className="flex items-center space-x-1.5">
-              <span className="w-2.5 h-2.5 rounded-sm bg-[#008972]" />
-              <span className="text-slate-600">Bookings</span>
+        <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+          <div className="flex items-center gap-4 font-medium text-slate-600">
+            <span className="inline-flex items-center gap-1.5">
+              <span className="w-2.5 h-2.5 rounded-xs bg-slate-800" />
+              <span>Leads ({totalLeadsInWindow})</span>
             </span>
-            <span className="flex items-center space-x-1.5">
-              <span className="w-2.5 h-2.5 rounded-sm bg-blue-500" />
-              <span className="text-slate-600">Leads</span>
+            <span className="inline-flex items-center gap-1.5">
+              <span className="w-2.5 h-2.5 rounded-xs bg-slate-400" />
+              <span>Quotes ({totalQuotesInWindow})</span>
             </span>
-            <span className="flex items-center space-x-1.5">
-              <span className="w-2.5 h-2.5 rounded-sm bg-purple-500" />
-              <span className="text-slate-600">Quotes</span>
+            <span className="inline-flex items-center gap-1.5">
+              <span className="w-2.5 h-2.5 rounded-xs bg-[#00C6A6]" />
+              <span>Bookings ({totalBookingsInWindow})</span>
             </span>
           </div>
-          <span className="text-[11px] text-slate-400 font-medium hidden sm:inline">
-            {timeline.length} interval buckets analyzed
+          <span className="text-[11px] text-slate-400">
+            Date basis: created timestamp per entity
           </span>
         </div>
 
-        {timeline.length === 0 ? (
-          <div className="py-12 text-center text-xs text-slate-400">
-            No activity recorded in this date range.
+        {isLoading ? (
+          <div className="h-44 rounded-xl bg-slate-50 border border-slate-100 flex items-center justify-center text-xs text-slate-500">
+            Calculating interval buckets...
+          </div>
+        ) : !hasAnyActivity ? (
+          <div className="py-10 rounded-xl bg-slate-50/70 border border-slate-200/70 text-center space-y-1">
+            <div className="text-xs font-semibold text-slate-700">
+              No leads, quotations, or bookings recorded in this {granularity.toLowerCase()} window
+            </div>
+            <div className="text-[11px] text-slate-500">
+              Switch to Monthly, Quarterly, or Yearly to inspect longer historical trends.
+            </div>
           </div>
         ) : (
-          <div className="overflow-x-auto pb-2">
-            <div className="min-w-[640px] flex items-end justify-between gap-2 h-44 pt-6 px-2 border-b border-slate-100">
-              {timeline.map((bucket, idx) => {
-                const bHeight = Math.max(6, Math.round((bucket.bookingsCount / maxBookingCount) * 110));
-                const lHeight = Math.max(6, Math.round((bucket.leadsCount / maxLeadsCount) * 110));
-                const qHeight = Math.max(6, Math.round((bucket.quotesCount / maxQuotesCount) * 110));
+          <div className="overflow-x-auto pb-1">
+            <div className="min-w-[540px] flex items-end justify-between gap-2 h-44 pt-8 px-2 border-b border-slate-200/80">
+              {timeline.map((bucket) => {
+                const lHeight = bucket.leadsCount > 0 ? Math.max(8, Math.round((bucket.leadsCount / maxBucketValue) * 112)) : 3;
+                const qHeight = bucket.quotesCount > 0 ? Math.max(8, Math.round((bucket.quotesCount / maxBucketValue) * 112)) : 3;
+                const bHeight = bucket.bookingsCount > 0 ? Math.max(8, Math.round((bucket.bookingsCount / maxBucketValue) * 112)) : 3;
 
                 return (
-                  <div key={idx} className="flex-1 flex flex-col items-center gap-1.5 group relative">
-                    {/* Tooltip on hover */}
-                    <div className="absolute -top-12 z-20 hidden group-hover:flex flex-col items-center bg-slate-900 text-white text-[10px] px-2.5 py-1 rounded-lg shadow-xl pointer-events-none whitespace-nowrap">
+                  <div
+                    key={bucket.key}
+                    className="flex-1 flex flex-col items-center gap-1.5 group relative min-w-[36px]"
+                  >
+                    {/* Hover Tooltip */}
+                    <div className="absolute -top-11 z-20 hidden group-hover:flex flex-col items-center bg-slate-900 text-white text-[10px] px-2.5 py-1 rounded-lg shadow-lg pointer-events-none whitespace-nowrap tabular-nums">
                       <div className="font-bold">{bucket.label}</div>
                       <div className="text-slate-300">
-                        {bucket.bookingsCount} Bks · {bucket.leadsCount} Lds · {bucket.quotesCount} Qts
+                        {bucket.leadsCount} Leads · {bucket.quotesCount} Quotes · {bucket.bookingsCount} Bookings
                         {isAuthorizedForFinance && bucket.bookingsValue > 0 && ` · ${fx.format(bucket.bookingsValue, baseCurrency)}`}
                       </div>
                     </div>
 
-                    {/* Bars Stack / Group */}
-                    <div className="w-full flex items-end justify-center space-x-1">
-                      <div 
-                        style={{ height: `${bHeight}px` }} 
-                        className="w-2.5 bg-[#008972] rounded-t-sm transition-all group-hover:bg-[#00C6A6]"
+                    <div className="w-full flex items-end justify-center gap-1">
+                      <div
+                        style={{ height: `${lHeight}px` }}
+                        className={`w-2 rounded-t-xs transition-all ${
+                          bucket.leadsCount > 0 ? 'bg-slate-800 group-hover:bg-slate-700' : 'bg-slate-200'
+                        }`}
                       />
-                      <div 
-                        style={{ height: `${lHeight}px` }} 
-                        className="w-2.5 bg-blue-500 rounded-t-sm transition-all group-hover:bg-blue-400"
+                      <div
+                        style={{ height: `${qHeight}px` }}
+                        className={`w-2 rounded-t-xs transition-all ${
+                          bucket.quotesCount > 0 ? 'bg-slate-400 group-hover:bg-slate-500' : 'bg-slate-200'
+                        }`}
                       />
-                      <div 
-                        style={{ height: `${qHeight}px` }} 
-                        className="w-2.5 bg-purple-500 rounded-t-sm transition-all group-hover:bg-purple-400"
+                      <div
+                        style={{ height: `${bHeight}px` }}
+                        className={`w-2 rounded-t-xs transition-all ${
+                          bucket.bookingsCount > 0 ? 'bg-[#00C6A6] group-hover:bg-[#00a88d]' : 'bg-slate-200'
+                        }`}
                       />
                     </div>
 
-                    {/* Label below bar */}
-                    <span className="text-[10px] font-bold text-slate-500 truncate w-full text-center group-hover:text-slate-900">
+                    <span className="text-[10px] font-medium text-slate-500 truncate w-full text-center tabular-nums">
                       {bucket.label}
                     </span>
                   </div>
@@ -160,124 +243,111 @@ export const BusinessPerformanceSection: React.FC<BusinessPerformanceSectionProp
         )}
       </div>
 
-      {/* Grid: Authoritative Sales Funnel & Destination/Product Demand */}
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 pt-2">
-        {/* Sales Funnel (5 Cols on lg) */}
-        <div className="lg:col-span-5 bg-slate-50/80 rounded-2xl border border-slate-200/80 p-5 space-y-4">
-          <div className="flex items-center justify-between border-b border-slate-200/70 pb-3">
+      {/* Synchronized Funnel + Destination / Product Demand */}
+      <div className={columnSpan === 'half' ? 'grid grid-cols-1 gap-4' : 'grid grid-cols-1 lg:grid-cols-12 gap-5'}>
+        {/* Conversion Funnel */}
+        <div
+          className={`${
+            columnSpan === 'half' ? '' : 'lg:col-span-5'
+          } bg-slate-50/70 rounded-xl border border-slate-200/80 p-4 space-y-3`}
+        >
+          <div className="flex items-center justify-between border-b border-slate-200/70 pb-2.5">
             <div>
-              <h3 className="text-xs sm:text-sm font-extrabold text-slate-900 uppercase tracking-wider">
-                Full Lifecycle Funnel
-              </h3>
-              <p className="text-[11px] text-slate-500">Real transaction progression across stages</p>
+              <h3 className="text-xs font-bold text-slate-900">Lead-to-Booking Conversion Funnel</h3>
+              <p className="text-[11px] text-slate-500">Unique leads · non-cancelled bookings</p>
             </div>
-            <div className="px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 text-[10px] font-extrabold border border-emerald-200">
-              {funnel.overallConversionRate}% Overall
-            </div>
+            <span className="text-xs font-bold text-[#008972] tabular-nums">
+              {funnel.overallConversionRate}% overall
+            </span>
           </div>
 
-          <div className="space-y-3 text-xs">
-            {/* Stage 1: Leads */}
-            <div className="bg-white p-3 rounded-xl border border-slate-200/80 shadow-2xs space-y-1">
-              <div className="flex items-center justify-between font-bold">
-                <span className="text-slate-600">1. Inbound Leads</span>
-                <span className="text-slate-900 text-sm font-black">{funnel.leads}</span>
+          <div className="space-y-2.5 text-xs">
+            {[
+              {
+                step: '1. Inbound Leads (Unique)',
+                count: funnel.leads,
+                pct: 100,
+                barClass: 'bg-slate-800',
+                transition: `↓ ${funnel.leadToQuoteRate}% quoted · ${funnel.dropOffs?.leadToQuote ?? 0} drop-off`
+              },
+              {
+                step: '2. Quotations Generated',
+                count: funnel.quotes,
+                pct: funnel.leads > 0 ? Math.min(100, Math.round(((funnel.quotedLeads ?? funnel.quotes) / funnel.leads) * 100)) : 0,
+                barClass: 'bg-slate-600',
+                transition: `↓ ${funnel.quoteToSharedRate}% shared · ${funnel.dropOffs?.quoteToShared ?? 0} not yet shared`
+              },
+              {
+                step: '3. Shared Quotations',
+                count: funnel.sharedQuotes,
+                pct: funnel.quotes > 0 ? funnel.quoteToSharedRate : 0,
+                barClass: 'bg-slate-500',
+                transition: `↓ ${funnel.sharedToAcceptedRate}% accepted · ${funnel.dropOffs?.sharedToAccepted ?? 0} pending / lost`
+              },
+              {
+                step: '4. Active Bookings',
+                count: funnel.bookings,
+                pct: funnel.overallConversionRate,
+                barClass: 'bg-[#00C6A6]',
+                transition: null
+              }
+            ].map((stage) => (
+              <div key={stage.step} className="space-y-1.5">
+                <div className="bg-white p-2.5 rounded-lg border border-slate-200/80 space-y-1.5">
+                  <div className="flex items-center justify-between">
+                    <span className="font-semibold text-slate-700">{stage.step}</span>
+                    <span className="font-bold text-slate-900 tabular-nums">{stage.count}</span>
+                  </div>
+                  <div className="w-full bg-slate-100 h-1.5 rounded-full overflow-hidden">
+                    <div
+                      style={{ width: `${stage.count > 0 ? Math.max(6, stage.pct) : 0}%` }}
+                      className={`${stage.barClass} h-full rounded-full transition-all`}
+                    />
+                  </div>
+                </div>
+                {stage.transition && (
+                  <div className="text-[11px] text-slate-500 text-center tabular-nums">
+                    {stage.transition}
+                  </div>
+                )}
               </div>
-              <div className="w-full bg-slate-100 h-1.5 rounded-full overflow-hidden">
-                <div className="bg-blue-500 h-full rounded-full w-full" />
-              </div>
-            </div>
-
-            {/* Drop-off 1 */}
-            <div className="flex items-center justify-center text-[10px] font-bold text-slate-400">
-              <span>↓ {funnel.leadToQuoteRate}% converted to quotation</span>
-            </div>
-
-            {/* Stage 2: Quotes */}
-            <div className="bg-white p-3 rounded-xl border border-slate-200/80 shadow-2xs space-y-1">
-              <div className="flex items-center justify-between font-bold">
-                <span className="text-slate-600">2. Quotes Generated</span>
-                <span className="text-slate-900 text-sm font-black">{funnel.quotes}</span>
-              </div>
-              <div className="w-full bg-slate-100 h-1.5 rounded-full overflow-hidden">
-                <div 
-                  style={{ width: `${Math.min(100, Math.max(10, funnel.leadToQuoteRate))}%` }} 
-                  className="bg-purple-500 h-full rounded-full" 
-                />
-              </div>
-            </div>
-
-            {/* Drop-off 2 */}
-            <div className="flex items-center justify-center text-[10px] font-bold text-slate-400">
-              <span>↓ {funnel.quoteToSharedRate}% shared with customer</span>
-            </div>
-
-            {/* Stage 3: Shared Proposals */}
-            <div className="bg-white p-3 rounded-xl border border-slate-200/80 shadow-2xs space-y-1">
-              <div className="flex items-center justify-between font-bold">
-                <span className="text-slate-600">3. Shared Proposals</span>
-                <span className="text-slate-900 text-sm font-black">{funnel.sharedQuotes}</span>
-              </div>
-              <div className="w-full bg-slate-100 h-1.5 rounded-full overflow-hidden">
-                <div 
-                  style={{ width: `${Math.min(100, Math.max(10, funnel.quoteToSharedRate))}%` }} 
-                  className="bg-indigo-500 h-full rounded-full" 
-                />
-              </div>
-            </div>
-
-            {/* Drop-off 3 */}
-            <div className="flex items-center justify-center text-[10px] font-bold text-slate-400">
-              <span>↓ {funnel.sharedToAcceptedRate}% accepted by client</span>
-            </div>
-
-            {/* Stage 4: Accepted Quotes & Bookings */}
-            <div className="bg-white p-3 rounded-xl border border-emerald-200/80 shadow-2xs space-y-1">
-              <div className="flex items-center justify-between font-bold">
-                <span className="text-emerald-800">4. Confirmed Bookings</span>
-                <span className="text-emerald-700 text-sm font-black">{funnel.bookings}</span>
-              </div>
-              <div className="w-full bg-slate-100 h-1.5 rounded-full overflow-hidden">
-                <div 
-                  style={{ width: `${Math.min(100, Math.max(10, funnel.overallConversionRate))}%` }} 
-                  className="bg-[#008972] h-full rounded-full" 
-                />
-              </div>
-            </div>
+            ))}
           </div>
         </div>
 
-        {/* Product & Destination Performance Rankings (7 Cols on lg) */}
-        <div className="lg:col-span-7 bg-slate-50/80 rounded-2xl border border-slate-200/80 p-5 space-y-4">
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-slate-200/70 pb-3">
+        {/* Synchronized Destination & Product Demand */}
+        <div
+          className={`${
+            columnSpan === 'half' ? '' : 'lg:col-span-7'
+          } bg-slate-50/70 rounded-xl border border-slate-200/80 p-4 space-y-4`}
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200/70 pb-2.5">
             <div>
-              <h3 className="text-xs sm:text-sm font-extrabold text-slate-900 uppercase tracking-wider">
-                Product & Destination Demand
-              </h3>
-              <p className="text-[11px] text-slate-500">Most requested & highest booked inventory</p>
+              <h3 className="text-xs font-bold text-slate-900">Top Destinations & Product Demand</h3>
+              <p className="text-[11px] text-slate-500">Synchronized with selected interval</p>
             </div>
-
-            {/* Tab switch */}
-            <div className="flex items-center space-x-1 bg-white p-1 rounded-xl border border-slate-200/80">
+            <div className="flex items-center gap-1 bg-white p-0.5 rounded-lg border border-slate-200">
               <button
+                type="button"
                 onClick={() => setActiveRankingsTab('DESTINATIONS')}
-                className={`px-3 py-1 rounded-lg text-xs font-bold transition-all cursor-pointer ${
+                className={`px-2.5 py-1 rounded-md text-xs font-semibold transition-colors cursor-pointer ${
                   activeRankingsTab === 'DESTINATIONS'
-                    ? 'bg-[#008972] text-white shadow-2xs'
-                    : 'text-slate-500 hover:text-slate-800'
+                    ? 'bg-slate-900 text-white'
+                    : 'text-slate-600 hover:text-slate-900'
                 }`}
               >
                 Destinations
               </button>
               <button
+                type="button"
                 onClick={() => setActiveRankingsTab('PRODUCTS')}
-                className={`px-3 py-1 rounded-lg text-xs font-bold transition-all cursor-pointer ${
+                className={`px-2.5 py-1 rounded-md text-xs font-semibold transition-colors cursor-pointer ${
                   activeRankingsTab === 'PRODUCTS'
-                    ? 'bg-[#008972] text-white shadow-2xs'
-                    : 'text-slate-500 hover:text-slate-800'
+                    ? 'bg-slate-900 text-white'
+                    : 'text-slate-600 hover:text-slate-900'
                 }`}
               >
-                Products
+                Products & Categories
               </button>
             </div>
           </div>
@@ -285,26 +355,26 @@ export const BusinessPerformanceSection: React.FC<BusinessPerformanceSectionProp
           {activeRankingsTab === 'DESTINATIONS' ? (
             <div className="space-y-4">
               <div>
-                <h4 className="text-xs font-bold text-slate-700 mb-2 flex items-center space-x-1.5">
+                <h4 className="text-xs font-semibold text-slate-700 mb-2 flex items-center gap-1.5">
                   <MapPin className="w-3.5 h-3.5 text-[#008972]" />
                   <span>Top Booked Destinations</span>
                 </h4>
                 {rankings.topBookedDestinations.length === 0 ? (
-                  <div className="py-4 text-center text-xs text-slate-400 bg-white rounded-xl border border-slate-200/70">
-                    No destination booking records in selected period.
+                  <div className="py-4 text-center text-xs text-slate-500 bg-white rounded-lg border border-slate-200/70">
+                    No active bookings in this interval.
                   </div>
                 ) : (
-                  <div className="space-y-2">
+                  <div className="divide-y divide-slate-100 bg-white rounded-lg border border-slate-200/70">
                     {rankings.topBookedDestinations.map((d, i) => (
-                      <div key={i} className="flex items-center justify-between p-2.5 bg-white rounded-xl border border-slate-200/70 text-xs">
-                        <div className="flex items-center space-x-2.5">
-                          <span className="w-5 h-5 rounded-full bg-slate-100 text-slate-600 font-extrabold flex items-center justify-center text-[10px]">
-                            {i + 1}
+                      <div key={d.destination} className="px-3 py-2 flex items-center justify-between text-xs gap-2">
+                        <div className="flex items-center gap-2 min-w-0">
+                          <span className="text-[11px] font-semibold text-slate-400 w-4 tabular-nums">
+                            {i + 1}.
                           </span>
-                          <span className="font-bold text-slate-900">{d.destination}</span>
+                          <span className="font-semibold text-slate-900 truncate">{d.destination}</span>
                         </div>
-                        <div className="flex items-center space-x-3">
-                          <span className="font-extrabold text-[#008972]">{d.count} Bookings</span>
+                        <div className="flex items-center gap-3 shrink-0 tabular-nums">
+                          <span className="font-semibold text-[#008972]">{d.count} bookings</span>
                           {isAuthorizedForFinance && d.value > 0 && (
                             <span className="text-slate-500 font-mono text-[11px]">
                               {fx.format(d.value, baseCurrency)}
@@ -318,20 +388,23 @@ export const BusinessPerformanceSection: React.FC<BusinessPerformanceSectionProp
               </div>
 
               <div>
-                <h4 className="text-xs font-bold text-slate-700 mb-2 flex items-center space-x-1.5">
-                  <Compass className="w-3.5 h-3.5 text-blue-600" />
+                <h4 className="text-xs font-semibold text-slate-700 mb-2 flex items-center gap-1.5">
+                  <Compass className="w-3.5 h-3.5 text-slate-500" />
                   <span>Top Quoted Destinations</span>
                 </h4>
                 {rankings.topQuotedDestinations.length === 0 ? (
-                  <div className="py-4 text-center text-xs text-slate-400 bg-white rounded-xl border border-slate-200/70">
-                    No destination quote records in selected period.
+                  <div className="py-4 text-center text-xs text-slate-500 bg-white rounded-lg border border-slate-200/70">
+                    No quotations in this interval.
                   </div>
                 ) : (
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                    {rankings.topQuotedDestinations.map((d, i) => (
-                      <div key={i} className="p-2.5 bg-white rounded-xl border border-slate-200/70 text-xs flex items-center justify-between">
-                        <span className="font-bold text-slate-800 truncate mr-2">{d.destination}</span>
-                        <span className="text-xs font-black text-purple-700 shrink-0">{d.count} Quotes</span>
+                    {rankings.topQuotedDestinations.map((d) => (
+                      <div
+                        key={d.destination}
+                        className="px-3 py-2 bg-white rounded-lg border border-slate-200/70 text-xs flex items-center justify-between gap-2"
+                      >
+                        <span className="font-semibold text-slate-800 truncate">{d.destination}</span>
+                        <span className="font-bold text-slate-900 tabular-nums shrink-0">{d.count} quotes</span>
                       </div>
                     ))}
                   </div>
@@ -341,28 +414,26 @@ export const BusinessPerformanceSection: React.FC<BusinessPerformanceSectionProp
           ) : (
             <div className="space-y-4">
               <div>
-                <h4 className="text-xs font-bold text-slate-700 mb-2 flex items-center space-x-1.5">
+                <h4 className="text-xs font-semibold text-slate-700 mb-2 flex items-center gap-1.5">
                   <Package className="w-3.5 h-3.5 text-[#008972]" />
-                  <span>Top Requested Products</span>
+                  <span>Top Quoted Products</span>
                 </h4>
                 {rankings.topRequestedProducts.length === 0 ? (
-                  <div className="py-4 text-center text-xs text-slate-400 bg-white rounded-xl border border-slate-200/70">
-                    No product requests in selected period.
+                  <div className="py-4 text-center text-xs text-slate-500 bg-white rounded-lg border border-slate-200/70">
+                    No product quotations in this interval.
                   </div>
                 ) : (
-                  <div className="space-y-2">
+                  <div className="divide-y divide-slate-100 bg-white rounded-lg border border-slate-200/70">
                     {rankings.topRequestedProducts.map((p, i) => (
-                      <div key={i} className="flex items-center justify-between p-2.5 bg-white rounded-xl border border-slate-200/70 text-xs">
-                        <div className="flex items-center space-x-2.5 min-w-0">
-                          <span className="w-5 h-5 rounded-full bg-slate-100 text-slate-600 font-extrabold flex items-center justify-center text-[10px] shrink-0">
-                            {i + 1}
+                      <div key={p.productName} className="px-3 py-2 flex items-center justify-between text-xs gap-2">
+                        <div className="flex items-center gap-2 min-w-0">
+                          <span className="text-[11px] font-semibold text-slate-400 w-4 tabular-nums">
+                            {i + 1}.
                           </span>
-                          <span className="font-bold text-slate-900 truncate">{p.productName}</span>
-                          <span className="text-[10px] px-2 py-0.5 rounded-full bg-slate-100 text-slate-500 font-bold shrink-0">
-                            {p.category}
-                          </span>
+                          <span className="font-semibold text-slate-900 truncate">{p.productName}</span>
+                          <span className="text-[11px] text-slate-500 shrink-0">· {p.category}</span>
                         </div>
-                        <span className="font-extrabold text-[#008972] shrink-0 ml-2">{p.count} Quoted</span>
+                        <span className="font-bold text-[#008972] tabular-nums shrink-0">{p.count} quoted</span>
                       </div>
                     ))}
                   </div>
@@ -370,20 +441,23 @@ export const BusinessPerformanceSection: React.FC<BusinessPerformanceSectionProp
               </div>
 
               <div>
-                <h4 className="text-xs font-bold text-slate-700 mb-2 flex items-center space-x-1.5">
-                  <Layers className="w-3.5 h-3.5 text-indigo-600" />
-                  <span>Top Booked Categories</span>
+                <h4 className="text-xs font-semibold text-slate-700 mb-2 flex items-center gap-1.5">
+                  <Layers className="w-3.5 h-3.5 text-slate-500" />
+                  <span>Top Booked Product Categories</span>
                 </h4>
                 {rankings.topBookedCategories.length === 0 ? (
-                  <div className="py-4 text-center text-xs text-slate-400 bg-white rounded-xl border border-slate-200/70">
-                    No booking categories in selected period.
+                  <div className="py-4 text-center text-xs text-slate-500 bg-white rounded-lg border border-slate-200/70">
+                    No booked service categories in this interval.
                   </div>
                 ) : (
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                    {rankings.topBookedCategories.map((c, i) => (
-                      <div key={i} className="p-2.5 bg-white rounded-xl border border-slate-200/70 text-xs flex items-center justify-between">
-                        <span className="font-bold text-slate-800">{c.category}</span>
-                        <span className="font-black text-[#008972]">{c.count} items</span>
+                    {rankings.topBookedCategories.map((c) => (
+                      <div
+                        key={c.category}
+                        className="px-3 py-2 bg-white rounded-lg border border-slate-200/70 text-xs flex items-center justify-between gap-2"
+                      >
+                        <span className="font-semibold text-slate-800 truncate">{c.category}</span>
+                        <span className="font-bold text-[#008972] tabular-nums shrink-0">{c.count} items</span>
                       </div>
                     ))}
                   </div>
@@ -393,6 +467,6 @@ export const BusinessPerformanceSection: React.FC<BusinessPerformanceSectionProp
           )}
         </div>
       </div>
-    </section>
+    </div>
   );
 };

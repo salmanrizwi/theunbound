@@ -124,10 +124,17 @@ export const OperationalItemCard: React.FC<OperationalItemCardProps> = ({
               <span>{item.reportingTime || item.startTime || 'Time Not Specified'}</span>
             </div>
 
-            {/* Specific Type label */}
-            <span className={`inline-flex items-center space-x-1 px-2.5 py-1 rounded-xl text-xs font-bold border ${theme.badgeBg}`}>
+            {/* Authoritative Product Management Category */}
+            <span
+              className={`inline-flex items-center space-x-1 px-2.5 py-1 rounded-lg text-xs font-semibold border ${
+                item.categoryReviewRequired
+                  ? 'bg-rose-50 text-rose-800 border-rose-200'
+                  : theme.badgeBg
+              }`}
+              title={item.categoryReviewRequired ? item.categoryReviewReason : `Product Category: ${item.productCategoryLabel}`}
+            >
               <Icon className="w-3.5 h-3.5 shrink-0" />
-              <span>{item.operationalTypeLabel}</span>
+              <span>{item.productCategoryLabel}</span>
             </span>
 
             {/* Booking Reference Pill */}

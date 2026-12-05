@@ -3313,6 +3313,9 @@ export interface Quotation {
   isLocked?: boolean;
   leadId?: string;
   linkedLeadId?: string;
+  leadNumber?: string;
+  agencyId?: string;
+  createdByUid?: string;
   customerId?: string;
   bookingId?: string;
   bookingReference?: string;
@@ -7434,24 +7437,79 @@ export interface GalleryImage {
 // ----------------------------------------------------
 // INTERNAL COMPANY MANAGEMENT SYSTEM (LEADS & OPERATIONS & CRM)
 // ----------------------------------------------------
-export type LeadStatus = 
-  | 'NEW' 
-  | 'CONTACTED' 
-  | 'QUALIFIED' 
-  | 'QUOTE_CREATED' 
-  | 'PROPOSAL_SAVED' 
-  | 'QUOTED' 
-  | 'QUOTE_DOWNLOADED' 
-  | 'FOLLOW_UP' 
-  | 'BOOKING_SUBMITTED' 
+export type ApprovedLeadStatusId =
+  | 'NEW_LEAD'
+  | 'QUOTE_SHARED'
+  | 'QUOTE_DOWNLOADED'
+  | 'CUSTOMISATION_REQUIRED'
+  | 'FOLLOWING_UP'
+  | 'CANCELLED'
+  | 'BOOKED_OUTSIDE'
+  | 'CONVERTED';
+
+export type LeadStatusChangeSource =
+  | 'KANBAN'
+  | 'LIST_VIEW'
+  | 'CARDS_VIEW'
+  | 'LEAD_DETAILS'
+  | 'EDIT_MODAL'
+  | 'BULK_ACTION'
+  | 'MIGRATION'
+  | 'SYSTEM';
+
+export interface LeadStatusConfig {
+  id: ApprovedLeadStatusId;
+  label: string;
+  description: string;
+  color: string;
+  badgeClass: string;
+  dotClass: string;
+  order: number;
+  isActive: boolean;
+  isOpen: boolean;
+  isWon?: boolean;
+  isLost?: boolean;
+  probability: number;
+  slaDurationHours: number;
+  autoTaskOnEnter?: string;
+  autoTaskHours?: number;
+}
+
+export interface LeadStatusHistoryEntry {
+  id: string;
+  leadId: string;
+  previousStatus: string;
+  previousStatusLabel: string;
+  newStatus: ApprovedLeadStatusId;
+  newStatusLabel: string;
+  changedByUid: string;
+  changedByName: string;
+  changedByRole?: string;
+  timestamp: string;
+  source: LeadStatusChangeSource;
+  note?: string;
+}
+
+export type LegacyLeadStatus =
+  | 'NEW'
+  | 'CONTACTED'
+  | 'QUALIFIED'
+  | 'QUOTE_CREATED'
+  | 'PROPOSAL_SAVED'
+  | 'QUOTED'
+  | 'FOLLOW_UP'
+  | 'BOOKING_SUBMITTED'
   | 'BOOKED'
-  | 'CONFIRMED' 
-  | 'COMPLETED' 
-  | 'WON' 
-  | 'LOST' 
+  | 'CONFIRMED'
+  | 'COMPLETED'
+  | 'WON'
+  | 'LOST'
   | 'ARCHIVED';
 
-export type LeadPipelineStageId = 
+export type LeadStatus = ApprovedLeadStatusId | LegacyLeadStatus;
+
+export type LeadPipelineStageId =
+  | ApprovedLeadStatusId
   | 'NEW_ENQUIRY'
   | 'CONTACTED'
   | 'QUALIFICATION_REQUIRED'
@@ -7954,6 +8012,11 @@ export interface TravelLead {
   stageName?: string;
   priority?: LeadPriority;
   conversionStatus?: 'IN_PROGRESS' | 'CONVERTED' | 'LOST' | 'ARCHIVED';
+  statusHistory?: LeadStatusHistoryEntry[];
+  legacyStatusRaw?: string;
+  legacyStatusBeforeMigration?: string;
+  statusReviewRequired?: boolean;
+  statusReviewReason?: string;
 
   // Odoo-Style Sales & Ops Ownership & Scoring
   salesOwnerId?: string;
@@ -8054,12 +8117,17 @@ export interface TravelLead {
   quoteId?: string;
   quoteNumber?: string;
   quoteIds?: string[];
+  linkedQuotationIds?: string[];
+  latestQuotationId?: string;
+  quotationCount?: number;
   activeQuoteId?: string;
   latestQuoteVersionId?: string;
   lastQuoteVersionNumber?: number;
   quoteVersion?: number;
   quoteSnapshot?: LeadQuoteSnapshot;
   quoteVersions?: LeadQuoteVersion[];
+  visaRequirements?: string;
+  nextFollowUpAt?: string;
 
   // Booking linkage
   bookingId?: string;
@@ -8103,6 +8171,105 @@ export interface TravelLead {
   updatedAt: string;
   lastActivityAt?: string;
   lastActivitySummary?: string;
+  lastStatusChangedByUid?: string;
+}
+
+export type LeadWorkspaceViewMode = 'list' | 'kanban' | 'cards' | 'views';
+
+export type LeadListColumnKey =
+  | 'leadNumber'
+  | 'clientName'
+  | 'agencyName'
+  | 'contactPerson'
+  | 'clientEmail'
+  | 'clientPhone'
+  | 'destination'
+  | 'travelDates'
+  | 'paxDetails'
+  | 'accountManager'
+  | 'source'
+  | 'status'
+  | 'linkedQuotations'
+  | 'lastActivityAt'
+  | 'createdAt'
+  | 'nextFollowUpAt'
+  | 'actions';
+
+export type LeadSortField =
+  | 'updatedAt'
+  | 'createdAt'
+  | 'leadNumber'
+  | 'clientName'
+  | 'contactName'
+  | 'agencyName'
+  | 'destination'
+  | 'destinationName'
+  | 'travelStartDate'
+  | 'status'
+  | 'quotationCount'
+  | 'lastActivityAt'
+  | 'nextFollowUpAt'
+  | 'estimatedBudget';
+
+export type LeadSortDirection = 'asc' | 'desc';
+
+export interface LeadSavedViewFilters {
+  search?: string;
+  searchQuery?: string;
+  status?: string;
+  statuses?: LeadStatus[];
+  stageId?: string;
+  priority?: string;
+  source?: string;
+  agency?: string;
+  destination?: string;
+  accountManagerId?: string;
+  ownership?: 'all' | 'assigned' | 'needs_assignment' | 'pending_internal' | 'pending_agent' | 'my_leads' | 'unassigned';
+  dateFrom?: string;
+  dateTo?: string;
+  unassignedOnly?: boolean;
+  myLeadsOnly?: boolean;
+  hasQuotationsOnly?: boolean;
+  followUpDueOnly?: boolean;
+  bookingRequestedOnly?: boolean;
+  convertedOnly?: boolean;
+}
+
+export interface LeadSavedView {
+  id: string;
+  name: string;
+  description?: string;
+  visibility: 'PERSONAL' | 'SHARED' | 'PRESET';
+  ownerUid: string;
+  ownerName?: string;
+  ownerEmail?: string;
+  isDefault?: boolean;
+  viewMode: LeadWorkspaceViewMode;
+  defaultDisplayMode?: 'list' | 'kanban' | 'cards';
+  filters: LeadSavedViewFilters;
+  visibleColumns?: LeadListColumnKey[];
+  sortBy?: LeadSortField;
+  sortDir?: LeadSortDirection;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface LeadManagementMetrics {
+  totalLeads: number;
+  newLeads: number;
+  quoteShared?: number;
+  quoteDownloaded?: number;
+  customisationRequired: number;
+  followingUp?: number;
+  cancelled?: number;
+  bookedOutside?: number;
+  quotationsCreated: number;
+  followUpDue: number;
+  bookingRequests: number;
+  convertedLeads: number;
+  unassignedLeads?: number;
+  needsReviewCount?: number;
+  byStatus?: Record<ApprovedLeadStatusId, number>;
 }
 
 // ----------------------------------------------------

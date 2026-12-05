@@ -21,8 +21,11 @@ import { createAdminBookingManualDiscountRouter } from "./bookingManualDiscountS
 import { createUserCartRouter, createAdminUserCartRouter } from "./userCartService";
 import { createAdminSupplierAllocationRouter } from "./supplierAllocationService";
 import { createAdminBookingLifecycleRouter } from "./bookingLifecycleService";
+import { createAdminBookingManagementQueryRouter } from "./bookingManagementQueryService";
 import { createAdminBookingOrderRouter } from "./bookingOrderService";
 import { createAdminServiceItemTicketRouter } from "./serviceItemTicketAuthService";
+import { createAdminLeadManagementRouter } from "./leadManagementService";
+import { createAdminQuotationMasterRouter } from "./quotationMasterService";
 
 // Prevent unexpected unhandled crashes
 process.on('unhandledRejection', (reason) => {
@@ -109,6 +112,9 @@ export async function startServer() {
       // Secure Server-Side Consolidated Supplier Allocation & Net Cost Governance Router
       app.use("/api/admin/supplier-allocations", createAdminSupplierAllocationRouter());
 
+      // Secure Server-Side Paginated Booking Pipeline, Operational Horizon & Category Reconciliation Router
+      app.use("/api/admin/bookings", createAdminBookingManagementQueryRouter());
+
       // Secure Server-Side Admin Booking Lifecycle, Delete, Archive & Manual Status Override Router
       app.use("/api/admin/bookings", createAdminBookingLifecycleRouter());
 
@@ -117,6 +123,12 @@ export async function startServer() {
 
       // Secure Server-Side Service Item Ticket Upload Authorization & Storage Diagnostics Router
       app.use("/api/admin/service-item-tickets", createAdminServiceItemTicketRouter());
+
+      // Secure Server-Side Lead Management CRM Workspace, Saved Views & Lead-Quote Linkage Router
+      app.use("/api/admin/leads", createAdminLeadManagementRouter());
+
+      // Secure Server-Side Paginated Quotation Master Records Summary & Status Router
+      app.use("/api/admin/quotations", createAdminQuotationMasterRouter());
 
       // Centralized Live XE.com FX Currency Engine Router
       app.use("/api/fx", createFXRouter());

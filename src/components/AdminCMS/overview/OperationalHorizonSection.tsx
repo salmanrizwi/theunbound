@@ -1,364 +1,551 @@
-import React, { useState } from 'react';
-import { 
-  PlaneTakeoff, 
-  PlaneLanding, 
-  Car, 
-  Ticket, 
-  AlertCircle, 
-  Clock, 
-  Users, 
-  MapPin, 
-  CheckCircle2, 
-  ChevronRight, 
-  ShieldAlert,
-  ArrowRight,
+import React, { useMemo, useState } from 'react';
+import {
+  AlertCircle,
+  Search,
   ExternalLink,
-  PhoneCall,
-  Compass
+  ChevronRight,
+  X
 } from 'lucide-react';
-import { OperationsTodayData } from '../../../services/dashboardMetricsService';
-import { Booking } from '../../../types';
+import { Booking, CalendarTask, Hotel, Product } from '../../../types';
+import {
+  executeOperationalHorizonQuery,
+  encodeOffsetCursor
+} from '../../../services/bookingManagementEngine';
+import type { HorizonDatePreset } from '../../Bookings/horizon/horizonTypes';
+import {
+  DashboardNavigationFilter,
+  formatLocalIsoDate,
+  formatReadableDateGB
+} from '../../../services/dashboardMetricsService';
 
 interface OperationalHorizonSectionProps {
-  operationsToday: OperationsTodayData;
   bookings: Booking[];
-  onNavigate: (section: string, subTab?: string, recordId?: string) => void;
+  tasks: CalendarTask[];
+  products: Product[];
+  hotels: Hotel[];
+  canViewInternalCosts: boolean;
+  onNavigate: (
+    section: string,
+    subTab?: string,
+    recordId?: string,
+    filterPreset?: DashboardNavigationFilter
+  ) => void;
 }
 
+const DATE_PRESETS: { id: HorizonDatePreset; label: string }[] = [
+  { id: 'TODAY', label: 'Today' },
+  { id: 'TOMORROW', label: 'Tomorrow' },
+  { id: 'NEXT_7_DAYS', label: 'Next 7 Days' },
+  { id: 'UPCOMING', label: 'Upcoming' },
+  { id: 'CUSTOM', label: 'Custom Range' }
+];
+
+const PAGE_SIZE = 10;
+
 export const OperationalHorizonSection: React.FC<OperationalHorizonSectionProps> = ({
-  operationsToday,
   bookings,
+  tasks,
+  products,
+  hotels,
+  canViewInternalCosts,
   onNavigate
 }) => {
-  const [activeTab, setActiveTab] = useState<'ARRIVALS' | 'DEPARTURES' | 'ACTIVITIES' | 'TRANSFERS' | 'ACTIONS'>('ARRIVALS');
+  const [datePreset, setDatePreset] = useState<HorizonDatePreset>('NEXT_7_DAYS');
+  const [customFrom, setCustomFrom] = useState<string>(() => formatLocalIsoDate(new Date()));
+  const [customTo, setCustomTo] = useState<string>(() => formatLocalIsoDate(new Date()));
+  const [productCategory, setProductCategory] = useState<string>('ALL');
+  const [destination, setDestination] = useState<string>('ALL');
+  const [hub, setHub] = useState<string>('ALL');
+  const [supplierId, setSupplierId] = useState<string>('ALL');
+  const [confirmationStatus, setConfirmationStatus] = useState<string>('ALL');
+  const [operationalStatus, setOperationalStatus] = useState<string>('ALL');
+  const [search, setSearch] = useState<string>('');
+  const [page, setPage] = useState<number>(1);
 
-  const { arrivals, departures, activities, transfers, supplierActions, paymentsDue } = operationsToday;
+  const activeBookings = useMemo(
+    () =>
+      (bookings || []).filter(
+        (b) =>
+          b &&
+          !b.isDeleted &&
+          !b.isArchived &&
+          String(b.status || '').toUpperCase() !== 'CANCELLED'
+      ),
+    [bookings]
+  );
 
-  // Compute operational health flags
-  const missingFlightDetailsCount = bookings.filter(b => 
-    b.status === 'CONFIRMED' && 
-    b.travelDates?.startDate && 
-    b.travelDates.startDate.slice(0, 10) === operationsToday.operationalDate &&
-    (!b.flightDetails || !b.flightDetails.arrivalFlightNumber)
-  ).length;
+  const horizonResult = useMemo(() => {
+    const offset = (page - 1) * PAGE_SIZE;
+    return executeOperationalHorizonQuery(
+      activeBookings,
+      tasks,
+      products,
+      hotels,
+      {
+        datePreset,
+        dateFrom: datePreset === 'CUSTOM' ? customFrom : undefined,
+        dateTo: datePreset === 'CUSTOM' ? customTo : undefined,
+        productCategory,
+        destination,
+        hub,
+        supplierId,
+        confirmationStatus,
+        operationalStatus,
+        search,
+        pageSize: PAGE_SIZE,
+        cursor: offset > 0 ? encodeOffsetCursor(offset) : null
+      },
+      {
+        canViewInternalCosts
+      }
+    );
+  }, [
+    bookings,
+    tasks,
+    products,
+    hotels,
+    datePreset,
+    customFrom,
+    customTo,
+    productCategory,
+    destination,
+    hub,
+    supplierId,
+    confirmationStatus,
+    operationalStatus,
+    search,
+    page,
+    canViewInternalCosts
+  ]);
 
-  const missingPickupVouchersCount = bookings.filter(b => 
-    b.status === 'CONFIRMED' && 
-    b.travelDates?.startDate && 
-    b.travelDates.startDate.slice(0, 10) === operationsToday.operationalDate &&
-    (!b.vouchersList || b.vouchersList.length === 0)
-  ).length;
+  const totalPages = Math.max(1, Math.ceil(horizonResult.totalCount / PAGE_SIZE));
+  const safePage = Math.min(page, totalPages);
+
+  const hasActiveFilters =
+    productCategory !== 'ALL' ||
+    destination !== 'ALL' ||
+    hub !== 'ALL' ||
+    supplierId !== 'ALL' ||
+    confirmationStatus !== 'ALL' ||
+    operationalStatus !== 'ALL' ||
+    search.trim().length > 0;
+
+  const resetFilters = () => {
+    setProductCategory('ALL');
+    setDestination('ALL');
+    setHub('ALL');
+    setSupplierId('ALL');
+    setConfirmationStatus('ALL');
+    setOperationalStatus('ALL');
+    setSearch('');
+    setPage(1);
+  };
+
+  const categoryReviewCount = horizonResult.items.filter((i) => i.categoryReviewRequired).length;
 
   return (
-    <section id="cms-operational-horizon-section" className="bg-white rounded-3xl border border-slate-200/90 p-5 sm:p-7 shadow-xs space-y-6">
-      {/* Header */}
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-slate-100 pb-4">
-        <div>
-          <div className="flex items-center space-x-2.5">
-            <div className="w-8 h-8 rounded-xl bg-sky-50 text-sky-600 flex items-center justify-center font-bold">
-              <Compass className="w-4 h-4" />
-            </div>
-            <h2 className="text-base sm:text-lg font-extrabold text-slate-900 tracking-tight">
-              Operational Horizon & Ground Dispatch Desk
-            </h2>
-            <span className="text-[11px] font-bold px-2.5 py-0.5 rounded-full bg-sky-50 text-sky-700 border border-sky-200">
-              Live Horizon: {operationsToday.operationalDate}
-            </span>
-          </div>
-          <p className="text-xs text-slate-500 mt-1">
-            Airport meet-and-greets, ground transport dispatches, daily excursions and supplier reconfirmations.
-          </p>
+    <div id="cms-operational-horizon-section" className="space-y-4">
+      {/* Top Row: Date Presets + Open Full Dispatch Desk */}
+      <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+        <div className="flex flex-wrap items-center gap-1.5">
+          {DATE_PRESETS.map((preset) => (
+            <button
+              key={preset.id}
+              type="button"
+              id={`horizon-date-preset-${preset.id.toLowerCase()}`}
+              onClick={() => {
+                setDatePreset(preset.id);
+                setPage(1);
+              }}
+              className={`px-2.5 py-1.5 rounded-lg text-xs font-semibold transition-colors cursor-pointer ${
+                datePreset === preset.id
+                  ? 'bg-slate-900 text-white'
+                  : 'bg-slate-50 hover:bg-slate-100 text-slate-600 border border-slate-200/80'
+              }`}
+            >
+              {preset.label}
+            </button>
+          ))}
         </div>
 
-        <div className="flex items-center space-x-2">
+        <div className="flex flex-wrap items-center gap-3 text-xs">
+          <span className="text-slate-500 tabular-nums">
+            <strong className="text-slate-900 font-semibold">{horizonResult.totalCount}</strong> scheduled item(s)
+            {' · '}
+            <strong className="text-slate-800 font-semibold">
+              {horizonResult.metrics.confirmedCount ?? 0}
+            </strong>{' '}
+            confirmed
+            {' · '}
+            <strong
+              className={
+                (horizonResult.metrics.unallocatedCount ?? 0) > 0
+                  ? 'text-rose-700 font-semibold'
+                  : 'text-slate-700 font-semibold'
+              }
+            >
+              {horizonResult.metrics.unallocatedCount ?? 0} unallocated
+            </strong>
+          </span>
+
           <button
-            onClick={() => onNavigate('BOOKING_MANAGEMENT', 'BOOKINGS')}
-            className="flex items-center space-x-1 px-3.5 py-1.5 bg-slate-50 hover:bg-slate-100 border border-slate-200 text-slate-700 rounded-xl text-xs font-bold transition-all cursor-pointer"
+            type="button"
+            id="horizon-open-dispatch-desk-btn"
+            onClick={() =>
+              onNavigate('BOOKING_MANAGEMENT', 'BOOKINGS', undefined, {
+                bookingViewMode: 'HORIZON'
+              })
+            }
+            className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-slate-50 hover:bg-slate-100 border border-slate-200 text-slate-700 font-semibold cursor-pointer"
           >
-            <span>All Bookings</span>
+            <span>Open Dispatch Desk</span>
             <ChevronRight className="w-3.5 h-3.5 text-slate-400" />
           </button>
         </div>
       </div>
 
-      {/* SLA Alert Badges if flight or pickup vouchers are missing today */}
-      {(missingFlightDetailsCount > 0 || missingPickupVouchersCount > 0 || supplierActions.length > 0) && (
-        <div className="flex flex-wrap items-center gap-2.5 p-3.5 bg-amber-50/70 rounded-2xl border border-amber-200/80 text-xs text-amber-900">
-          <AlertCircle className="w-4 h-4 text-amber-600 shrink-0" />
-          <span className="font-bold">Ground Dispatch Attention:</span>
-          {missingFlightDetailsCount > 0 && (
-            <span className="bg-amber-100 px-2 py-0.5 rounded-md font-semibold text-amber-800">
-              {missingFlightDetailsCount} Arrival{missingFlightDetailsCount === 1 ? '' : 's'} missing flight number
-            </span>
-          )}
-          {missingPickupVouchersCount > 0 && (
-            <span className="bg-amber-100 px-2 py-0.5 rounded-md font-semibold text-amber-800">
-              {missingPickupVouchersCount} Arrival{missingPickupVouchersCount === 1 ? '' : 's'} missing voucher
-            </span>
-          )}
-          {supplierActions.length > 0 && (
-            <span className="bg-rose-100 px-2 py-0.5 rounded-md font-extrabold text-rose-800 border border-rose-200">
-              {supplierActions.length} Supplier Confirmation Pending
-            </span>
-          )}
+      {/* Custom Date Range Pickers */}
+      {datePreset === 'CUSTOM' && (
+        <div className="p-3 bg-slate-50 rounded-xl border border-slate-200/80 flex flex-wrap items-center gap-3 text-xs">
+          <label className="flex items-center gap-2 font-semibold text-slate-600">
+            <span>Service Date From</span>
+            <input
+              type="date"
+              value={customFrom}
+              onChange={(e) => {
+                setCustomFrom(e.target.value);
+                setPage(1);
+              }}
+              className="px-2.5 py-1 bg-white border border-slate-200 rounded-lg text-xs text-slate-800 tabular-nums"
+            />
+          </label>
+          <label className="flex items-center gap-2 font-semibold text-slate-600">
+            <span>To</span>
+            <input
+              type="date"
+              value={customTo}
+              onChange={(e) => {
+                setCustomTo(e.target.value);
+                setPage(1);
+              }}
+              className="px-2.5 py-1 bg-white border border-slate-200 rounded-lg text-xs text-slate-800 tabular-nums"
+            />
+          </label>
         </div>
       )}
 
-      {/* Tabs */}
-      <div className="flex flex-wrap items-center gap-1.5 border-b border-slate-100 pb-3">
-        {[
-          { id: 'ARRIVALS', label: `Arrivals (${arrivals.length})`, icon: PlaneLanding },
-          { id: 'DEPARTURES', label: `Departures (${departures.length})`, icon: PlaneTakeoff },
-          { id: 'ACTIVITIES', label: `Excursions (${activities.length})`, icon: Ticket },
-          { id: 'TRANSFERS', label: `Transfers (${transfers.length})`, icon: Car },
-          { id: 'ACTIONS', label: `Supplier Actions (${supplierActions.length})`, icon: ShieldAlert }
-        ].map(tab => {
-          const Icon = tab.icon;
-          const isSelected = activeTab === tab.id;
-          return (
+      {/* Filter Bar: Exact Product Management Category + Destination + Hub + Supplier + Statuses + Search */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 xl:grid-cols-7 gap-2">
+        <div className="relative xl:col-span-2">
+          <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
+          <input
+            type="text"
+            id="horizon-dashboard-search"
+            value={search}
+            onChange={(e) => {
+              setSearch(e.target.value);
+              setPage(1);
+            }}
+            placeholder="Search booking, guest, service, supplier..."
+            className="w-full pl-8 pr-3 py-1.5 bg-slate-50 border border-slate-200 rounded-lg text-xs text-slate-800 placeholder:text-slate-400 focus:bg-white focus:border-[#00C6A6] outline-hidden"
+          />
+        </div>
+
+        <select
+          id="horizon-filter-category"
+          aria-label="Filter by Product Management Category"
+          value={productCategory}
+          onChange={(e) => {
+            setProductCategory(e.target.value);
+            setPage(1);
+          }}
+          className="px-2.5 py-1.5 bg-slate-50 border border-slate-200 rounded-lg text-xs font-medium text-slate-800 focus:bg-white focus:border-[#00C6A6] outline-hidden cursor-pointer"
+        >
+          <option value="ALL">All Categories</option>
+          {horizonResult.categoryOptions.map((opt) => (
+            <option key={opt.value} value={opt.value}>
+              {opt.label} ({opt.count})
+            </option>
+          ))}
+        </select>
+
+        <select
+          id="horizon-filter-destination"
+          aria-label="Filter by Destination"
+          value={destination}
+          onChange={(e) => {
+            setDestination(e.target.value);
+            setPage(1);
+          }}
+          className="px-2.5 py-1.5 bg-slate-50 border border-slate-200 rounded-lg text-xs font-medium text-slate-800 focus:bg-white focus:border-[#00C6A6] outline-hidden cursor-pointer"
+        >
+          <option value="ALL">All Destinations</option>
+          {horizonResult.facets.destinations.map((d) => (
+            <option key={d} value={d}>
+              {d}
+            </option>
+          ))}
+        </select>
+
+        <select
+          id="horizon-filter-hub"
+          aria-label="Filter by Hub"
+          value={hub}
+          onChange={(e) => {
+            setHub(e.target.value);
+            setPage(1);
+          }}
+          className="px-2.5 py-1.5 bg-slate-50 border border-slate-200 rounded-lg text-xs font-medium text-slate-800 focus:bg-white focus:border-[#00C6A6] outline-hidden cursor-pointer"
+        >
+          <option value="ALL">All Hubs</option>
+          {horizonResult.facets.hubs.map((h) => (
+            <option key={h} value={h}>
+              {h}
+            </option>
+          ))}
+        </select>
+
+        <select
+          id="horizon-filter-supplier"
+          aria-label="Filter by Supplier"
+          value={supplierId}
+          onChange={(e) => {
+            setSupplierId(e.target.value);
+            setPage(1);
+          }}
+          className="px-2.5 py-1.5 bg-slate-50 border border-slate-200 rounded-lg text-xs font-medium text-slate-800 focus:bg-white focus:border-[#00C6A6] outline-hidden cursor-pointer"
+        >
+          <option value="ALL">All Suppliers</option>
+          <option value="UNALLOCATED">Unallocated</option>
+          {horizonResult.facets.suppliers.map((s) => (
+            <option key={s.id} value={s.id}>
+              {s.name}
+            </option>
+          ))}
+        </select>
+
+        <select
+          id="horizon-filter-confirmation"
+          aria-label="Filter by Confirmation Status"
+          value={confirmationStatus}
+          onChange={(e) => {
+            setConfirmationStatus(e.target.value);
+            setPage(1);
+          }}
+          className="px-2.5 py-1.5 bg-slate-50 border border-slate-200 rounded-lg text-xs font-medium text-slate-800 focus:bg-white focus:border-[#00C6A6] outline-hidden cursor-pointer"
+        >
+          <option value="ALL">All Confirmations</option>
+          {horizonResult.facets.confirmationStatuses.map((st) => (
+            <option key={st} value={st}>
+              {st}
+            </option>
+          ))}
+        </select>
+      </div>
+
+      {/* Secondary Row: Operational Status + Reset + Category Review Notice */}
+      <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+        <div className="flex flex-wrap items-center gap-2">
+          <select
+            id="horizon-filter-opstatus"
+            aria-label="Filter by Operational Status"
+            value={operationalStatus}
+            onChange={(e) => {
+              setOperationalStatus(e.target.value);
+              setPage(1);
+            }}
+            className="px-2.5 py-1 bg-slate-50 border border-slate-200 rounded-lg text-xs font-medium text-slate-700 focus:bg-white focus:border-[#00C6A6] outline-hidden cursor-pointer"
+          >
+            <option value="ALL">All Operational Statuses</option>
+            {horizonResult.facets.operationalStatuses.map((st) => (
+              <option key={st} value={st}>
+                {st}
+              </option>
+            ))}
+          </select>
+
+          {hasActiveFilters && (
             <button
-              key={tab.id}
-              onClick={() => setActiveTab(tab.id as any)}
-              className={`flex items-center space-x-1.5 px-3 py-1.5 text-xs font-bold rounded-xl transition-all cursor-pointer ${
-                isSelected
-                  ? 'bg-slate-900 text-white shadow-2xs'
-                  : 'bg-slate-50 hover:bg-slate-100 text-slate-600 border border-slate-200/80'
-              }`}
+              type="button"
+              onClick={resetFilters}
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-semibold text-slate-600 hover:text-slate-900 hover:bg-slate-100 cursor-pointer"
             >
-              <Icon className="w-3.5 h-3.5" />
-              <span>{tab.label}</span>
+              <X className="w-3 h-3" />
+              <span>Clear filters</span>
             </button>
-          );
-        })}
-      </div>
+          )}
+        </div>
 
-      {/* Tab Content Display */}
-      <div className="space-y-3">
-        {/* ARRIVALS */}
-        {activeTab === 'ARRIVALS' && (
-          <div>
-            {arrivals.length === 0 ? (
-              <div className="py-10 text-center text-xs text-slate-400 bg-slate-50/50 rounded-2xl border border-slate-100">
-                No guest arrivals scheduled for today's operational horizon.
-              </div>
-            ) : (
-              <div className="divide-y divide-slate-100">
-                {arrivals.map((arr, idx) => (
-                  <div key={idx} className="py-3 first:pt-0 last:pb-0 flex items-center justify-between text-xs gap-3">
-                    <div className="flex items-center space-x-3 min-w-0">
-                      <div className="w-8 h-8 rounded-xl bg-sky-50 text-sky-600 flex items-center justify-center shrink-0">
-                        <PlaneLanding className="w-4 h-4" />
-                      </div>
-                      <div className="min-w-0">
-                        <div className="flex items-center space-x-2">
-                          <span className="font-black text-slate-900 truncate">{arr.clientName}</span>
-                          <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 font-bold">
-                            {arr.bookingRef}
-                          </span>
-                        </div>
-                        <div className="text-slate-400 text-[11px] flex items-center space-x-2 mt-0.5">
-                          <span>{typeof arr.pax === 'object' && arr.pax !== null ? (((arr.pax as any).adults ?? 0) + ((arr.pax as any).children ?? 0) + ((arr.pax as any).infants ?? 0)) : arr.pax} Pax</span>
-                          <span>·</span>
-                          <span>Dest: {arr.destination}</span>
-                          <span>·</span>
-                          <span>Partner: {arr.supplierName}</span>
-                        </div>
-                      </div>
-                    </div>
-
-                    <button
-                      onClick={() => onNavigate('BOOKING_MANAGEMENT', 'BOOKINGS', arr.bookingId)}
-                      className="px-3 py-1.5 bg-slate-50 hover:bg-slate-100 border border-slate-200 text-slate-700 font-bold rounded-xl text-xs flex items-center space-x-1 shrink-0"
-                    >
-                      <span>Dispatch</span>
-                      <ChevronRight className="w-3.5 h-3.5" />
-                    </button>
-                  </div>
-                ))}
-              </div>
-            )}
-          </div>
-        )}
-
-        {/* DEPARTURES */}
-        {activeTab === 'DEPARTURES' && (
-          <div>
-            {departures.length === 0 ? (
-              <div className="py-10 text-center text-xs text-slate-400 bg-slate-50/50 rounded-2xl border border-slate-100">
-                No guest departures scheduled for today.
-              </div>
-            ) : (
-              <div className="divide-y divide-slate-100">
-                {departures.map((dep, idx) => (
-                  <div key={idx} className="py-3 first:pt-0 last:pb-0 flex items-center justify-between text-xs gap-3">
-                    <div className="flex items-center space-x-3 min-w-0">
-                      <div className="w-8 h-8 rounded-xl bg-purple-50 text-purple-600 flex items-center justify-center shrink-0">
-                        <PlaneTakeoff className="w-4 h-4" />
-                      </div>
-                      <div className="min-w-0">
-                        <div className="flex items-center space-x-2">
-                          <span className="font-black text-slate-900 truncate">{dep.clientName}</span>
-                          <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 font-bold">
-                            {dep.bookingRef}
-                          </span>
-                        </div>
-                        <div className="text-slate-400 text-[11px] flex items-center space-x-2 mt-0.5">
-                          <span>{typeof dep.pax === 'object' && dep.pax !== null ? (((dep.pax as any).adults ?? 0) + ((dep.pax as any).children ?? 0) + ((dep.pax as any).infants ?? 0)) : dep.pax} Pax</span>
-                          <span>·</span>
-                          <span>Departing {dep.destination}</span>
-                        </div>
-                      </div>
-                    </div>
-
-                    <button
-                      onClick={() => onNavigate('BOOKING_MANAGEMENT', 'BOOKINGS', dep.bookingId)}
-                      className="px-3 py-1.5 bg-slate-50 hover:bg-slate-100 border border-slate-200 text-slate-700 font-bold rounded-xl text-xs flex items-center space-x-1 shrink-0"
-                    >
-                      <span>Checkout</span>
-                      <ChevronRight className="w-3.5 h-3.5" />
-                    </button>
-                  </div>
-                ))}
-              </div>
-            )}
-          </div>
-        )}
-
-        {/* ACTIVITIES */}
-        {activeTab === 'ACTIVITIES' && (
-          <div>
-            {activities.length === 0 ? (
-              <div className="py-10 text-center text-xs text-slate-400 bg-slate-50/50 rounded-2xl border border-slate-100">
-                No tour activities scheduled today.
-              </div>
-            ) : (
-              <div className="divide-y divide-slate-100">
-                {activities.map((act, idx) => (
-                  <div key={idx} className="py-3 first:pt-0 last:pb-0 flex items-center justify-between text-xs gap-3">
-                    <div className="flex items-center space-x-3 min-w-0">
-                      <div className="w-8 h-8 rounded-xl bg-emerald-50 text-emerald-600 flex items-center justify-center shrink-0">
-                        <Ticket className="w-4 h-4" />
-                      </div>
-                      <div className="min-w-0">
-                        <div className="flex items-center space-x-2">
-                          <span className="font-bold text-slate-900 truncate">{act.serviceName}</span>
-                          <span className="text-[10px] px-1.5 py-0.2 rounded-full bg-slate-100 text-slate-500 font-medium">
-                            {act.category}
-                          </span>
-                        </div>
-                        <div className="text-slate-400 text-[11px] flex items-center space-x-2 mt-0.5">
-                          <span>Ref: {act.bookingRef}</span>
-                          <span>·</span>
-                          <span>{typeof act.pax === 'object' && act.pax !== null ? (((act.pax as any).adults ?? 0) + ((act.pax as any).children ?? 0) + ((act.pax as any).infants ?? 0)) : act.pax} Pax</span>
-                          <span>·</span>
-                          <span>Time: {act.time}</span>
-                          <span>·</span>
-                          <span>Guide/Supplier: {act.supplierName}</span>
-                        </div>
-                      </div>
-                    </div>
-
-                    <button
-                      onClick={() => onNavigate('BOOKING_MANAGEMENT', 'BOOKINGS', act.bookingId)}
-                      className="px-3 py-1.5 bg-slate-50 hover:bg-slate-100 border border-slate-200 text-slate-700 font-bold rounded-xl text-xs flex items-center space-x-1 shrink-0"
-                    >
-                      <span>Voucher</span>
-                      <ChevronRight className="w-3.5 h-3.5" />
-                    </button>
-                  </div>
-                ))}
-              </div>
-            )}
-          </div>
-        )}
-
-        {/* TRANSFERS */}
-        {activeTab === 'TRANSFERS' && (
-          <div>
-            {transfers.length === 0 ? (
-              <div className="py-10 text-center text-xs text-slate-400 bg-slate-50/50 rounded-2xl border border-slate-100">
-                No ground transfers scheduled today.
-              </div>
-            ) : (
-              <div className="divide-y divide-slate-100">
-                {transfers.map((tr, idx) => (
-                  <div key={idx} className="py-3 first:pt-0 last:pb-0 flex items-center justify-between text-xs gap-3">
-                    <div className="flex items-center space-x-3 min-w-0">
-                      <div className="w-8 h-8 rounded-xl bg-amber-50 text-amber-600 flex items-center justify-center shrink-0">
-                        <Car className="w-4 h-4" />
-                      </div>
-                      <div className="min-w-0">
-                        <div className="font-bold text-slate-900 truncate">{tr.serviceName}</div>
-                        <div className="text-slate-400 text-[11px] flex flex-wrap items-center gap-2 mt-0.5">
-                          <span>Ref: {tr.bookingRef}</span>
-                          <span>·</span>
-                          <span>Pickup: {tr.pickupTime} @ {tr.pickupLocation}</span>
-                          <span>·</span>
-                          <span>Drop: {tr.dropoffLocation}</span>
-                          <span>·</span>
-                          <span>Vehicle: {tr.vehicleType}</span>
-                        </div>
-                      </div>
-                    </div>
-
-                    <button
-                      onClick={() => onNavigate('BOOKING_MANAGEMENT', 'BOOKINGS', tr.bookingId)}
-                      className="px-3 py-1.5 bg-slate-50 hover:bg-slate-100 border border-slate-200 text-slate-700 font-bold rounded-xl text-xs flex items-center space-x-1 shrink-0"
-                    >
-                      <span>Driver Details</span>
-                      <ChevronRight className="w-3.5 h-3.5" />
-                    </button>
-                  </div>
-                ))}
-              </div>
-            )}
-          </div>
-        )}
-
-        {/* SUPPLIER ACTIONS */}
-        {activeTab === 'ACTIONS' && (
-          <div>
-            {supplierActions.length === 0 ? (
-              <div className="py-10 text-center text-xs text-slate-400 bg-slate-50/50 rounded-2xl border border-slate-100">
-                All supplier service confirmations are up-to-date.
-              </div>
-            ) : (
-              <div className="divide-y divide-slate-100">
-                {supplierActions.map((act) => (
-                  <div key={act.id} className="py-3 first:pt-0 last:pb-0 flex items-center justify-between text-xs gap-3">
-                    <div className="flex items-center space-x-3 min-w-0">
-                      <div className="w-8 h-8 rounded-xl bg-rose-50 text-rose-600 flex items-center justify-center shrink-0 font-bold">
-                        !
-                      </div>
-                      <div className="min-w-0">
-                        <div className="flex items-center space-x-2">
-                          <span className="font-bold text-slate-900 truncate">{act.serviceName}</span>
-                          <span className="text-[10px] px-2 py-0.5 rounded-full bg-rose-50 text-rose-700 border border-rose-200 font-extrabold">
-                            {act.actionType}
-                          </span>
-                        </div>
-                        <div className="text-slate-400 text-[11px] flex items-center space-x-2 mt-0.5">
-                          <span>Booking: {act.bookingRef}</span>
-                          <span>·</span>
-                          <span>Partner: {act.supplierName}</span>
-                        </div>
-                      </div>
-                    </div>
-
-                    <button
-                      onClick={() => onNavigate('ACCOUNT_MANAGEMENT', 'SUPPLIERS')}
-                      className="px-3 py-1.5 bg-rose-600 hover:bg-rose-700 text-white font-bold rounded-xl text-xs flex items-center space-x-1 shrink-0"
-                    >
-                      <span>Reconfirm</span>
-                      <ChevronRight className="w-3.5 h-3.5" />
-                    </button>
-                  </div>
-                ))}
-              </div>
-            )}
+        {categoryReviewCount > 0 && (
+          <div className="inline-flex items-center gap-1.5 text-amber-800 font-medium">
+            <AlertCircle className="w-3.5 h-3.5 text-amber-600" />
+            <span>{categoryReviewCount} service(s) flagged for missing Product Category</span>
           </div>
         )}
       </div>
-    </section>
+
+      {/* 12-Column Operational Schedule Table (NEVER auto-opens on row click) */}
+      {horizonResult.items.length === 0 ? (
+        <div className="py-10 px-4 text-center rounded-xl bg-slate-50/70 border border-slate-200/70 space-y-1">
+          <div className="text-xs font-semibold text-slate-800">
+            No scheduled services in this operational window
+          </div>
+          <p className="text-[11px] text-slate-500">
+            Switch to Upcoming or adjust category, destination, or supplier filters to inspect scheduled ground services.
+          </p>
+        </div>
+      ) : (
+        <div className="border border-slate-200/90 rounded-xl overflow-hidden">
+          <div className="overflow-x-auto">
+            <table className="w-full text-left border-collapse text-xs">
+              <thead>
+                <tr className="bg-slate-50 border-b border-slate-200 text-[11px] font-semibold text-slate-500 uppercase tracking-wider">
+                  <th className="py-2.5 px-3 whitespace-nowrap">Service Date</th>
+                  <th className="py-2.5 px-3 whitespace-nowrap">Time</th>
+                  <th className="py-2.5 px-3 whitespace-nowrap">Booking ID</th>
+                  <th className="py-2.5 px-3 whitespace-nowrap">Traveller / Client</th>
+                  <th className="py-2.5 px-3 whitespace-nowrap">Product / Service</th>
+                  <th className="py-2.5 px-3 whitespace-nowrap">Product Category</th>
+                  <th className="py-2.5 px-3 whitespace-nowrap">Destination / Hub</th>
+                  <th className="py-2.5 px-3 whitespace-nowrap">Pax (A/C/I)</th>
+                  <th className="py-2.5 px-3 whitespace-nowrap">Supplier</th>
+                  <th className="py-2.5 px-3 whitespace-nowrap">Confirmation</th>
+                  <th className="py-2.5 px-3 whitespace-nowrap">Operational Status</th>
+                  <th className="py-2.5 px-3 whitespace-nowrap text-right">Action</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100 bg-white">
+                {horizonResult.items.map((item) => {
+                  const isUnallocated = !item.supplierId && item.supplierName === 'Unallocated';
+                  const isConfirmed = item.confirmationStatus === 'Confirmed';
+
+                  return (
+                    <tr key={item.id} className="hover:bg-slate-50/70 transition-colors">
+                      <td className="py-2.5 px-3 whitespace-nowrap tabular-nums font-medium text-slate-800">
+                        {formatReadableDateGB(item.serviceDate)}
+                      </td>
+                      <td className="py-2.5 px-3 whitespace-nowrap tabular-nums text-slate-600">
+                        {item.time}
+                      </td>
+                      <td className="py-2.5 px-3 whitespace-nowrap font-mono font-semibold text-slate-900">
+                        {item.bookingReference}
+                      </td>
+                      <td className="py-2.5 px-3 min-w-[140px]">
+                        <div className="font-semibold text-slate-900 truncate max-w-[170px]">
+                          {item.clientName}
+                        </div>
+                        {item.agencyName && (
+                          <div className="text-[11px] text-slate-500 truncate max-w-[170px]">
+                            {item.agencyName}
+                          </div>
+                        )}
+                      </td>
+                      <td className="py-2.5 px-3 min-w-[170px]">
+                        <div className="font-semibold text-slate-900 truncate max-w-[220px]">
+                          {item.productName}
+                        </div>
+                      </td>
+                      <td className="py-2.5 px-3 whitespace-nowrap">
+                        {item.categoryReviewRequired ? (
+                          <span
+                            className="text-amber-800 font-semibold"
+                            title={item.categoryReviewReason || 'Missing authoritative Product Management category'}
+                          >
+                            Category Missing (Review)
+                          </span>
+                        ) : (
+                          <span className="font-medium text-slate-800">
+                            {item.productCategoryLabel}
+                          </span>
+                        )}
+                      </td>
+                      <td className="py-2.5 px-3 whitespace-nowrap text-slate-700">
+                        {item.destination}
+                        {item.hub && item.hub !== '—' && item.hub !== item.destination ? (
+                          <span className="text-slate-400"> · {item.hub}</span>
+                        ) : null}
+                      </td>
+                      <td className="py-2.5 px-3 whitespace-nowrap tabular-nums text-slate-700">
+                        {item.adults}A / {item.children}C / {item.infants}I
+                      </td>
+                      <td className="py-2.5 px-3 whitespace-nowrap">
+                        <span
+                          className={
+                            isUnallocated
+                              ? 'text-rose-700 font-semibold'
+                              : 'text-slate-800 font-medium'
+                          }
+                        >
+                          {item.supplierName}
+                        </span>
+                      </td>
+                      <td className="py-2.5 px-3 whitespace-nowrap">
+                        <span
+                          className={
+                            isConfirmed
+                              ? 'text-[#008972] font-semibold'
+                              : item.confirmationStatus === 'Supplier Reconfirmation Required'
+                                ? 'text-rose-700 font-semibold'
+                                : 'text-amber-700 font-semibold'
+                          }
+                        >
+                          {item.confirmationStatus}
+                        </span>
+                      </td>
+                      <td className="py-2.5 px-3 whitespace-nowrap text-slate-700">
+                        {item.operationalStatus}
+                      </td>
+                      <td className="py-2.5 px-3 text-right whitespace-nowrap">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onNavigate('BOOKING_MANAGEMENT', 'BOOKINGS', item.bookingId)
+                          }
+                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-slate-200 bg-white hover:bg-slate-900 hover:border-slate-900 text-slate-700 hover:text-white text-[11px] font-semibold transition-colors cursor-pointer"
+                        >
+                          <span>Open Booking</span>
+                          <ExternalLink className="w-3 h-3" />
+                        </button>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+
+          {/* Pagination Footer */}
+          {horizonResult.totalCount > PAGE_SIZE && (
+            <div className="px-3.5 py-2.5 bg-slate-50 border-t border-slate-200/80 flex items-center justify-between text-xs text-slate-600 tabular-nums">
+              <span>
+                Showing {(safePage - 1) * PAGE_SIZE + 1}–
+                {Math.min(safePage * PAGE_SIZE, horizonResult.totalCount)} of {horizonResult.totalCount} scheduled services
+              </span>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  disabled={safePage <= 1}
+                  onClick={() => setPage((p) => Math.max(1, p - 1))}
+                  className="px-2.5 py-1 rounded-md border border-slate-200 bg-white hover:bg-slate-100 disabled:opacity-40 cursor-pointer font-semibold"
+                >
+                  Previous
+                </button>
+                <span className="px-2 font-semibold text-slate-700">
+                  {safePage} / {totalPages}
+                </span>
+                <button
+                  type="button"
+                  disabled={safePage >= totalPages}
+                  onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
+                  className="px-2.5 py-1 rounded-md border border-slate-200 bg-white hover:bg-slate-100 disabled:opacity-40 cursor-pointer font-semibold"
+                >
+                  Next
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+    </div>
   );
 };

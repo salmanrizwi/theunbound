@@ -27,7 +27,7 @@ import {
 } from 'lucide-react';
 import { TravelLead, User } from '../../types';
 import { AppDatabase } from '../../services/db';
-import { getLeadStatusLabel, normalizeLeadStatus } from '../../services/crmOperationsEngine';
+import { getLeadStatusBadgeClasses, getLeadStatusLabel, normalizeLeadStatus, resolveAuthoritativeLeadStatus } from '../../services/crmOperationsEngine';
 import { formatCurrency } from '../../services/pricingEngine';
 import { useAuth } from '../../context/AuthContext';
 import { QuotationVersionHistoryModal } from '../Quotations/QuotationVersionHistoryModal';
@@ -66,11 +66,17 @@ export const B2BLeadsManagerView: React.FC<B2BLeadsManagerViewProps> = ({
     let list = [...leads];
 
     if (statusFilter === 'ASSIGNED') {
-      list = list.filter(l => normalizeLeadStatus(l.status) === 'NEW' || l.leadVisibilityStatus === 'ASSIGNED_TO_AGENT' || normalizeLeadStatus(l.status) === 'QUALIFIED');
+      list = list.filter(l => {
+        const st = resolveAuthoritativeLeadStatus(l).status;
+        return st === 'NEW_LEAD' || st === 'CUSTOMISATION_REQUIRED' || st === 'FOLLOWING_UP' || l.leadVisibilityStatus === 'ASSIGNED_TO_AGENT';
+      });
     } else if (statusFilter === 'QUOTED') {
-      list = list.filter(l => normalizeLeadStatus(l.status) === 'QUOTED' || l.quoteNumber || (l.quoteVersions && l.quoteVersions.length > 0));
+      list = list.filter(l => {
+        const st = resolveAuthoritativeLeadStatus(l).status;
+        return st === 'QUOTE_SHARED' || st === 'QUOTE_DOWNLOADED' || !!l.quoteNumber || (l.quoteVersions && l.quoteVersions.length > 0);
+      });
     } else if (statusFilter === 'CONVERTED') {
-      list = list.filter(l => normalizeLeadStatus(l.status) === 'BOOKED' || l.bookingReference || l.bookingId);
+      list = list.filter(l => resolveAuthoritativeLeadStatus(l).status === 'CONVERTED' || !!l.bookingReference || !!l.bookingId);
     }
 
     if (searchQuery.trim()) {
@@ -96,7 +102,7 @@ export const B2BLeadsManagerView: React.FC<B2BLeadsManagerViewProps> = ({
     const total = leads.length;
     const pendingQuotes = leads.filter(l => !l.quoteNumber && !l.bookingReference).length;
     const quoted = leads.filter(l => !!l.quoteNumber).length;
-    const converted = leads.filter(l => !!l.bookingReference || l.status === 'BOOKED').length;
+    const converted = leads.filter(l => !!l.bookingReference || resolveAuthoritativeLeadStatus(l).status === 'CONVERTED').length;
     return { total, pendingQuotes, quoted, converted };
   }, [leads]);
 
@@ -199,8 +205,8 @@ export const B2BLeadsManagerView: React.FC<B2BLeadsManagerViewProps> = ({
       ) : (
         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
           {filteredLeads.map(lead => {
-            const isBooked = !!lead.bookingReference || lead.status === 'BOOKED';
-            const isQuoted = !!lead.quoteNumber || lead.status === 'QUOTED';
+            const resolvedStatus = resolveAuthoritativeLeadStatus(lead).status;
+            const isQuoted = !!lead.quoteNumber || resolvedStatus === 'QUOTE_SHARED' || resolvedStatus === 'QUOTE_DOWNLOADED';
 
             return (
               <div
@@ -222,25 +228,9 @@ export const B2BLeadsManagerView: React.FC<B2BLeadsManagerViewProps> = ({
                       )}
                     </div>
 
-                    {isBooked ? (
-                      <span className="px-2 py-0.5 rounded-full text-[10px] font-black uppercase tracking-wider bg-emerald-100 text-emerald-800 flex items-center gap-1">
-                        <CheckCircle2 className="w-3 h-3" />
-                        <span>Booked</span>
-                      </span>
-                    ) : isQuoted ? (
-                      <span className="px-2 py-0.5 rounded-full text-[10px] font-black uppercase tracking-wider bg-sky-100 text-sky-800 flex items-center gap-1">
-                        <FileText className="w-3 h-3" />
-                        <span>Quoted</span>
-                      </span>
-                    ) : normalizeLeadStatus(lead.status) === 'QUALIFIED' ? (
-                      <span className="px-2 py-0.5 rounded-full text-[10px] font-black uppercase tracking-wider bg-cyan-100 text-cyan-800 border border-cyan-200">
-                        {getLeadStatusLabel(lead.status)}
-                      </span>
-                    ) : (
-                      <span className="px-2 py-0.5 rounded-full text-[10px] font-black uppercase tracking-wider bg-amber-100 text-amber-800 animate-pulse">
-                        Action Required
-                      </span>
-                    )}
+                    <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold border ${getLeadStatusBadgeClasses(resolvedStatus)}`}>
+                      {getLeadStatusLabel(resolvedStatus)}
+                    </span>
                   </div>
 
                   {/* Customer Details */}
@@ -357,12 +347,8 @@ export const B2BLeadsManagerView: React.FC<B2BLeadsManagerViewProps> = ({
                   {selectedLead.leadNumber || 'LED-DIRECT'}
                 </span>
                 <span className="text-xs font-bold text-slate-600">Assigned Inquiry Details</span>
-                <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full border ${
-                  normalizeLeadStatus(selectedLead.status) === 'QUALIFIED'
-                    ? 'bg-cyan-50 text-cyan-800 border-cyan-200'
-                    : 'bg-slate-100 text-slate-700 border-slate-200'
-                }`}>
-                  {getLeadStatusLabel(selectedLead.status)}
+                <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full border ${getLeadStatusBadgeClasses(resolveAuthoritativeLeadStatus(selectedLead).status)}`}>
+                  {getLeadStatusLabel(resolveAuthoritativeLeadStatus(selectedLead).status)}
                 </span>
               </div>
               <button

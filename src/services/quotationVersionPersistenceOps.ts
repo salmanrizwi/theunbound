@@ -1128,7 +1128,28 @@ export async function executeSaveQuotationExplicitVersion(
         }, user);
         persistedMasterQuote.leadId = linkedLead.id;
         persistedMasterQuote.linkedLeadId = linkedLead.id;
-        (persistedMasterQuote as any).leadNumber = linkedLead.leadNumber;
+        persistedMasterQuote.leadNumber = linkedLead.leadNumber;
+        persistedMasterQuote.createdByUid = persistedMasterQuote.createdByUid || (user as any)?.firebaseUid || user?.id;
+        persistedMasterQuote.latestVersionId = `v${nextVersion}`;
+        // Ensure Firestore master quotation doc carries the canonical resolved leadId & leadNumber
+        if (typeof window !== 'undefined' && auth.currentUser) {
+          try {
+            await setDoc(
+              doc(firestoreDb, 'quotations', persistedMasterQuote.id),
+              cleanForFirestoreLocal({
+                leadId: linkedLead.id,
+                linkedLeadId: linkedLead.id,
+                leadNumber: linkedLead.leadNumber,
+                createdByUid: persistedMasterQuote.createdByUid,
+                latestVersionId: `v${nextVersion}`,
+                updatedAt: timestamp
+              }),
+              { merge: true }
+            );
+          } catch (leadLinkSyncErr) {
+            console.warn('[QuotationSave] Non-blocking Firestore leadId sync note:', leadLinkSyncErr);
+          }
+        }
       }
     }
 

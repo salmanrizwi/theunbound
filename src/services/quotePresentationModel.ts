@@ -1302,15 +1302,24 @@ export function buildQuotePresentationModel(
     }
 
     const authItinerary = (quote.authoritativeSnapshot as any)?.itinerary;
+    const authDayPlanEntry = Array.isArray(authItinerary?.dayPlan)
+      ? authItinerary.dayPlan.find((d: any) => Number(d?.dayNumber) === calDay.dayNumber)
+      : undefined;
     const rawDaysFallbackEntry = Array.isArray((quote as any).days)
       ? (quote as any).days.find((d: any) => Number(d?.dayNumber) === calDay.dayNumber)
       : undefined;
 
-    const customTheme = pickDayMapValue(calDay.dayNumber, [
-      (activeOption as any)?.dayThemes,
-      quote.dayThemes,
-      authItinerary?.dayThemes
-    ]);
+    const customTheme =
+      pickDayMapValue(calDay.dayNumber, [
+        (activeOption as any)?.dayThemes,
+        quote.dayThemes,
+        authItinerary?.dayThemes
+      ]) ??
+      (hasVisibleDayContentOrMedia(authDayPlanEntry?.customTheme)
+        ? authDayPlanEntry.customTheme
+        : hasVisibleDayContentOrMedia(rawDaysFallbackEntry?.customTheme)
+          ? rawDaysFallbackEntry.customTheme
+          : undefined);
 
     const dayOverview =
       pickDayMapValue(calDay.dayNumber, [
@@ -1321,13 +1330,19 @@ export function buildQuotePresentationModel(
         authItinerary?.dayOverviews,
         authItinerary?.dayDescriptions
       ]) ??
-      (hasVisibleDayContentOrMedia(rawDaysFallbackEntry?.dayOverview)
-        ? rawDaysFallbackEntry.dayOverview
-        : hasVisibleDayContentOrMedia(rawDaysFallbackEntry?.overview)
-          ? rawDaysFallbackEntry.overview
-          : hasVisibleDayContentOrMedia(rawDaysFallbackEntry?.description)
-            ? rawDaysFallbackEntry.description
-            : undefined);
+      (hasVisibleDayContentOrMedia(authDayPlanEntry?.dayOverview)
+        ? authDayPlanEntry.dayOverview
+        : hasVisibleDayContentOrMedia(authDayPlanEntry?.overview)
+          ? authDayPlanEntry.overview
+          : hasVisibleDayContentOrMedia(authDayPlanEntry?.description)
+            ? authDayPlanEntry.description
+            : hasVisibleDayContentOrMedia(rawDaysFallbackEntry?.dayOverview)
+              ? rawDaysFallbackEntry.dayOverview
+              : hasVisibleDayContentOrMedia(rawDaysFallbackEntry?.overview)
+                ? rawDaysFallbackEntry.overview
+                : hasVisibleDayContentOrMedia(rawDaysFallbackEntry?.description)
+                  ? rawDaysFallbackEntry.description
+                  : undefined);
 
     const dayNotes =
       pickDayMapValue(calDay.dayNumber, [
@@ -1338,9 +1353,15 @@ export function buildQuotePresentationModel(
         authItinerary?.dayNotes,
         authItinerary?.dayOperationalNotes
       ]) ??
-      (hasVisibleDayContentOrMedia(rawDaysFallbackEntry?.dayNotes)
-        ? rawDaysFallbackEntry.dayNotes
-        : undefined);
+      (hasVisibleDayContentOrMedia(authDayPlanEntry?.dayNotes)
+        ? authDayPlanEntry.dayNotes
+        : hasVisibleDayContentOrMedia(authDayPlanEntry?.notes)
+          ? authDayPlanEntry.notes
+          : hasVisibleDayContentOrMedia(rawDaysFallbackEntry?.dayNotes)
+            ? rawDaysFallbackEntry.dayNotes
+            : hasVisibleDayContentOrMedia(rawDaysFallbackEntry?.notes)
+              ? rawDaysFallbackEntry.notes
+              : undefined);
 
     return {
       dayId: `day-${calDay.dayNumber}`,

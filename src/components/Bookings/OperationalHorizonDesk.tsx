@@ -1,827 +1,1454 @@
-import React, { useState, useMemo, useEffect } from 'react';
-import { 
-  Calendar as CalendarIcon, 
-  ChevronLeft, 
-  ChevronRight, 
-  Clock, 
-  Search, 
-  Filter, 
-  RefreshCw, 
-  SlidersHorizontal, 
-  Printer, 
-  AlertTriangle, 
-  Building2, 
-  Car, 
-  Compass, 
-  Sparkles, 
-  Users, 
-  Send, 
-  CheckCircle2, 
-  FileText, 
-  Layers, 
-  Grid, 
-  List, 
-  MapPin, 
+import React, { useState, useMemo, useEffect, useCallback } from 'react';
+import {
+  Calendar as CalendarIcon,
+  ChevronLeft,
+  ChevronRight,
+  ChevronDown,
+  ChevronUp,
+  Clock,
+  Search,
+  RefreshCw,
+  SlidersHorizontal,
+  Printer,
+  AlertTriangle,
+  Building2,
+  CheckCircle2,
+  Layers,
+  List,
+  MapPin,
   X,
-  ArrowRight,
-  ShieldCheck,
-  Eye,
-  Check
+  MoreHorizontal,
+  ArrowUpDown,
+  FileText,
+  Paperclip,
+  ExternalLink,
+  Send
 } from 'lucide-react';
-import { Booking, User, Supplier, CalendarTask } from '../../types';
+import { Booking, User, Supplier, CalendarTask, Product, Hotel } from '../../types';
 import { AppDatabase } from '../../services/db';
-import { 
-  OperationalItem, 
-  HorizonViewMode, 
-  OperationalHorizonFilters,
-  OperationalCategory 
+import type { DeskSection } from './BookingOperationsDesk';
+import {
+  OperationalItem,
+  HorizonViewMode,
+  HorizonDatePreset
 } from './horizon/horizonTypes';
-import { 
-  resolveOperationalItems, 
-  calculateDailyMetrics, 
+import {
+  resolveOperationalItems,
+  calculateDailyMetrics,
   groupItemsByTimeSlot,
-  normalizeDate 
+  normalizeDate
 } from './horizon/horizonUtils';
-import { OperationalHorizonSummaryCards } from './horizon/OperationalHorizonSummaryCards';
-import { OperationalNeedsAttentionPanel } from './horizon/OperationalNeedsAttentionPanel';
+import {
+  buildAuthoritativeProductCategoryFilterOptions,
+  matchesAuthoritativeCategoryFilter
+} from '../../services/productCategorySyncService';
+import { resolveHorizonDateWindow } from '../../services/bookingManagementEngine';
+import {
+  loadHorizonSessionState,
+  saveHorizonSessionState
+} from '../../services/bookingManagementService';
 import { OperationalItemCard } from './horizon/OperationalItemCard';
 import { OperationalDispatchModal } from './horizon/OperationalDispatchModal';
 import { DailyDispatchPrintView } from './horizon/DailyDispatchPrintView';
 
 interface OperationalHorizonDeskProps {
   currentUser: User | null;
-  onOpenBooking: (bookingId: string) => void;
+  onOpenBooking: (bookingId: string, section?: DeskSection) => void;
   onBackToAllocationDesk?: () => void;
 }
 
+const OPERATIONAL_STATUS_OPTIONS = [
+  'Confirmed',
+  'Pending Supplier',
+  'Supplier Allocated',
+  'Confirmation Pending',
+  'Ready for Dispatch',
+  'In Progress',
+  'Completed',
+  'On Hold',
+  'Cancelled'
+];
+
+function formatCompactDate(iso?: string): string {
+  if (!iso) return '—';
+  const d = new Date(iso.length === 10 ? `${iso}T00:00:00` : iso);
+  if (isNaN(d.getTime())) return iso;
+  return d.toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' });
+}
+
+function getConfirmationBadgeClass(status?: string): string {
+  const s = String(status || '').toLowerCase();
+  if (s === 'confirmed') return 'bg-emerald-50 text-emerald-700 border-emerald-200';
+  if (s.includes('reconfirm') || s.includes('reject')) return 'bg-rose-50 text-rose-700 border-rose-200';
+  if (s === 'n/a') return 'bg-slate-50 text-slate-500 border-slate-200';
+  return 'bg-amber-50 text-amber-700 border-amber-200';
+}
+
+function getOperationalStatusBadgeClass(status?: string): string {
+  const s = String(status || '').toLowerCase();
+  if (s.includes('completed')) return 'bg-slate-100 text-slate-700 border-slate-200';
+  if (s.includes('confirmed')) return 'bg-emerald-50 text-emerald-700 border-emerald-200';
+  if (s.includes('ready') || s.includes('dispatch')) return 'bg-teal-50 text-teal-700 border-teal-200';
+  if (s.includes('progress')) return 'bg-blue-50 text-blue-700 border-blue-200';
+  if (s.includes('cancel') || s.includes('fail')) return 'bg-rose-50 text-rose-700 border-rose-200';
+  return 'bg-amber-50 text-amber-700 border-amber-200';
+}
+
+type HorizonSortField =
+  | 'serviceDate'
+  | 'time'
+  | 'bookingReference'
+  | 'productCategory'
+  | 'supplier'
+  | 'operationalStatus';
+
 export const OperationalHorizonDesk: React.FC<OperationalHorizonDeskProps> = ({
   currentUser,
-  onOpenBooking,
-  onBackToAllocationDesk
+  onOpenBooking
 }) => {
   const db = AppDatabase.getInstance();
 
-  // 1. Initial State & Dates
   const todayStr = useMemo(() => {
     const d = new Date();
-    const year = d.getFullYear();
-    const month = String(d.getMonth() + 1).padStart(2, '0');
-    const day = String(d.getDate()).padStart(2, '0');
-    return `${year}-${month}-${day}`;
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
   }, []);
 
-  const [filters, setFilters] = useState<OperationalHorizonFilters>({
-    date: todayStr,
-    isRangeMode: false,
-    endDate: todayStr,
-    category: 'ALL',
-    destination: 'ALL',
-    hub: 'ALL',
-    supplierId: 'ALL',
-    operationalStatus: 'ALL',
-    voucherStatus: 'ALL',
-    quickFilter: 'ALL',
-    searchQuery: ''
-  });
+  const initialSession = useMemo(() => loadHorizonSessionState(), []);
 
-  const [viewMode, setViewMode] = useState<HorizonViewMode>('TIMELINE');
-  const [lastRefreshed, setLastRefreshed] = useState<Date>(new Date());
-  const [isRefreshing, setIsRefreshing] = useState(false);
+  const [datePreset, setDatePreset] = useState<HorizonDatePreset>(
+    (initialSession?.datePreset as HorizonDatePreset) || 'UPCOMING'
+  );
+  const [customDateFrom, setCustomDateFrom] = useState<string>(initialSession?.customDateFrom || todayStr);
+  const [customDateTo, setCustomDateTo] = useState<string>(initialSession?.customDateTo || todayStr);
 
-  // Modals
+  const [searchQuery, setSearchQuery] = useState<string>(initialSession?.searchQuery || '');
+  const [categoryFilter, setCategoryFilter] = useState<string>(initialSession?.categoryFilter || 'ALL');
+  const [destinationFilter, setDestinationFilter] = useState<string>(initialSession?.destinationFilter || 'ALL');
+  const [hubFilter, setHubFilter] = useState<string>(initialSession?.hubFilter || 'ALL');
+  const [supplierFilter, setSupplierFilter] = useState<string>(initialSession?.supplierFilter || 'ALL');
+  const [bookingStatusFilter, setBookingStatusFilter] = useState<string>(initialSession?.bookingStatusFilter || 'ALL');
+  const [confirmationStatusFilter, setConfirmationStatusFilter] = useState<string>(
+    initialSession?.confirmationStatusFilter || 'ALL'
+  );
+  const [operationalStatusFilter, setOperationalStatusFilter] = useState<string>(
+    initialSession?.operationalStatusFilter || 'ALL'
+  );
+  const [teamMemberFilter, setTeamMemberFilter] = useState<string>(initialSession?.teamMemberFilter || 'ALL');
+  const [quickFilter, setQuickFilter] = useState<string>(initialSession?.quickFilter || 'ALL');
+  const [showFilters, setShowFilters] = useState<boolean>(false);
+
+  const [viewMode, setViewMode] = useState<HorizonViewMode>(
+    (initialSession?.viewMode as HorizonViewMode) || 'LIST'
+  );
+  const [sortBy, setSortBy] = useState<HorizonSortField>(
+    (initialSession?.sortBy as HorizonSortField) || 'serviceDate'
+  );
+  const [sortDir, setSortDir] = useState<'asc' | 'desc'>(initialSession?.sortDir || 'asc');
+  const [pageSize, setPageSize] = useState<number>(initialSession?.pageSize || 25);
+  const [pageIndex, setPageIndex] = useState<number>(0);
+
+  // Explicit modal & selection states (zero auto-open!)
+  const [selectedRowIds, setSelectedRowIds] = useState<Set<string>>(new Set());
+  const [openActionMenuId, setOpenActionMenuId] = useState<string | null>(null);
   const [selectedItemForDispatch, setSelectedItemForDispatch] = useState<OperationalItem | null>(null);
   const [isDispatchModalOpen, setIsDispatchModalOpen] = useState(false);
   const [isPrintModalOpen, setIsPrintModalOpen] = useState(false);
+  const [inlineNotice, setInlineNotice] = useState<string | null>(null);
 
-  // 2. Fetch authoritative records from db
+  // Authoritative records from DB (Bookings + Tasks + Suppliers + Products + Hotels)
   const [rawBookings, setRawBookings] = useState<Booking[]>([]);
   const [rawTasks, setRawTasks] = useState<CalendarTask[]>([]);
   const [suppliers, setSuppliers] = useState<Supplier[]>([]);
+  const [products, setProducts] = useState<Product[]>([]);
+  const [hotels, setHotels] = useState<Hotel[]>([]);
+  const [isRefreshing, setIsRefreshing] = useState(false);
 
-  const loadData = () => {
+  const isInternal =
+    currentUser?.role === 'ADMIN' ||
+    currentUser?.role === 'TEAM_MEMBER' ||
+    currentUser?.role === 'DMC_STAFF' ||
+    String(currentUser?.role || '').toUpperCase() === 'SUPER_ADMIN' ||
+    String(currentUser?.role || '').toUpperCase() === 'OPS_MANAGER';
+
+  const loadData = useCallback(() => {
     setIsRefreshing(true);
     try {
       const allBookings = db.getAllBookings();
-      const allTasks = db.getCalendarTasks();
-      const allSuppliers = db.getSuppliers();
-
-      // If user is B2B agent, restrict strictly to their own bookings
-      const isInternal = currentUser?.role === 'ADMIN' || currentUser?.role === 'TEAM_MEMBER' || currentUser?.role === 'DMC_STAFF';
-      const filteredBookings = isInternal 
-        ? allBookings 
-        : allBookings.filter(b => b.agentId === currentUser?.id || b.b2bAgentId === currentUser?.id || b.userId === currentUser?.id);
-
+      const filteredBookings = isInternal
+        ? allBookings
+        : allBookings.filter(
+            b => b.agentId === currentUser?.id || b.b2bAgentId === currentUser?.id || b.userId === currentUser?.id
+          );
       setRawBookings(filteredBookings);
-      setRawTasks(allTasks);
-      setSuppliers(allSuppliers);
-      setLastRefreshed(new Date());
+      setRawTasks(db.getCalendarTasks());
+      setSuppliers(db.getSuppliers());
+      setProducts(db.getProducts());
+      setHotels(db.getHotels());
     } finally {
       setIsRefreshing(false);
     }
-  };
+  }, [db, currentUser, isInternal]);
 
   useEffect(() => {
     loadData();
-  }, [currentUser]);
+    const unsub = db.subscribeToCollections(
+      ['bookings', 'calendar_tasks', 'suppliers', 'products', 'hotels'],
+      loadData
+    );
+    return () => unsub();
+  }, [db, loadData]);
 
-  // If today has 0 items, check if there's any bookings with items and pick the nearest date with active items
+  // Persist session filter state cleanly
   useEffect(() => {
-    if (rawBookings.length > 0 && filters.date === todayStr) {
-      const allDatesWithServices: string[] = [];
-      rawBookings.forEach(b => {
-        (b.items || []).forEach(it => {
-          const d = normalizeDate(it.serviceHotelDetails?.checkInDate || it.serviceDate || it.travelDate || b.travelStartDate);
-          if (d) allDatesWithServices.push(d);
-        });
-      });
-      // If current date has no items but bookings exist, let user stay on today or suggest dates
-    }
-  }, [rawBookings]);
+    saveHorizonSessionState({
+      datePreset,
+      customDateFrom,
+      customDateTo,
+      searchQuery,
+      categoryFilter,
+      destinationFilter,
+      hubFilter,
+      supplierFilter,
+      bookingStatusFilter,
+      confirmationStatusFilter,
+      operationalStatusFilter,
+      teamMemberFilter,
+      quickFilter,
+      viewMode,
+      sortBy,
+      sortDir,
+      pageSize
+    });
+  }, [
+    datePreset,
+    customDateFrom,
+    customDateTo,
+    searchQuery,
+    categoryFilter,
+    destinationFilter,
+    hubFilter,
+    supplierFilter,
+    bookingStatusFilter,
+    confirmationStatusFilter,
+    operationalStatusFilter,
+    teamMemberFilter,
+    quickFilter,
+    viewMode,
+    sortBy,
+    sortDir,
+    pageSize
+  ]);
 
-  // 3. Resolve all operational items for the selected date or range
+  // Close row dropdown menu when clicking outside
+  useEffect(() => {
+    if (!openActionMenuId) return;
+    const close = () => setOpenActionMenuId(null);
+    window.addEventListener('click', close);
+    return () => window.removeEventListener('click', close);
+  }, [openActionMenuId]);
+
+  const dateWindow = useMemo(
+    () => resolveHorizonDateWindow(datePreset, customDateFrom, customDateTo, todayStr),
+    [datePreset, customDateFrom, customDateTo, todayStr]
+  );
+
+  // Resolve Scheduled Items strictly backed by authoritative Product Management & Service Item dates
   const allResolvedItems = useMemo(() => {
     return resolveOperationalItems(
       rawBookings,
       rawTasks,
-      filters.date,
-      filters.isRangeMode,
-      filters.endDate
+      dateWindow.from,
+      dateWindow.from !== dateWindow.to,
+      dateWindow.to,
+      {
+        products,
+        hotels,
+        includeAllUpcoming: dateWindow.includeAllUpcoming
+      }
     );
-  }, [rawBookings, rawTasks, filters.date, filters.isRangeMode, filters.endDate]);
+  }, [rawBookings, rawTasks, products, hotels, dateWindow]);
 
-  // 4. Compute daily summary metrics for the date
-  const dailyMetrics = useMemo(() => {
-    return calculateDailyMetrics(allResolvedItems);
+  const metrics = useMemo(() => calculateDailyMetrics(allResolvedItems), [allResolvedItems]);
+
+  const productMap = useMemo(() => {
+    const m = new Map<string, Product>();
+    products.forEach(p => { if (p?.id) m.set(p.id, p); });
+    return m;
+  }, [products]);
+
+  const hotelMap = useMemo(() => {
+    const m = new Map<string, Hotel>();
+    hotels.forEach(h => { if (h?.id) m.set(h.id, h); });
+    return m;
+  }, [hotels]);
+
+  // Authoritative Product Management category filter options (zero hardcoded parallel labels!)
+  const categoryOptions = useMemo(() => {
+    const serviceItemInputs = allResolvedItems
+      .filter(op => op.rawItem)
+      .map(op => ({ ...(op.rawItem as any), bookingStatus: op.bookingStatus }));
+    return buildAuthoritativeProductCategoryFilterOptions(
+      serviceItemInputs,
+      productMap,
+      hotelMap,
+      products
+    );
+  }, [allResolvedItems, productMap, hotelMap, products]);
+
+  // Dynamic facets
+  const facets = useMemo(() => {
+    const destinations = new Set<string>();
+    const hubs = new Set<string>();
+    const bookingStatuses = new Set<string>();
+    const confirmationStatuses = new Set<string>();
+    const teamMembers = new Set<string>();
+
+    allResolvedItems.forEach(it => {
+      if (it.destination) destinations.add(it.destination);
+      if (it.hub && it.hub !== '—') hubs.add(it.hub);
+      if (it.bookingStatus) bookingStatuses.add(it.bookingStatus);
+      if (it.supplierConfirmationStatus) confirmationStatuses.add(it.supplierConfirmationStatus);
+      if (it.assignedTeamMember) teamMembers.add(it.assignedTeamMember);
+    });
+
+    return {
+      destinations: Array.from(destinations).sort(),
+      hubs: Array.from(hubs).sort(),
+      bookingStatuses: Array.from(bookingStatuses).sort(),
+      confirmationStatuses: Array.from(confirmationStatuses).sort(),
+      teamMembers: Array.from(teamMembers).sort()
+    };
   }, [allResolvedItems]);
 
-  // 5. Filter the items based on user filters
+  // Filtered & sorted Scheduled Items
   const filteredItems = useMemo(() => {
-    return allResolvedItems.filter(item => {
-      // Category filter
-      if (filters.category !== 'ALL') {
-        if (filters.category === 'HOTEL_CHECK_IN' && item.operationalType !== 'HOTEL_CHECK_IN') return false;
-        if (filters.category === 'HOTEL_CHECK_OUT' && item.operationalType !== 'HOTEL_CHECK_OUT') return false;
-        if (filters.category !== 'HOTEL_CHECK_IN' && filters.category !== 'HOTEL_CHECK_OUT' && item.category !== filters.category) return false;
+    const q = searchQuery.toLowerCase().trim();
+    const list = allResolvedItems.filter(item => {
+      if (categoryFilter !== 'ALL') {
+        if (
+          !matchesAuthoritativeCategoryFilter(
+            {
+              productCategoryLabel: item.productCategoryLabel,
+              productCategoryId: item.productCategoryId as any,
+              categoryReviewRequired: Boolean(item.categoryReviewRequired)
+            },
+            categoryFilter
+          )
+        ) {
+          return false;
+        }
+      }
+      if (destinationFilter !== 'ALL' && item.destination !== destinationFilter) return false;
+      if (hubFilter !== 'ALL' && item.hub !== hubFilter) return false;
+      if (supplierFilter !== 'ALL') {
+        if (supplierFilter === 'UNALLOCATED' && (item.supplierId || item.supplierName)) return false;
+        if (supplierFilter !== 'UNALLOCATED' && item.supplierId !== supplierFilter) return false;
+      }
+      if (bookingStatusFilter !== 'ALL' && item.bookingStatus !== bookingStatusFilter) return false;
+      if (
+        confirmationStatusFilter !== 'ALL' &&
+        (item.supplierConfirmationStatus || 'Pending') !== confirmationStatusFilter
+      ) {
+        return false;
+      }
+      if (operationalStatusFilter !== 'ALL' && item.operationalStatus !== operationalStatusFilter) {
+        return false;
+      }
+      if (teamMemberFilter !== 'ALL') {
+        if (teamMemberFilter === 'UNASSIGNED' && item.assignedTeamMember) return false;
+        if (teamMemberFilter !== 'UNASSIGNED' && item.assignedTeamMember !== teamMemberFilter) return false;
       }
 
-      // Destination / Hub
-      if (filters.destination !== 'ALL' && item.destination !== filters.destination) return false;
-      if (filters.hub !== 'ALL' && item.hub !== filters.hub) return false;
-
-      // Supplier
-      if (filters.supplierId !== 'ALL') {
-        if (filters.supplierId === 'UNALLOCATED' && (item.supplierId || item.supplierName)) return false;
-        if (filters.supplierId !== 'UNALLOCATED' && item.supplierId !== filters.supplierId) return false;
+      if (quickFilter === 'NEEDS_ATTENTION' && item.attentionFlags.length === 0 && item.conflicts.length === 0) {
+        return false;
       }
-
-      // Operational Status
-      if (filters.operationalStatus !== 'ALL' && item.operationalStatus !== filters.operationalStatus) return false;
-
-      // Voucher Status
-      if (filters.voucherStatus !== 'ALL' && item.voucherStatus !== filters.voucherStatus) return false;
-
-      // Quick Filters
-      if (filters.quickFilter === 'NEEDS_ATTENTION') {
-        if (item.attentionFlags.length === 0 && item.conflicts.length === 0) return false;
-      } else if (filters.quickFilter === 'MISSING_SUPPLIER') {
-        if (item.supplierId || item.supplierName) return false;
-      } else if (filters.quickFilter === 'AWAITING_CONFIRMATION') {
-        if (item.supplierConfirmationStatus === 'Confirmed') return false;
-      } else if (filters.quickFilter === 'MISSING_VOUCHER') {
-        if (item.voucherStatus === 'Issued' || item.voucherStatus === 'Generated') return false;
-      } else if (filters.quickFilter === 'MISSING_REPORTING_TIME') {
-        if (item.reportingTime) return false;
-      } else if (filters.quickFilter === 'READY_DISPATCH') {
-        if (!item.operationalStatus.toLowerCase().includes('dispatch') && !item.operationalStatus.toLowerCase().includes('ready')) return false;
-      } else if (filters.quickFilter === 'IN_PROGRESS') {
-        if (!item.operationalStatus.toLowerCase().includes('progress')) return false;
-      } else if (filters.quickFilter === 'COMPLETED') {
-        if (!item.operationalStatus.toLowerCase().includes('completed')) return false;
-      } else if (filters.quickFilter === 'HAS_CONFLICTS') {
-        if (item.conflicts.length === 0) return false;
+      if (quickFilter === 'MISSING_SUPPLIER' && (item.supplierId || item.supplierName)) return false;
+      if (quickFilter === 'AWAITING_CONFIRMATION' && item.supplierConfirmationStatus === 'Confirmed') return false;
+      if (
+        quickFilter === 'READY_DISPATCH' &&
+        !item.operationalStatus.toLowerCase().includes('ready') &&
+        !item.operationalStatus.toLowerCase().includes('dispatch')
+      ) {
+        return false;
       }
+      if (quickFilter === 'HAS_CONFLICTS' && item.conflicts.length === 0) return false;
 
-      // Search Query
-      if (filters.searchQuery.trim()) {
-        const q = filters.searchQuery.toLowerCase().trim();
-        const match = 
-          item.bookingReference.toLowerCase().includes(q) ||
-          item.title.toLowerCase().includes(q) ||
-          item.customerName.toLowerCase().includes(q) ||
-          item.leadPassengerName.toLowerCase().includes(q) ||
-          (item.b2bAgentName && item.b2bAgentName.toLowerCase().includes(q)) ||
-          (item.supplierName && item.supplierName.toLowerCase().includes(q)) ||
-          (item.driverName && item.driverName.toLowerCase().includes(q)) ||
-          (item.guideName && item.guideName.toLowerCase().includes(q)) ||
-          (item.pickupLocation && item.pickupLocation.toLowerCase().includes(q)) ||
-          (item.dropoffLocation && item.dropoffLocation.toLowerCase().includes(q)) ||
-          item.destination.toLowerCase().includes(q) ||
-          item.hub.toLowerCase().includes(q);
-        if (!match) return false;
+      if (q) {
+        const hay = [
+          item.scheduleId,
+          item.bookingReference,
+          item.title,
+          item.productCategoryLabel,
+          item.leadPassengerName,
+          item.agencyName,
+          item.destination,
+          item.hub,
+          item.supplierName,
+          item.assignedTeamMember,
+          item.pickupLocation,
+          item.dropoffLocation
+        ]
+          .filter(Boolean)
+          .join(' ')
+          .toLowerCase();
+        if (!hay.includes(q)) return false;
       }
 
       return true;
     });
-  }, [allResolvedItems, filters]);
 
-  // 6. Find all distinct upcoming dates that have active services in the database
-  const datesWithServices = useMemo(() => {
-    const datesMap = new Map<string, number>();
-    rawBookings.forEach(b => {
-      (b.items || []).forEach(it => {
-        const d = normalizeDate(it.serviceHotelDetails?.checkInDate || it.serviceDate || it.travelDate || b.travelStartDate);
-        if (d) {
-          datesMap.set(d, (datesMap.get(d) || 0) + 1);
-        }
-      });
+    const dir = sortDir === 'desc' ? -1 : 1;
+    return [...list].sort((a, b) => {
+      let cmp = 0;
+      switch (sortBy) {
+        case 'time':
+          cmp = (a.reportingTime || a.startTime || '99:99').localeCompare(b.reportingTime || b.startTime || '99:99');
+          break;
+        case 'bookingReference':
+          cmp = a.bookingReference.localeCompare(b.bookingReference);
+          break;
+        case 'productCategory':
+          cmp = a.productCategoryLabel.localeCompare(b.productCategoryLabel);
+          break;
+        case 'supplier':
+          cmp = (a.supplierName || 'ZZZ').localeCompare(b.supplierName || 'ZZZ');
+          break;
+        case 'operationalStatus':
+          cmp = a.operationalStatus.localeCompare(b.operationalStatus);
+          break;
+        case 'serviceDate':
+        default:
+          cmp = a.serviceDate.localeCompare(b.serviceDate);
+          if (cmp === 0) {
+            cmp = (a.reportingTime || a.startTime || '99:99').localeCompare(
+              b.reportingTime || b.startTime || '99:99'
+            );
+          }
+          break;
+      }
+      if (cmp === 0) return a.scheduleId.localeCompare(b.scheduleId);
+      return cmp * dir;
     });
-    return Array.from(datesMap.entries())
-      .sort((a, b) => a[0].localeCompare(b[0]))
-      .slice(0, 8);
-  }, [rawBookings]);
+  }, [
+    allResolvedItems,
+    categoryFilter,
+    destinationFilter,
+    hubFilter,
+    supplierFilter,
+    bookingStatusFilter,
+    confirmationStatusFilter,
+    operationalStatusFilter,
+    teamMemberFilter,
+    quickFilter,
+    searchQuery,
+    sortBy,
+    sortDir
+  ]);
 
-  // 7. Dynamic filter options
-  const destinationOptions = useMemo(() => {
-    const set = new Set<string>();
-    allResolvedItems.forEach(it => {
-      if (it.destination) set.add(it.destination);
-    });
-    return Array.from(set).sort();
-  }, [allResolvedItems]);
+  useEffect(() => {
+    setPageIndex(0);
+  }, [
+    datePreset,
+    customDateFrom,
+    customDateTo,
+    categoryFilter,
+    destinationFilter,
+    hubFilter,
+    supplierFilter,
+    bookingStatusFilter,
+    confirmationStatusFilter,
+    operationalStatusFilter,
+    teamMemberFilter,
+    quickFilter,
+    searchQuery,
+    pageSize
+  ]);
 
-  const hubOptions = useMemo(() => {
-    const set = new Set<string>();
-    allResolvedItems.forEach(it => {
-      if (it.hub) set.add(it.hub);
-    });
-    return Array.from(set).sort();
-  }, [allResolvedItems]);
+  const totalCount = filteredItems.length;
+  const totalPages = Math.max(1, Math.ceil(totalCount / pageSize));
+  const paginatedItems = useMemo(
+    () => filteredItems.slice(pageIndex * pageSize, (pageIndex + 1) * pageSize),
+    [filteredItems, pageIndex, pageSize]
+  );
 
-  // Date step handlers
-  const handleStepDay = (days: number) => {
-    const curr = new Date(filters.date);
-    curr.setDate(curr.getDate() + days);
-    const y = curr.getFullYear();
-    const m = String(curr.getMonth() + 1).padStart(2, '0');
-    const d = String(curr.getDate()).padStart(2, '0');
-    const nextDate = `${y}-${m}-${d}`;
-    setFilters(prev => ({
-      ...prev,
-      date: nextDate,
-      endDate: prev.isRangeMode ? nextDate : prev.endDate
-    }));
-  };
-
-  const handleSetQuickDate = (dateVal: string) => {
-    setFilters(prev => ({
-      ...prev,
-      date: dateVal,
-      endDate: prev.isRangeMode ? dateVal : prev.endDate
-    }));
-  };
-
-  // Quick Status Update
+  // Explicit quick status update — NEVER opens the booking or scheduled item
   const handleQuickStatusUpdate = (item: OperationalItem, newStatus: string) => {
     if (!item.serviceItemId) return;
-    db.updateServiceItem(item.bookingId, item.serviceItemId, {
-      operationalStatus: newStatus as any
-    }, currentUser);
+    db.updateServiceItem(
+      item.bookingId,
+      item.serviceItemId,
+      { operationalStatus: newStatus as any },
+      currentUser
+    );
+    setInlineNotice(`Updated ${item.scheduleId} status to "${newStatus}".`);
     loadData();
   };
 
-  const isInternal = currentUser?.role === 'ADMIN' || currentUser?.role === 'TEAM_MEMBER' || currentUser?.role === 'DMC_STAFF';
-
-  // Format header date string
-  const formattedDateHeader = useMemo(() => {
-    try {
-      const d = new Date(filters.date + 'T00:00:00');
-      return d.toLocaleDateString('en-US', {
-        weekday: 'long',
-        year: 'numeric',
-        month: 'long',
-        day: 'numeric'
-      });
-    } catch {
-      return filters.date;
+  const handleToggleSort = (field: HorizonSortField) => {
+    if (sortBy === field) {
+      setSortDir(prev => (prev === 'asc' ? 'desc' : 'asc'));
+    } else {
+      setSortBy(field);
+      setSortDir('asc');
     }
-  }, [filters.date]);
-
-  // Check if any filters are active
-  const activeFiltersCount = useMemo(() => {
-    let count = 0;
-    if (filters.category !== 'ALL') count++;
-    if (filters.destination !== 'ALL') count++;
-    if (filters.hub !== 'ALL') count++;
-    if (filters.supplierId !== 'ALL') count++;
-    if (filters.operationalStatus !== 'ALL') count++;
-    if (filters.voucherStatus !== 'ALL') count++;
-    if (filters.quickFilter !== 'ALL') count++;
-    if (filters.searchQuery.trim()) count++;
-    return count;
-  }, [filters]);
-
-  const resetAllFilters = () => {
-    setFilters(prev => ({
-      ...prev,
-      category: 'ALL',
-      destination: 'ALL',
-      hub: 'ALL',
-      supplierId: 'ALL',
-      operationalStatus: 'ALL',
-      voucherStatus: 'ALL',
-      quickFilter: 'ALL',
-      searchQuery: ''
-    }));
   };
 
+  const activeFiltersCount = useMemo(() => {
+    let c = 0;
+    if (categoryFilter !== 'ALL') c++;
+    if (destinationFilter !== 'ALL') c++;
+    if (hubFilter !== 'ALL') c++;
+    if (supplierFilter !== 'ALL') c++;
+    if (bookingStatusFilter !== 'ALL') c++;
+    if (confirmationStatusFilter !== 'ALL') c++;
+    if (operationalStatusFilter !== 'ALL') c++;
+    if (teamMemberFilter !== 'ALL') c++;
+    if (quickFilter !== 'ALL') c++;
+    return c;
+  }, [
+    categoryFilter,
+    destinationFilter,
+    hubFilter,
+    supplierFilter,
+    bookingStatusFilter,
+    confirmationStatusFilter,
+    operationalStatusFilter,
+    teamMemberFilter,
+    quickFilter
+  ]);
+
+  const resetAllFilters = () => {
+    setSearchQuery('');
+    setCategoryFilter('ALL');
+    setDestinationFilter('ALL');
+    setHubFilter('ALL');
+    setSupplierFilter('ALL');
+    setBookingStatusFilter('ALL');
+    setConfirmationStatusFilter('ALL');
+    setOperationalStatusFilter('ALL');
+    setTeamMemberFilter('ALL');
+    setQuickFilter('ALL');
+  };
+
+  // Upcoming dates with actual services (from authoritative Service Item dates only)
+  const datesWithServices = useMemo(() => {
+    const map = new Map<string, number>();
+    rawBookings.forEach(b => {
+      if (b.isDeleted || b.isArchived) return;
+      (b.items || []).forEach(it => {
+        if (it.isCancelled) return;
+        const d = normalizeDate(it.serviceDate || it.travelDate || it.serviceHotelDetails?.checkInDate);
+        if (d) map.set(d, (map.get(d) || 0) + 1);
+      });
+    });
+    return Array.from(map.entries())
+      .sort((a, b) => a[0].localeCompare(b[0]))
+      .slice(0, 6);
+  }, [rawBookings]);
+
+  const allVisibleSelected =
+    paginatedItems.length > 0 && paginatedItems.every(it => selectedRowIds.has(it.id));
+
+  const toggleSelectAllVisible = () => {
+    if (allVisibleSelected) {
+      setSelectedRowIds(prev => {
+        const next = new Set(prev);
+        paginatedItems.forEach(it => next.delete(it.id));
+        return next;
+      });
+    } else {
+      setSelectedRowIds(prev => {
+        const next = new Set(prev);
+        paginatedItems.forEach(it => next.add(it.id));
+        return next;
+      });
+    }
+  };
+
+  const toggleRowSelection = (id: string) => {
+    setSelectedRowIds(prev => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
+  // Distinct authoritative Product Category labels for Category View grouping
+  const distinctCategoryGroups = useMemo(() => {
+    const groups = new Map<string, OperationalItem[]>();
+    filteredItems.forEach(item => {
+      const label = item.productCategoryLabel;
+      const list = groups.get(label) || [];
+      list.push(item);
+      groups.set(label, list);
+    });
+    return Array.from(groups.entries()).sort((a, b) => a[0].localeCompare(b[0]));
+  }, [filteredItems]);
+
   return (
-    <div className="space-y-6" id="operational-horizon-desk">
-      {/* 1. Master Desk Header & Breadcrumb */}
-      <div className="bg-white rounded-3xl border border-slate-200 p-6 shadow-xs">
-        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
-          <div className="space-y-1.5">
-            {/* Breadcrumb */}
-            <div className="flex items-center space-x-2 text-xs font-semibold text-slate-500 flex-wrap">
-              <span>Booking Management</span>
-              <span>/</span>
-              {onBackToAllocationDesk ? (
+    <div id="operational-horizon-desk" className="space-y-4">
+      {/* Compact 4-Metric Operational Horizon Summary Strip */}
+      <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+        <div className="bg-white rounded-xl border border-slate-200 p-4">
+          <div className="text-xs font-medium text-slate-500">Scheduled Services</div>
+          <div className="text-2xl font-semibold text-slate-900 tabular-nums mt-1">
+            {metrics.totalScheduled}
+          </div>
+          <div className="text-[11px] text-slate-400 mt-0.5">
+            {datePreset === 'UPCOMING'
+              ? `From ${formatCompactDate(dateWindow.from)} onward`
+              : dateWindow.from === dateWindow.to
+              ? formatCompactDate(dateWindow.from)
+              : `${formatCompactDate(dateWindow.from)} – ${formatCompactDate(dateWindow.to)}`}
+          </div>
+        </div>
+
+        <div className="bg-white rounded-xl border border-slate-200 p-4">
+          <div className="text-xs font-medium text-slate-500">Confirmed Services</div>
+          <div className="text-2xl font-semibold text-emerald-700 tabular-nums mt-1">
+            {metrics.confirmedServices}
+          </div>
+          <div className="text-[11px] text-slate-400 mt-0.5">
+            {metrics.pendingConfirmations} awaiting confirmation
+          </div>
+        </div>
+
+        <div className="bg-white rounded-xl border border-slate-200 p-4">
+          <div className="text-xs font-medium text-slate-500">Missing Supplier</div>
+          <div className="text-2xl font-semibold text-amber-700 tabular-nums mt-1">
+            {metrics.missingSuppliers}
+          </div>
+          <div className="text-[11px] text-slate-400 mt-0.5">
+            {metrics.readyForDispatch} ready for dispatch
+          </div>
+        </div>
+
+        <div className="bg-white rounded-xl border border-slate-200 p-4">
+          <div className="text-xs font-medium text-slate-500">Needs Attention</div>
+          <div className="text-2xl font-semibold text-slate-900 tabular-nums mt-1">
+            {metrics.itemsRequiringAttention}
+          </div>
+          <div className="text-[11px] text-slate-400 mt-0.5">
+            {metrics.conflictsCount > 0
+              ? `${metrics.conflictsCount} timing conflict(s)`
+              : metrics.categoryReviewCount > 0
+              ? `${metrics.categoryReviewCount} category review flag(s)`
+              : 'No schedule conflicts'}
+          </div>
+        </div>
+      </div>
+
+      {inlineNotice && (
+        <div className="px-4 py-2.5 rounded-xl bg-emerald-50 border border-emerald-200 text-xs text-emerald-900 flex items-center justify-between gap-2">
+          <span>{inlineNotice}</span>
+          <button
+            type="button"
+            onClick={() => setInlineNotice(null)}
+            className="text-xs font-semibold underline cursor-pointer"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
+
+      {/* Main Scheduled Items Card */}
+      <div className="bg-white rounded-2xl border border-slate-200 overflow-hidden">
+        {/* Date Presets, Search, View Switcher & Actions Toolbar */}
+        <div className="p-4 border-b border-slate-200 space-y-3">
+          {/* Row 1: Date Window Presets + Dispatch Roster Print + Refresh */}
+          <div className="flex flex-col xl:flex-row xl:items-center justify-between gap-3">
+            <div className="flex items-center gap-1.5 flex-wrap">
+              {(
+                [
+                  { id: 'TODAY', label: 'Today' },
+                  { id: 'TOMORROW', label: 'Tomorrow' },
+                  { id: 'NEXT_7_DAYS', label: 'Next 7 Days' },
+                  { id: 'UPCOMING', label: 'Upcoming' },
+                  { id: 'CUSTOM', label: 'Custom Date Range' }
+                ] as Array<{ id: HorizonDatePreset; label: string }>
+              ).map(preset => (
+                <button
+                  key={preset.id}
+                  type="button"
+                  onClick={() => setDatePreset(preset.id)}
+                  className={`px-3 py-1.5 rounded-lg text-xs font-medium transition-colors cursor-pointer border ${
+                    datePreset === preset.id
+                      ? 'bg-[#00C6A6] text-white border-[#00C6A6]'
+                      : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+                  }`}
+                >
+                  {preset.label}
+                </button>
+              ))}
+
+              {datePreset === 'CUSTOM' && (
+                <div className="flex items-center gap-1.5 ml-1">
+                  <input
+                    type="date"
+                    aria-label="Service date from"
+                    value={customDateFrom}
+                    onChange={e => e.target.value && setCustomDateFrom(e.target.value)}
+                    className="px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-xs text-slate-800 focus:outline-none focus:border-[#00C6A6]"
+                  />
+                  <span className="text-xs text-slate-400">to</span>
+                  <input
+                    type="date"
+                    aria-label="Service date to"
+                    value={customDateTo}
+                    onChange={e => e.target.value && setCustomDateTo(e.target.value)}
+                    className="px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-xs text-slate-800 focus:outline-none focus:border-[#00C6A6]"
+                  />
+                </div>
+              )}
+            </div>
+
+            <div className="flex items-center gap-2 flex-wrap">
+              {/* View Switcher (Table Roster primary, plus preserved Timeline / Category / Hub / Supplier / Status views) */}
+              <div className="inline-flex items-center rounded-lg border border-slate-200 bg-slate-50 p-0.5 text-xs">
+                {(
+                  [
+                    { id: 'LIST', label: 'Table', icon: List },
+                    { id: 'TIMELINE', label: 'Timeline', icon: Clock },
+                    { id: 'CATEGORY', label: 'Category', icon: Layers },
+                    { id: 'DESTINATION', label: 'Hub', icon: MapPin },
+                    { id: 'SUPPLIER', label: 'Supplier', icon: Building2 },
+                    { id: 'STATUS', label: 'Status', icon: CheckCircle2 }
+                  ] as Array<{ id: HorizonViewMode; label: string; icon: any }>
+                ).map(tab => {
+                  const Icon = tab.icon;
+                  return (
+                    <button
+                      key={tab.id}
+                      type="button"
+                      onClick={() => setViewMode(tab.id)}
+                      className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-md font-medium transition-colors cursor-pointer ${
+                        viewMode === tab.id
+                          ? 'bg-white text-slate-900 shadow-2xs'
+                          : 'text-slate-600 hover:text-slate-900'
+                      }`}
+                    >
+                      <Icon className="w-3.5 h-3.5" />
+                      <span className="hidden sm:inline">{tab.label}</span>
+                    </button>
+                  );
+                })}
+              </div>
+
+              <button
+                type="button"
+                onClick={() => setIsPrintModalOpen(true)}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-xs font-medium text-slate-700 cursor-pointer"
+              >
+                <Printer className="w-3.5 h-3.5 text-slate-500" />
+                <span>Print Roster</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={loadData}
+                disabled={isRefreshing}
+                className="p-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-600 cursor-pointer disabled:opacity-50"
+                title="Refresh scheduled items"
+                aria-label="Refresh scheduled items"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${isRefreshing ? 'animate-spin' : ''}`} />
+              </button>
+            </div>
+          </div>
+
+          {/* Row 2: Search + Authoritative Product Category Quick Select + Collapsible Filters */}
+          <div className="flex flex-col md:flex-row md:items-center justify-between gap-2.5">
+            <div className="flex flex-1 items-center gap-2.5 flex-wrap">
+              <div className="relative flex-1 min-w-[240px] max-w-md">
+                <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                <input
+                  type="text"
+                  aria-label="Search scheduled items"
+                  value={searchQuery}
+                  onChange={e => setSearchQuery(e.target.value)}
+                  placeholder="Search schedule ID, booking ID, traveller, service, supplier, hub..."
+                  className="w-full pl-9 pr-8 py-2 rounded-lg border border-slate-200 bg-white text-xs text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-[#00C6A6] focus:ring-1 focus:ring-[#00C6A6]/30"
+                />
+                {searchQuery && (
+                  <button
+                    type="button"
+                    onClick={() => setSearchQuery('')}
+                    className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 cursor-pointer"
+                    aria-label="Clear search"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                )}
+              </div>
+
+              {/* Exact Authoritative Product Management Category Dropdown */}
+              <select
+                aria-label="Filter by Product Category"
+                value={categoryFilter}
+                onChange={e => setCategoryFilter(e.target.value)}
+                className="px-3 py-2 rounded-lg border border-slate-200 bg-white text-xs font-medium text-slate-700 focus:outline-none focus:border-[#00C6A6]"
+              >
+                <option value="ALL">All Product Categories ({allResolvedItems.length})</option>
+                {categoryOptions.map(opt => (
+                  <option key={opt.value} value={opt.value}>
+                    {opt.label} ({opt.count})
+                  </option>
+                ))}
+              </select>
+
+              <button
+                type="button"
+                onClick={() => setShowFilters(v => !v)}
+                className={`inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border text-xs font-medium transition-colors cursor-pointer ${
+                  showFilters || activeFiltersCount > 0
+                    ? 'border-[#00C6A6] bg-[#00C6A6]/[0.06] text-[#008f77]'
+                    : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+                }`}
+              >
+                <SlidersHorizontal className="w-3.5 h-3.5" />
+                <span>More Filters</span>
+                {activeFiltersCount > 0 && (
+                  <span className="px-1.5 py-0.2 rounded bg-[#00C6A6] text-white text-[10px] font-semibold tabular-nums">
+                    {activeFiltersCount}
+                  </span>
+                )}
+                {showFilters ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
+              </button>
+
+              {activeFiltersCount > 0 && (
                 <button
                   type="button"
-                  onClick={onBackToAllocationDesk}
-                  className="hover:text-slate-900 text-slate-600 transition-colors cursor-pointer"
+                  onClick={resetAllFilters}
+                  className="text-xs font-medium text-slate-500 hover:text-slate-900 cursor-pointer"
                 >
-                  Booking Operations & Supplier Allocation
+                  Clear all
                 </button>
-              ) : (
-                <span>Booking Operations & Supplier Allocation</span>
               )}
-              <span>/</span>
-              <span className="text-[#008972] font-black">
-                Operational Horizon & Ground Dispatch Desk
-              </span>
             </div>
 
-            <div className="flex items-center space-x-3">
-              <h1 className="text-xl sm:text-2xl font-black text-slate-900 tracking-tight">
-                Operational Horizon & Ground Dispatch Desk
-              </h1>
-              <span className="inline-flex items-center space-x-1.5 px-2.5 py-0.5 rounded-full text-xs font-bold bg-teal-50 text-teal-800 border border-teal-200">
-                <span className="w-2 h-2 rounded-full bg-teal-500 animate-pulse"></span>
-                <span>Live Firestore Operations</span>
-              </span>
-            </div>
-
-            <p className="text-xs sm:text-sm text-slate-500">
-              Centralized ground operations console showing every confirmed tour, transfer, hotel check-in/out, and scheduled service item for daily dispatch.
-            </p>
-          </div>
-
-          {/* Top Actions: Switch view, Print manifest, Refresh */}
-          <div className="flex items-center space-x-2.5 self-start lg:self-center shrink-0 flex-wrap gap-y-2">
-            {onBackToAllocationDesk && (
-              <button
-                type="button"
-                onClick={onBackToAllocationDesk}
-                className="px-3.5 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold transition-all cursor-pointer shadow-2xs flex items-center space-x-1.5"
-              >
-                <span>Back to Supplier Allocation</span>
-              </button>
-            )}
-
-            <button
-              type="button"
-              onClick={() => setIsPrintModalOpen(true)}
-              className="px-3.5 py-2 rounded-xl bg-white hover:bg-slate-100 border border-slate-200 text-slate-700 text-xs font-bold transition-all cursor-pointer shadow-2xs flex items-center space-x-1.5"
-            >
-              <Printer className="w-3.5 h-3.5 text-slate-500" />
-              <span>Daily Dispatch Roster</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={loadData}
-              disabled={isRefreshing}
-              className="px-3.5 py-2 rounded-xl bg-white hover:bg-slate-100 border border-slate-200 text-slate-700 text-xs font-bold transition-all cursor-pointer shadow-2xs flex items-center space-x-1.5 disabled:opacity-50"
-              title={`Last refreshed at ${lastRefreshed.toLocaleTimeString()}`}
-            >
-              <RefreshCw className={`w-3.5 h-3.5 text-slate-500 ${isRefreshing ? 'animate-spin' : ''}`} />
-              <span className="hidden sm:inline">Refresh Desk</span>
-            </button>
-          </div>
-        </div>
-
-        {/* 2. Operational Date Navigator Controls */}
-        <div className="mt-6 pt-5 border-t border-slate-100 flex flex-col md:flex-row md:items-center justify-between gap-4">
-          {/* Main Date stepper */}
-          <div className="flex items-center space-x-2">
-            <button
-              type="button"
-              onClick={() => handleStepDay(-1)}
-              className="w-9 h-9 rounded-xl border border-slate-200 hover:bg-slate-100 flex items-center justify-center text-slate-600 transition-colors cursor-pointer shadow-2xs"
-              title="Previous Day"
-            >
-              <ChevronLeft className="w-4 h-4" />
-            </button>
-
-            <div className="flex items-center space-x-2 bg-slate-50 border border-slate-200 px-3.5 py-1.5 rounded-xl">
-              <CalendarIcon className="w-4 h-4 text-[#008972]" />
-              <input
-                type="date"
-                value={filters.date}
-                onChange={(e) => {
-                  if (e.target.value) {
-                    setFilters(prev => ({
-                      ...prev,
-                      date: e.target.value,
-                      endDate: prev.isRangeMode ? e.target.value : prev.endDate
-                    }));
-                  }
-                }}
-                className="text-xs font-bold bg-transparent text-slate-900 focus:outline-hidden cursor-pointer"
-              />
-            </div>
-
-            <button
-              type="button"
-              onClick={() => handleStepDay(1)}
-              className="w-9 h-9 rounded-xl border border-slate-200 hover:bg-slate-100 flex items-center justify-center text-slate-600 transition-colors cursor-pointer shadow-2xs"
-              title="Next Day"
-            >
-              <ChevronRight className="w-4 h-4" />
-            </button>
-
-            <button
-              type="button"
-              onClick={() => handleSetQuickDate(todayStr)}
-              className={`px-3 py-1.5 rounded-xl text-xs font-bold transition-all cursor-pointer ${
-                filters.date === todayStr 
-                  ? 'bg-slate-900 text-white shadow-2xs' 
-                  : 'bg-white border border-slate-200 text-slate-700 hover:bg-slate-100'
-              }`}
-            >
-              Today
-            </button>
-
-            <button
-              type="button"
-              onClick={() => {
-                const tmr = new Date();
-                tmr.setDate(tmr.getDate() + 1);
-                handleSetQuickDate(tmr.toISOString().split('T')[0]);
-              }}
-              className="px-3 py-1.5 rounded-xl bg-white border border-slate-200 text-slate-700 hover:bg-slate-100 text-xs font-bold transition-all cursor-pointer"
-            >
-              Tomorrow
-            </button>
-          </div>
-
-          {/* Formatted Date Banner */}
-          <div className="flex items-center space-x-3 text-right">
-            <div>
-              <span className="text-sm sm:text-base font-black text-slate-900 block">
-                {formattedDateHeader}
-              </span>
-              <span className="text-xs font-semibold text-slate-400">
-                {allResolvedItems.length} operational service{allResolvedItems.length !== 1 ? 's' : ''} scheduled
-              </span>
+            <div className="text-xs text-slate-500 tabular-nums shrink-0">
+              {totalCount} scheduled service{totalCount === 1 ? '' : 's'}
             </div>
           </div>
-        </div>
-      </div>
 
-      {/* 3. Daily Summary Cards */}
-      <OperationalHorizonSummaryCards
-        metrics={dailyMetrics}
-        filters={filters}
-        onFilterChange={(updates) => setFilters(prev => ({ ...prev, ...updates }))}
-      />
+          {/* Collapsible Multi-Dimensional Filters */}
+          {showFilters && (
+            <div className="pt-3 border-t border-slate-100 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 xl:grid-cols-8 gap-2.5">
+              <div>
+                <label className="block text-[11px] font-medium text-slate-500 mb-1">Destination</label>
+                <select
+                  value={destinationFilter}
+                  onChange={e => setDestinationFilter(e.target.value)}
+                  className="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-xs text-slate-800 focus:outline-none focus:border-[#00C6A6]"
+                >
+                  <option value="ALL">All Destinations</option>
+                  {facets.destinations.map(d => (
+                    <option key={d} value={d}>{d}</option>
+                  ))}
+                </select>
+              </div>
 
-      {/* 4. "Needs Attention" Panel (Collapsible Alert Drawer) */}
-      <OperationalNeedsAttentionPanel
-        items={allResolvedItems}
-        onOpenBooking={onOpenBooking}
-        onQuickDispatch={(item) => {
-          setSelectedItemForDispatch(item);
-          setIsDispatchModalOpen(true);
-        }}
-      />
+              <div>
+                <label className="block text-[11px] font-medium text-slate-500 mb-1">Hub</label>
+                <select
+                  value={hubFilter}
+                  onChange={e => setHubFilter(e.target.value)}
+                  className="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-xs text-slate-800 focus:outline-none focus:border-[#00C6A6]"
+                >
+                  <option value="ALL">All Hubs</option>
+                  {facets.hubs.map(h => (
+                    <option key={h} value={h}>{h}</option>
+                  ))}
+                </select>
+              </div>
 
-      {/* 5. Search Bar & Multi-Dimensional Filters Bar */}
-      <div className="bg-white rounded-3xl border border-slate-200 p-5 shadow-xs space-y-4">
-        <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
-          {/* Search input */}
-          <div className="relative flex-1">
-            <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
-            <input
-              type="text"
-              value={filters.searchQuery}
-              onChange={(e) => setFilters(prev => ({ ...prev, searchQuery: e.target.value }))}
-              placeholder="Search reference (#BK-), guest name, service title, driver, guide, supplier, hub..."
-              className="w-full pl-10 pr-4 py-2.5 text-xs font-semibold rounded-2xl bg-slate-50 border border-slate-200 text-slate-900 focus:bg-white focus:outline-hidden focus:border-[#008972] transition-colors"
-            />
-            {filters.searchQuery && (
-              <button
-                type="button"
-                onClick={() => setFilters(prev => ({ ...prev, searchQuery: '' }))}
-                className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 cursor-pointer"
-              >
-                <X className="w-3.5 h-3.5" />
-              </button>
-            )}
-          </div>
+              <div>
+                <label className="block text-[11px] font-medium text-slate-500 mb-1">Supplier</label>
+                <select
+                  value={supplierFilter}
+                  onChange={e => setSupplierFilter(e.target.value)}
+                  className="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-xs text-slate-800 focus:outline-none focus:border-[#00C6A6]"
+                >
+                  <option value="ALL">All Suppliers</option>
+                  <option value="UNALLOCATED">Unallocated Only</option>
+                  {suppliers.map(s => (
+                    <option key={s.id} value={s.id}>{s.name}</option>
+                  ))}
+                </select>
+              </div>
 
-          {/* View mode switcher */}
-          <div className="flex items-center space-x-1 bg-slate-100 p-1 rounded-2xl shrink-0">
-            <button
-              type="button"
-              onClick={() => setViewMode('TIMELINE')}
-              className={`px-3 py-1.5 rounded-xl text-xs font-bold transition-all cursor-pointer flex items-center space-x-1.5 ${
-                viewMode === 'TIMELINE' ? 'bg-white text-slate-900 shadow-2xs' : 'text-slate-600 hover:text-slate-900'
-              }`}
-            >
-              <Clock className="w-3.5 h-3.5" />
-              <span>Timeline</span>
-            </button>
+              <div>
+                <label className="block text-[11px] font-medium text-slate-500 mb-1">Booking Status</label>
+                <select
+                  value={bookingStatusFilter}
+                  onChange={e => setBookingStatusFilter(e.target.value)}
+                  className="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-xs text-slate-800 focus:outline-none focus:border-[#00C6A6]"
+                >
+                  <option value="ALL">All Booking Statuses</option>
+                  {facets.bookingStatuses.map(st => (
+                    <option key={st} value={st}>{st.replace(/_/g, ' ')}</option>
+                  ))}
+                </select>
+              </div>
 
-            <button
-              type="button"
-              onClick={() => setViewMode('CATEGORY')}
-              className={`px-3 py-1.5 rounded-xl text-xs font-bold transition-all cursor-pointer flex items-center space-x-1.5 ${
-                viewMode === 'CATEGORY' ? 'bg-white text-slate-900 shadow-2xs' : 'text-slate-600 hover:text-slate-900'
-              }`}
-            >
-              <Layers className="w-3.5 h-3.5" />
-              <span>Category</span>
-            </button>
+              <div>
+                <label className="block text-[11px] font-medium text-slate-500 mb-1">Confirmation Status</label>
+                <select
+                  value={confirmationStatusFilter}
+                  onChange={e => setConfirmationStatusFilter(e.target.value)}
+                  className="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-xs text-slate-800 focus:outline-none focus:border-[#00C6A6]"
+                >
+                  <option value="ALL">All Confirmations</option>
+                  {facets.confirmationStatuses.map(st => (
+                    <option key={st} value={st}>{st}</option>
+                  ))}
+                </select>
+              </div>
 
-            <button
-              type="button"
-              onClick={() => setViewMode('DESTINATION')}
-              className={`px-3 py-1.5 rounded-xl text-xs font-bold transition-all cursor-pointer flex items-center space-x-1.5 ${
-                viewMode === 'DESTINATION' ? 'bg-white text-slate-900 shadow-2xs' : 'text-slate-600 hover:text-slate-900'
-              }`}
-            >
-              <MapPin className="w-3.5 h-3.5" />
-              <span>Hub</span>
-            </button>
+              <div>
+                <label className="block text-[11px] font-medium text-slate-500 mb-1">Operational Status</label>
+                <select
+                  value={operationalStatusFilter}
+                  onChange={e => setOperationalStatusFilter(e.target.value)}
+                  className="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-xs text-slate-800 focus:outline-none focus:border-[#00C6A6]"
+                >
+                  <option value="ALL">All Operational Statuses</option>
+                  {OPERATIONAL_STATUS_OPTIONS.map(st => (
+                    <option key={st} value={st}>{st}</option>
+                  ))}
+                </select>
+              </div>
 
-            <button
-              type="button"
-              onClick={() => setViewMode('SUPPLIER')}
-              className={`px-3 py-1.5 rounded-xl text-xs font-bold transition-all cursor-pointer flex items-center space-x-1.5 ${
-                viewMode === 'SUPPLIER' ? 'bg-white text-slate-900 shadow-2xs' : 'text-slate-600 hover:text-slate-900'
-              }`}
-            >
-              <Building2 className="w-3.5 h-3.5" />
-              <span>Supplier</span>
-            </button>
+              <div>
+                <label className="block text-[11px] font-medium text-slate-500 mb-1">Assigned Team Member</label>
+                <select
+                  value={teamMemberFilter}
+                  onChange={e => setTeamMemberFilter(e.target.value)}
+                  className="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-xs text-slate-800 focus:outline-none focus:border-[#00C6A6]"
+                >
+                  <option value="ALL">All Team Members</option>
+                  <option value="UNASSIGNED">Unassigned</option>
+                  {facets.teamMembers.map(tm => (
+                    <option key={tm} value={tm}>{tm}</option>
+                  ))}
+                </select>
+              </div>
 
-            <button
-              type="button"
-              onClick={() => setViewMode('STATUS')}
-              className={`px-3 py-1.5 rounded-xl text-xs font-bold transition-all cursor-pointer flex items-center space-x-1.5 ${
-                viewMode === 'STATUS' ? 'bg-white text-slate-900 shadow-2xs' : 'text-slate-600 hover:text-slate-900'
-              }`}
-            >
-              <CheckCircle2 className="w-3.5 h-3.5" />
-              <span>Status</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => setViewMode('LIST')}
-              className={`px-3 py-1.5 rounded-xl text-xs font-bold transition-all cursor-pointer flex items-center space-x-1.5 ${
-                viewMode === 'LIST' ? 'bg-white text-slate-900 shadow-2xs' : 'text-slate-600 hover:text-slate-900'
-              }`}
-            >
-              <List className="w-3.5 h-3.5" />
-              <span>Roster</span>
-            </button>
-          </div>
-        </div>
-
-        {/* Dropdown Filters Row */}
-        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5 pt-2 border-t border-slate-100">
-          {/* Category */}
-          <div>
-            <label className="block text-[10px] font-bold text-slate-400 uppercase tracking-wider mb-1">
-              Category
-            </label>
-            <select
-              value={filters.category}
-              onChange={(e) => setFilters(prev => ({ ...prev, category: e.target.value }))}
-              className="w-full px-2.5 py-1.5 text-xs font-semibold rounded-xl bg-slate-50 border border-slate-200 text-slate-800 focus:bg-white focus:outline-hidden focus:border-[#008972]"
-            >
-              <option value="ALL">All Categories</option>
-              <option value="HOTEL_CHECK_IN">Hotel Check-ins</option>
-              <option value="HOTEL_CHECK_OUT">Hotel Check-outs</option>
-              <option value="HOTEL">Hotels (All Stays)</option>
-              <option value="TRANSFER">Transfers & Chauffeurs</option>
-              <option value="TOUR">Sightseeing & Tours</option>
-              <option value="ACTIVITY">Attractions & Activities</option>
-              <option value="GUIDE">Licensed Guides</option>
-              <option value="VISA">Visas & Appointments</option>
-              <option value="TASK">Operational Tasks</option>
-            </select>
-          </div>
-
-          {/* Destination */}
-          <div>
-            <label className="block text-[10px] font-bold text-slate-400 uppercase tracking-wider mb-1">
-              Destination
-            </label>
-            <select
-              value={filters.destination}
-              onChange={(e) => setFilters(prev => ({ ...prev, destination: e.target.value }))}
-              className="w-full px-2.5 py-1.5 text-xs font-semibold rounded-xl bg-slate-50 border border-slate-200 text-slate-800 focus:bg-white focus:outline-hidden focus:border-[#008972]"
-            >
-              <option value="ALL">All Destinations</option>
-              {destinationOptions.map((dest) => (
-                <option key={dest} value={dest}>{dest}</option>
-              ))}
-            </select>
-          </div>
-
-          {/* City Hub */}
-          <div>
-            <label className="block text-[10px] font-bold text-slate-400 uppercase tracking-wider mb-1">
-              City / Hub
-            </label>
-            <select
-              value={filters.hub}
-              onChange={(e) => setFilters(prev => ({ ...prev, hub: e.target.value }))}
-              className="w-full px-2.5 py-1.5 text-xs font-semibold rounded-xl bg-slate-50 border border-slate-200 text-slate-800 focus:bg-white focus:outline-hidden focus:border-[#008972]"
-            >
-              <option value="ALL">All Hubs</option>
-              {hubOptions.map((hub) => (
-                <option key={hub} value={hub}>{hub}</option>
-              ))}
-            </select>
-          </div>
-
-          {/* Supplier */}
-          <div>
-            <label className="block text-[10px] font-bold text-slate-400 uppercase tracking-wider mb-1">
-              Ground Supplier
-            </label>
-            <select
-              value={filters.supplierId}
-              onChange={(e) => setFilters(prev => ({ ...prev, supplierId: e.target.value }))}
-              className="w-full px-2.5 py-1.5 text-xs font-semibold rounded-xl bg-slate-50 border border-slate-200 text-slate-800 focus:bg-white focus:outline-hidden focus:border-[#008972]"
-            >
-              <option value="ALL">All Suppliers</option>
-              <option value="UNALLOCATED">⚠️ Unallocated Only</option>
-              {suppliers.map((s) => (
-                <option key={s.id} value={s.id}>{s.name}</option>
-              ))}
-            </select>
-          </div>
-
-          {/* Operational Status */}
-          <div>
-            <label className="block text-[10px] font-bold text-slate-400 uppercase tracking-wider mb-1">
-              Dispatch Status
-            </label>
-            <select
-              value={filters.operationalStatus}
-              onChange={(e) => setFilters(prev => ({ ...prev, operationalStatus: e.target.value }))}
-              className="w-full px-2.5 py-1.5 text-xs font-semibold rounded-xl bg-slate-50 border border-slate-200 text-slate-800 focus:bg-white focus:outline-hidden focus:border-[#008972]"
-            >
-              <option value="ALL">All Statuses</option>
-              <option value="Confirmed">Confirmed</option>
-              <option value="Ready for Dispatch">Ready for Dispatch</option>
-              <option value="In Progress">In Progress</option>
-              <option value="Completed">Completed</option>
-              <option value="Pending Supplier">Pending Supplier</option>
-              <option value="Confirmation Pending">Confirmation Pending</option>
-              <option value="Cancelled">Cancelled</option>
-            </select>
-          </div>
-
-          {/* Quick Filter Reset */}
-          <div className="flex items-end">
-            {activeFiltersCount > 0 ? (
-              <button
-                type="button"
-                onClick={resetAllFilters}
-                className="w-full px-2.5 py-1.5 text-xs font-bold rounded-xl bg-rose-50 text-rose-700 hover:bg-rose-100 border border-rose-200 transition-colors cursor-pointer flex items-center justify-center space-x-1"
-              >
-                <X className="w-3.5 h-3.5" />
-                <span>Reset ({activeFiltersCount})</span>
-              </button>
-            ) : (
-              <span className="text-[11px] text-slate-400 py-2 block text-center w-full">
-                No active filters
-              </span>
-            )}
-          </div>
-        </div>
-
-        {/* Quick Filter Pills */}
-        <div className="flex items-center space-x-1.5 overflow-x-auto pb-1 text-xs pt-1 border-t border-slate-100">
-          <span className="text-[11px] font-bold text-slate-400 shrink-0 mr-1">Quick Views:</span>
-          {[
-            { id: 'ALL', label: 'All Items' },
-            { id: 'NEEDS_ATTENTION', label: '⚠️ Needs Attention' },
-            { id: 'MISSING_SUPPLIER', label: 'Missing Supplier' },
-            { id: 'AWAITING_CONFIRMATION', label: 'Awaiting Confirmation' },
-            { id: 'READY_DISPATCH', label: 'Ready for Dispatch' },
-            { id: 'IN_PROGRESS', label: 'In Progress' },
-            { id: 'COMPLETED', label: 'Completed' },
-            { id: 'HAS_CONFLICTS', label: 'Schedule Conflicts' }
-          ].map((qf) => (
-            <button
-              key={qf.id}
-              type="button"
-              onClick={() => setFilters(prev => ({ ...prev, quickFilter: qf.id as any }))}
-              className={`px-3 py-1 rounded-full font-bold whitespace-nowrap transition-all cursor-pointer ${
-                filters.quickFilter === qf.id
-                  ? 'bg-slate-900 text-white shadow-2xs'
-                  : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
-              }`}
-            >
-              {qf.label}
-            </button>
-          ))}
-        </div>
-      </div>
-
-      {/* 6. Active Operational Items Render Area */}
-      {filteredItems.length === 0 ? (
-        /* Empty state: Clean, helpful, shows real dates with data */
-        <div className="bg-white rounded-3xl border border-slate-200 p-12 text-center shadow-xs">
-          <div className="w-14 h-14 rounded-3xl bg-slate-100 text-slate-400 flex items-center justify-center mx-auto mb-4">
-            <CalendarIcon className="w-7 h-7" />
-          </div>
-          <h3 className="text-base font-black text-slate-900 mb-1">
-            No Operational Services Scheduled for {filters.date}
-          </h3>
-          <p className="text-xs text-slate-500 max-w-md mx-auto mb-6">
-            There are no tours, transfers, hotel check-ins, or tasks scheduled on this day matching your current filters.
-          </p>
-
-          {/* Helpful suggestions from live database */}
-          {datesWithServices.length > 0 && (
-            <div className="p-4 rounded-2xl bg-slate-50 border border-slate-200/80 max-w-xl mx-auto text-left">
-              <span className="text-xs font-bold text-slate-700 block mb-2">
-                Upcoming dates with active operational bookings:
-              </span>
-              <div className="flex flex-wrap gap-2">
-                {datesWithServices.map(([dateVal, count]) => (
-                  <button
-                    key={dateVal}
-                    type="button"
-                    onClick={() => handleSetQuickDate(dateVal)}
-                    className="px-3 py-1.5 rounded-xl bg-white hover:bg-slate-200 border border-slate-200 text-slate-800 text-xs font-bold transition-all cursor-pointer shadow-2xs inline-flex items-center space-x-1.5"
-                  >
-                    <span>{dateVal}</span>
-                    <span className="px-1.5 py-0.2 rounded-full bg-teal-50 text-teal-800 font-mono text-[10px] font-bold border border-teal-200">
-                      {count} items
-                    </span>
-                  </button>
-                ))}
+              <div>
+                <label className="block text-[11px] font-medium text-slate-500 mb-1">Dispatch Focus</label>
+                <select
+                  value={quickFilter}
+                  onChange={e => setQuickFilter(e.target.value)}
+                  className="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-xs text-slate-800 focus:outline-none focus:border-[#00C6A6]"
+                >
+                  <option value="ALL">All Scheduled Items</option>
+                  <option value="NEEDS_ATTENTION">Needs Attention</option>
+                  <option value="MISSING_SUPPLIER">Missing Supplier</option>
+                  <option value="AWAITING_CONFIRMATION">Awaiting Confirmation</option>
+                  <option value="READY_DISPATCH">Ready for Dispatch</option>
+                  <option value="HAS_CONFLICTS">Schedule Conflicts</option>
+                </select>
               </div>
             </div>
           )}
+
+          {selectedRowIds.size > 0 && (
+            <div className="pt-2.5 border-t border-slate-100 flex items-center justify-between text-xs text-slate-600">
+              <span>
+                <strong className="text-slate-900 tabular-nums">{selectedRowIds.size}</strong> scheduled item
+                {selectedRowIds.size === 1 ? '' : 's'} selected
+              </span>
+              <button
+                type="button"
+                onClick={() => setSelectedRowIds(new Set())}
+                className="text-xs font-medium text-slate-500 hover:text-slate-900 cursor-pointer"
+              >
+                Clear selection
+              </button>
+            </div>
+          )}
         </div>
-      ) : (
-        /* Render items according to selected view mode */
-        <div className="space-y-6">
-          {/* VIEW 1: Chronological Daily Timeline View */}
-          {viewMode === 'TIMELINE' && (
-            <div className="space-y-6">
-              {groupItemsByTimeSlot(filteredItems).map((slot) => {
+
+        {/* CONTENT AREA */}
+        {filteredItems.length === 0 ? (
+          <div className="py-14 px-6 text-center">
+            <CalendarIcon className="w-8 h-8 text-slate-300 mx-auto mb-3" />
+            <div className="text-sm font-medium text-slate-900">
+              No scheduled services in this operational window
+            </div>
+            <p className="text-xs text-slate-500 mt-1 max-w-md mx-auto">
+              Switch to Upcoming, choose a custom date range, or clear active filters.
+            </p>
+            {datesWithServices.length > 0 && (
+              <div className="mt-5 flex flex-wrap items-center justify-center gap-2">
+                <span className="text-xs text-slate-500">Active service dates:</span>
+                {datesWithServices.map(([d, count]) => (
+                  <button
+                    key={d}
+                    type="button"
+                    onClick={() => {
+                      setDatePreset('CUSTOM');
+                      setCustomDateFrom(d);
+                      setCustomDateTo(d);
+                    }}
+                    className="px-2.5 py-1 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-xs font-medium text-slate-700 tabular-nums cursor-pointer"
+                  >
+                    {formatCompactDate(d)} ({count})
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+        ) : viewMode === 'LIST' ? (
+          /* PRIMARY VIEW: CLEAN 13-COLUMN SCHEDULED ITEMS TABLE (ZERO ROW AUTO-OPEN!) */
+          <>
+            <div className="overflow-x-auto">
+              <table className="w-full text-left border-collapse text-xs">
+                <thead>
+                  <tr className="bg-slate-50/80 border-b border-slate-200 text-[11px] font-semibold text-slate-500 uppercase tracking-wider">
+                    <th className="py-3 pl-4 pr-2 w-9">
+                      <input
+                        type="checkbox"
+                        aria-label="Select all visible scheduled items"
+                        checked={allVisibleSelected}
+                        onChange={toggleSelectAllVisible}
+                        className="rounded border-slate-300 text-[#00C6A6] focus:ring-[#00C6A6] cursor-pointer"
+                      />
+                    </th>
+                    <th className="py-3 px-3 whitespace-nowrap">Schedule ID</th>
+                    <th className="py-3 px-3 whitespace-nowrap">
+                      <button
+                        type="button"
+                        onClick={() => handleToggleSort('serviceDate')}
+                        className="inline-flex items-center gap-1 hover:text-slate-900 cursor-pointer uppercase"
+                      >
+                        <span>Service Date</span>
+                        <ArrowUpDown className="w-3 h-3" />
+                      </button>
+                    </th>
+                    <th className="py-3 px-3 whitespace-nowrap">
+                      <button
+                        type="button"
+                        onClick={() => handleToggleSort('time')}
+                        className="inline-flex items-center gap-1 hover:text-slate-900 cursor-pointer uppercase"
+                      >
+                        <span>Time</span>
+                        <ArrowUpDown className="w-3 h-3" />
+                      </button>
+                    </th>
+                    <th className="py-3 px-3 whitespace-nowrap">
+                      <button
+                        type="button"
+                        onClick={() => handleToggleSort('bookingReference')}
+                        className="inline-flex items-center gap-1 hover:text-slate-900 cursor-pointer uppercase"
+                      >
+                        <span>Booking ID</span>
+                        <ArrowUpDown className="w-3 h-3" />
+                      </button>
+                    </th>
+                    <th className="py-3 px-3 whitespace-nowrap">Client / Traveller</th>
+                    <th className="py-3 px-3 whitespace-nowrap">Product / Service</th>
+                    <th className="py-3 px-3 whitespace-nowrap">
+                      <button
+                        type="button"
+                        onClick={() => handleToggleSort('productCategory')}
+                        className="inline-flex items-center gap-1 hover:text-slate-900 cursor-pointer uppercase"
+                      >
+                        <span>Product Category</span>
+                        <ArrowUpDown className="w-3 h-3" />
+                      </button>
+                    </th>
+                    <th className="py-3 px-3 whitespace-nowrap">Destination / Hub</th>
+                    <th className="py-3 px-3 whitespace-nowrap text-right">Passengers</th>
+                    <th className="py-3 px-3 whitespace-nowrap">
+                      <button
+                        type="button"
+                        onClick={() => handleToggleSort('supplier')}
+                        className="inline-flex items-center gap-1 hover:text-slate-900 cursor-pointer uppercase"
+                      >
+                        <span>Supplier</span>
+                        <ArrowUpDown className="w-3 h-3" />
+                      </button>
+                    </th>
+                    <th className="py-3 px-3 whitespace-nowrap">Confirmation</th>
+                    <th className="py-3 px-3 whitespace-nowrap">
+                      <button
+                        type="button"
+                        onClick={() => handleToggleSort('operationalStatus')}
+                        className="inline-flex items-center gap-1 hover:text-slate-900 cursor-pointer uppercase"
+                      >
+                        <span>Operational Status</span>
+                        <ArrowUpDown className="w-3 h-3" />
+                      </button>
+                    </th>
+                    <th className="py-3 pl-3 pr-4 text-right whitespace-nowrap">Actions</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {paginatedItems.map(item => {
+                    const isSelected = selectedRowIds.has(item.id);
+                    const isMenuOpen = openActionMenuId === item.id;
+
+                    return (
+                      <tr
+                        key={item.id}
+                        data-scheduled-item-row={item.scheduleId}
+                        className={`transition-colors ${
+                          isSelected ? 'bg-[#00C6A6]/[0.04]' : 'hover:bg-slate-50/70'
+                        }`}
+                      >
+                        <td className="py-3 pl-4 pr-2 align-middle">
+                          <input
+                            type="checkbox"
+                            aria-label={`Select scheduled item ${item.scheduleId}`}
+                            checked={isSelected}
+                            onChange={() => toggleRowSelection(item.id)}
+                            className="rounded border-slate-300 text-[#00C6A6] focus:ring-[#00C6A6] cursor-pointer"
+                          />
+                        </td>
+
+                        {/* 1. Schedule ID */}
+                        <td className="py-3 px-3 align-middle whitespace-nowrap font-mono text-[11px] font-medium text-slate-700">
+                          {item.scheduleId}
+                        </td>
+
+                        {/* 2. Service Date */}
+                        <td className="py-3 px-3 align-middle whitespace-nowrap tabular-nums font-medium text-slate-900">
+                          {formatCompactDate(item.serviceDate)}
+                        </td>
+
+                        {/* 3. Time */}
+                        <td className="py-3 px-3 align-middle whitespace-nowrap font-mono text-slate-700">
+                          {item.reportingTime || item.startTime || 'Flexible'}
+                        </td>
+
+                        {/* 4. Booking ID */}
+                        <td className="py-3 px-3 align-middle whitespace-nowrap font-mono font-semibold text-slate-900">
+                          {item.bookingReference}
+                        </td>
+
+                        {/* 5. Client / Traveller */}
+                        <td className="py-3 px-3 align-middle max-w-[160px]">
+                          <div className="font-medium text-slate-900 truncate" title={item.leadPassengerName}>
+                            {item.leadPassengerName}
+                          </div>
+                          {item.agencyName && (
+                            <div className="text-[11px] text-slate-400 truncate" title={item.agencyName}>
+                              {item.agencyName}
+                            </div>
+                          )}
+                        </td>
+
+                        {/* 6. Product / Service */}
+                        <td className="py-3 px-3 align-middle max-w-[220px]">
+                          <div className="font-medium text-slate-900 truncate" title={item.title}>
+                            {item.title}
+                          </div>
+                          {(item.pickupLocation || item.dropoffLocation) && (
+                            <div className="text-[11px] text-slate-400 truncate">
+                              {item.pickupLocation || ''}
+                              {item.pickupLocation && item.dropoffLocation ? ' → ' : ''}
+                              {item.dropoffLocation || ''}
+                            </div>
+                          )}
+                        </td>
+
+                        {/* 7. Product Category (EXACT authoritative Product Management category!) */}
+                        <td className="py-3 px-3 align-middle whitespace-nowrap">
+                          <span
+                            data-product-category={item.productCategoryLabel}
+                            className={`inline-flex items-center px-2 py-0.5 rounded-md border text-[11px] font-medium ${
+                              item.categoryReviewRequired
+                                ? 'bg-rose-50 text-rose-700 border-rose-200'
+                                : 'bg-slate-50 text-slate-700 border-slate-200'
+                            }`}
+                            title={
+                              item.categoryReviewRequired
+                                ? item.categoryReviewReason
+                                : item.categoryDriftDetected && item.liveProductCategory
+                                ? `Confirmed booking snapshot: ${item.productCategoryLabel}. Live Product Management: ${item.liveProductCategory}`
+                                : `Product Management Category: ${item.productCategoryLabel}`
+                            }
+                          >
+                            {item.productCategoryLabel}
+                          </span>
+                          {item.categoryDriftDetected && item.liveProductCategory && (
+                            <div className="text-[10px] text-indigo-700 mt-0.5">
+                              CMS now: {item.liveProductCategory}
+                            </div>
+                          )}
+                        </td>
+
+                        {/* 8. Destination / Hub */}
+                        <td className="py-3 px-3 align-middle whitespace-nowrap">
+                          <div className="text-slate-900">{item.destination}</div>
+                          {item.hub && item.hub !== '—' && (
+                            <div className="text-[11px] text-slate-400">{item.hub}</div>
+                          )}
+                        </td>
+
+                        {/* 9. Passengers */}
+                        <td className="py-3 px-3 align-middle whitespace-nowrap text-right tabular-nums">
+                          <div className="font-medium text-slate-900">{item.totalPax} Pax</div>
+                          <div className="text-[11px] text-slate-400">
+                            {item.adults}A{item.children > 0 ? ` · ${item.children}C` : ''}
+                          </div>
+                        </td>
+
+                        {/* 10. Supplier */}
+                        <td className="py-3 px-3 align-middle max-w-[160px]">
+                          <div
+                            className={`truncate ${
+                              item.supplierName ? 'text-slate-800 font-medium' : 'text-amber-700 font-medium'
+                            }`}
+                            title={item.supplierName || 'Unallocated'}
+                          >
+                            {item.supplierName || 'Unallocated'}
+                          </div>
+                          {item.supplierConfirmationRef && (
+                            <div className="text-[11px] font-mono text-slate-400 truncate">
+                              Ref: {item.supplierConfirmationRef}
+                            </div>
+                          )}
+                        </td>
+
+                        {/* 11. Confirmation Status */}
+                        <td className="py-3 px-3 align-middle whitespace-nowrap">
+                          <span
+                            className={`inline-flex items-center px-2 py-0.5 rounded-md border text-[11px] font-medium ${getConfirmationBadgeClass(
+                              item.supplierConfirmationStatus
+                            )}`}
+                          >
+                            {item.supplierConfirmationStatus || 'Pending'}
+                          </span>
+                        </td>
+
+                        {/* 12. Operational Status */}
+                        <td className="py-3 px-3 align-middle whitespace-nowrap">
+                          <span
+                            className={`inline-flex items-center px-2 py-0.5 rounded-md border text-[11px] font-medium ${getOperationalStatusBadgeClass(
+                              item.operationalStatus
+                            )}`}
+                          >
+                            {item.operationalStatus}
+                          </span>
+                          {item.conflicts.length > 0 && (
+                            <div className="text-[10px] text-rose-600 font-medium mt-0.5 flex items-center gap-0.5">
+                              <AlertTriangle className="w-3 h-3" />
+                              <span>Conflict</span>
+                            </div>
+                          )}
+                        </td>
+
+                        {/* 13. Explicit Actions (ONLY way to open Scheduled Item or Booking!) */}
+                        <td className="py-3 pl-3 pr-4 align-middle whitespace-nowrap text-right">
+                          <div className="inline-flex items-center justify-end gap-1.5 relative">
+                            <button
+                              type="button"
+                              data-action="open-scheduled-item"
+                              onClick={() => {
+                                setSelectedItemForDispatch(item);
+                                setIsDispatchModalOpen(true);
+                                setOpenActionMenuId(null);
+                              }}
+                              className="px-2.5 py-1.5 rounded-lg bg-[#00C6A6] hover:bg-[#00b093] text-white text-xs font-semibold transition-colors cursor-pointer"
+                            >
+                              Open Item
+                            </button>
+
+                            <button
+                              type="button"
+                              aria-label={`More actions for ${item.scheduleId}`}
+                              onClick={e => {
+                                e.stopPropagation();
+                                setOpenActionMenuId(isMenuOpen ? null : item.id);
+                              }}
+                              className="p-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-600 transition-colors cursor-pointer"
+                            >
+                              <MoreHorizontal className="w-4 h-4" />
+                            </button>
+
+                            {isMenuOpen && (
+                              <div
+                                onClick={e => e.stopPropagation()}
+                                className="absolute right-0 top-9 z-30 w-56 bg-white rounded-xl border border-slate-200 shadow-lg py-1.5 text-left"
+                              >
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setSelectedItemForDispatch(item);
+                                    setIsDispatchModalOpen(true);
+                                    setOpenActionMenuId(null);
+                                  }}
+                                  className="w-full px-3.5 py-2 text-xs text-slate-700 hover:bg-slate-50 flex items-center gap-2 cursor-pointer"
+                                >
+                                  <Send className="w-3.5 h-3.5 text-slate-400" />
+                                  <span>Open Scheduled Item</span>
+                                </button>
+
+                                {item.bookingId && (
+                                  <>
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        setOpenActionMenuId(null);
+                                        onOpenBooking(item.bookingId, 'OVERVIEW');
+                                      }}
+                                      className="w-full px-3.5 py-2 text-xs text-slate-700 hover:bg-slate-50 flex items-center gap-2 cursor-pointer"
+                                    >
+                                      <ExternalLink className="w-3.5 h-3.5 text-slate-400" />
+                                      <span>Open Booking</span>
+                                    </button>
+
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        setOpenActionMenuId(null);
+                                        onOpenBooking(item.bookingId, 'SERVICES');
+                                      }}
+                                      className="w-full px-3.5 py-2 text-xs text-slate-700 hover:bg-slate-50 flex items-center gap-2 cursor-pointer"
+                                    >
+                                      <Layers className="w-3.5 h-3.5 text-slate-400" />
+                                      <span>View Service &amp; Supplier Allocation</span>
+                                    </button>
+
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        setOpenActionMenuId(null);
+                                        onOpenBooking(item.bookingId, 'SERVICES');
+                                      }}
+                                      className="w-full px-3.5 py-2 text-xs text-slate-700 hover:bg-slate-50 flex items-center gap-2 cursor-pointer"
+                                    >
+                                      <Paperclip className="w-3.5 h-3.5 text-slate-400" />
+                                      <span>View Tickets / Attachments</span>
+                                    </button>
+
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        setOpenActionMenuId(null);
+                                        onOpenBooking(item.bookingId, 'ACTIVITY_VOUCHERS');
+                                      }}
+                                      className="w-full px-3.5 py-2 text-xs text-slate-700 hover:bg-slate-50 flex items-center gap-2 cursor-pointer"
+                                    >
+                                      <FileText className="w-3.5 h-3.5 text-slate-400" />
+                                      <span>View Voucher</span>
+                                    </button>
+                                  </>
+                                )}
+
+                                {item.serviceItemId && (
+                                  <>
+                                    <div className="my-1 border-t border-slate-100" />
+                                    <div className="px-3.5 py-1 text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+                                      Update Operational Status
+                                    </div>
+                                    {['Ready for Dispatch', 'In Progress', 'Completed'].map(st => (
+                                      <button
+                                        key={st}
+                                        type="button"
+                                        onClick={() => {
+                                          setOpenActionMenuId(null);
+                                          handleQuickStatusUpdate(item, st);
+                                        }}
+                                        className="w-full px-3.5 py-1.5 text-xs text-slate-700 hover:bg-slate-50 flex items-center justify-between cursor-pointer"
+                                      >
+                                        <span>Mark {st}</span>
+                                        {item.operationalStatus === st && (
+                                          <CheckCircle2 className="w-3.5 h-3.5 text-[#00A88C]" />
+                                        )}
+                                      </button>
+                                    ))}
+                                  </>
+                                )}
+                              </div>
+                            )}
+                          </div>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+
+            {/* Pagination Footer */}
+            <div className="px-4 py-3 border-t border-slate-200 bg-slate-50/50 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs text-slate-600">
+              <div className="flex items-center gap-3">
+                <span className="tabular-nums">
+                  Showing{' '}
+                  <strong className="text-slate-900">
+                    {totalCount === 0 ? 0 : pageIndex * pageSize + 1}–
+                    {Math.min((pageIndex + 1) * pageSize, totalCount)}
+                  </strong>{' '}
+                  of <strong className="text-slate-900">{totalCount}</strong> scheduled services
+                </span>
+                <select
+                  aria-label="Scheduled items per page"
+                  value={pageSize}
+                  onChange={e => setPageSize(Number(e.target.value))}
+                  className="px-2 py-1 rounded-md border border-slate-200 bg-white text-xs text-slate-700"
+                >
+                  <option value={10}>10 / page</option>
+                  <option value={25}>25 / page</option>
+                  <option value={50}>50 / page</option>
+                </select>
+              </div>
+
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  disabled={pageIndex === 0}
+                  onClick={() => setPageIndex(p => Math.max(0, p - 1))}
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 disabled:opacity-40 cursor-pointer disabled:cursor-not-allowed"
+                >
+                  <ChevronLeft className="w-3.5 h-3.5" />
+                  <span>Previous</span>
+                </button>
+                <span className="px-2.5 py-1 text-slate-600 tabular-nums">
+                  Page {pageIndex + 1} of {totalPages}
+                </span>
+                <button
+                  type="button"
+                  disabled={pageIndex + 1 >= totalPages}
+                  onClick={() => setPageIndex(p => Math.min(totalPages - 1, p + 1))}
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 disabled:opacity-40 cursor-pointer disabled:cursor-not-allowed"
+                >
+                  <span>Next</span>
+                  <ChevronRight className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            </div>
+          </>
+        ) : (
+          /* PRESERVED SECONDARY VIEWS: TIMELINE, AUTHORITATIVE CATEGORY, HUB, SUPPLIER, STATUS */
+          <div className="p-4 sm:p-5 space-y-6">
+            {viewMode === 'TIMELINE' &&
+              groupItemsByTimeSlot(filteredItems).map(slot => {
                 if (slot.items.length === 0) return null;
                 return (
                   <div key={slot.id} className="space-y-3">
                     <div className="flex items-center justify-between pb-2 border-b border-slate-200">
-                      <div className="flex items-center space-x-2">
-                        <div className="w-7 h-7 rounded-lg bg-slate-100 flex items-center justify-center text-slate-700">
-                          <Clock className="w-4 h-4" />
-                        </div>
-                        <div>
-                          <h3 className="text-sm font-black text-slate-900">
-                            {slot.label}
-                          </h3>
-                          <p className="text-[11px] text-slate-500">
-                            {slot.subLabel} • <span className="font-mono">{slot.timeRange}</span>
-                          </p>
-                        </div>
+                      <div>
+                        <h3 className="text-sm font-semibold text-slate-900">{slot.label}</h3>
+                        <p className="text-xs text-slate-500">
+                          {slot.subLabel} · <span className="font-mono">{slot.timeRange}</span>
+                        </p>
                       </div>
-
-                      <span className="text-xs font-bold font-mono px-2.5 py-0.5 rounded-full bg-slate-100 text-slate-700">
-                        {slot.items.length} Service{slot.items.length !== 1 ? 's' : ''}
+                      <span className="text-xs font-medium text-slate-600 tabular-nums">
+                        {slot.items.length} item{slot.items.length === 1 ? '' : 's'}
                       </span>
                     </div>
-
-                    <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                      {slot.items.map((item) => (
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
+                      {slot.items.map(item => (
                         <OperationalItemCard
                           key={item.id}
                           item={item}
                           isInternal={isInternal}
-                          onOpenBooking={onOpenBooking}
-                          onQuickDispatch={(it) => {
+                          onOpenBooking={bId => onOpenBooking(bId, 'OVERVIEW')}
+                          onQuickDispatch={it => {
                             setSelectedItemForDispatch(it);
                             setIsDispatchModalOpen(true);
                           }}
@@ -832,121 +1459,83 @@ export const OperationalHorizonDesk: React.FC<OperationalHorizonDeskProps> = ({
                   </div>
                 );
               })}
-            </div>
-          )}
 
-          {/* VIEW 2: Category View */}
-          {viewMode === 'CATEGORY' && (
-            <div className="space-y-6">
-              {[
-                { cat: 'HOTEL', label: 'Hotel Operations (Check-ins, Check-outs & Stays)', icon: Building2 },
-                { cat: 'TRANSFER', label: 'Ground Transfers & Chauffeur Dispatches', icon: Car },
-                { cat: 'TOUR', label: 'Sightseeing & Excursions', icon: Compass },
-                { cat: 'ACTIVITY', label: 'Attractions & Special Activities', icon: Sparkles },
-                { cat: 'TASK', label: 'Operational Ground Tasks', icon: FileText },
-                { cat: 'OTHER', label: 'Other Scheduled Services', icon: Layers }
-              ].map(({ cat, label, icon: CatIcon }) => {
-                const groupItems = filteredItems.filter(it => it.category === cat);
-                if (groupItems.length === 0) return null;
-
-                return (
-                  <div key={cat} className="space-y-3">
-                    <div className="flex items-center justify-between pb-2 border-b border-slate-200">
-                      <div className="flex items-center space-x-2">
-                        <div className="w-7 h-7 rounded-lg bg-teal-50 text-teal-800 flex items-center justify-center">
-                          <CatIcon className="w-4 h-4" />
-                        </div>
-                        <h3 className="text-sm font-black text-slate-900">{label}</h3>
-                      </div>
-                      <span className="text-xs font-bold font-mono px-2.5 py-0.5 rounded-full bg-slate-100 text-slate-700">
-                        {groupItems.length}
-                      </span>
-                    </div>
-
-                    <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                      {groupItems.map((item) => (
-                        <OperationalItemCard
-                          key={item.id}
-                          item={item}
-                          isInternal={isInternal}
-                          onOpenBooking={onOpenBooking}
-                          onQuickDispatch={(it) => {
-                            setSelectedItemForDispatch(it);
-                            setIsDispatchModalOpen(true);
-                          }}
-                          onQuickStatusUpdate={handleQuickStatusUpdate}
-                        />
-                      ))}
-                    </div>
+            {viewMode === 'CATEGORY' &&
+              distinctCategoryGroups.map(([catLabel, groupItems]) => (
+                <div key={catLabel} className="space-y-3">
+                  <div className="flex items-center justify-between pb-2 border-b border-slate-200">
+                    <h3 className="text-sm font-semibold text-slate-900">{catLabel}</h3>
+                    <span className="text-xs font-medium text-slate-600 tabular-nums">
+                      {groupItems.length} item{groupItems.length === 1 ? '' : 's'}
+                    </span>
                   </div>
-                );
-              })}
-            </div>
-          )}
-
-          {/* VIEW 3: Destination & Hub View */}
-          {viewMode === 'DESTINATION' && (
-            <div className="space-y-6">
-              {Array.from(new Set(filteredItems.map(it => it.hub || it.destination || 'Unspecified Hub'))).map((hubName) => {
-                const groupItems = filteredItems.filter(it => (it.hub || it.destination || 'Unspecified Hub') === hubName);
-                return (
-                  <div key={hubName} className="space-y-3">
-                    <div className="flex items-center justify-between pb-2 border-b border-slate-200">
-                      <div className="flex items-center space-x-2">
-                        <MapPin className="w-4 h-4 text-slate-500" />
-                        <h3 className="text-sm font-black text-slate-900">{hubName}</h3>
-                      </div>
-                      <span className="text-xs font-bold font-mono px-2.5 py-0.5 rounded-full bg-slate-100 text-slate-700">
-                        {groupItems.length}
-                      </span>
-                    </div>
-
-                    <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                      {groupItems.map((item) => (
-                        <OperationalItemCard
-                          key={item.id}
-                          item={item}
-                          isInternal={isInternal}
-                          onOpenBooking={onOpenBooking}
-                          onQuickDispatch={(it) => {
-                            setSelectedItemForDispatch(it);
-                            setIsDispatchModalOpen(true);
-                          }}
-                          onQuickStatusUpdate={handleQuickStatusUpdate}
-                        />
-                      ))}
-                    </div>
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
+                    {groupItems.map(item => (
+                      <OperationalItemCard
+                        key={item.id}
+                        item={item}
+                        isInternal={isInternal}
+                        onOpenBooking={bId => onOpenBooking(bId, 'OVERVIEW')}
+                        onQuickDispatch={it => {
+                          setSelectedItemForDispatch(it);
+                          setIsDispatchModalOpen(true);
+                        }}
+                        onQuickStatusUpdate={handleQuickStatusUpdate}
+                      />
+                    ))}
                   </div>
-                );
-              })}
-            </div>
-          )}
+                </div>
+              ))}
 
-          {/* VIEW 4: Supplier View */}
-          {viewMode === 'SUPPLIER' && (
-            <div className="space-y-6">
-              {Array.from(new Set(filteredItems.map(it => it.supplierName || 'Unallocated Ground Supplier'))).map((supName) => {
-                const groupItems = filteredItems.filter(it => (it.supplierName || 'Unallocated Ground Supplier') === supName);
+            {viewMode === 'DESTINATION' &&
+              Array.from(new Set(filteredItems.map(it => it.hub && it.hub !== '—' ? `${it.destination} — ${it.hub}` : it.destination))).map(
+                hubKey => {
+                  const groupItems = filteredItems.filter(
+                    it => (it.hub && it.hub !== '—' ? `${it.destination} — ${it.hub}` : it.destination) === hubKey
+                  );
+                  return (
+                    <div key={hubKey} className="space-y-3">
+                      <div className="flex items-center justify-between pb-2 border-b border-slate-200">
+                        <h3 className="text-sm font-semibold text-slate-900">{hubKey}</h3>
+                        <span className="text-xs font-medium text-slate-600 tabular-nums">{groupItems.length}</span>
+                      </div>
+                      <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
+                        {groupItems.map(item => (
+                          <OperationalItemCard
+                            key={item.id}
+                            item={item}
+                            isInternal={isInternal}
+                            onOpenBooking={bId => onOpenBooking(bId, 'OVERVIEW')}
+                            onQuickDispatch={it => {
+                              setSelectedItemForDispatch(it);
+                              setIsDispatchModalOpen(true);
+                            }}
+                            onQuickStatusUpdate={handleQuickStatusUpdate}
+                          />
+                        ))}
+                      </div>
+                    </div>
+                  );
+                }
+              )}
+
+            {viewMode === 'SUPPLIER' &&
+              Array.from(new Set(filteredItems.map(it => it.supplierName || 'Unallocated'))).map(supName => {
+                const groupItems = filteredItems.filter(it => (it.supplierName || 'Unallocated') === supName);
                 return (
                   <div key={supName} className="space-y-3">
                     <div className="flex items-center justify-between pb-2 border-b border-slate-200">
-                      <div className="flex items-center space-x-2">
-                        <Building2 className="w-4 h-4 text-slate-500" />
-                        <h3 className="text-sm font-black text-slate-900">{supName}</h3>
-                      </div>
-                      <span className="text-xs font-bold font-mono px-2.5 py-0.5 rounded-full bg-slate-100 text-slate-700">
-                        {groupItems.length}
-                      </span>
+                      <h3 className="text-sm font-semibold text-slate-900">{supName}</h3>
+                      <span className="text-xs font-medium text-slate-600 tabular-nums">{groupItems.length}</span>
                     </div>
-
-                    <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                      {groupItems.map((item) => (
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
+                      {groupItems.map(item => (
                         <OperationalItemCard
                           key={item.id}
                           item={item}
                           isInternal={isInternal}
-                          onOpenBooking={onOpenBooking}
-                          onQuickDispatch={(it) => {
+                          onOpenBooking={bId => onOpenBooking(bId, 'OVERVIEW')}
+                          onQuickDispatch={it => {
                             setSelectedItemForDispatch(it);
                             setIsDispatchModalOpen(true);
                           }}
@@ -957,34 +1546,24 @@ export const OperationalHorizonDesk: React.FC<OperationalHorizonDeskProps> = ({
                   </div>
                 );
               })}
-            </div>
-          )}
 
-          {/* VIEW 5: Status View */}
-          {viewMode === 'STATUS' && (
-            <div className="space-y-6">
-              {Array.from(new Set(filteredItems.map(it => it.operationalStatus || 'Confirmed'))).map((stName) => {
+            {viewMode === 'STATUS' &&
+              Array.from(new Set(filteredItems.map(it => it.operationalStatus || 'Confirmed'))).map(stName => {
                 const groupItems = filteredItems.filter(it => (it.operationalStatus || 'Confirmed') === stName);
                 return (
                   <div key={stName} className="space-y-3">
                     <div className="flex items-center justify-between pb-2 border-b border-slate-200">
-                      <div className="flex items-center space-x-2">
-                        <CheckCircle2 className="w-4 h-4 text-slate-500" />
-                        <h3 className="text-sm font-black text-slate-900">{stName}</h3>
-                      </div>
-                      <span className="text-xs font-bold font-mono px-2.5 py-0.5 rounded-full bg-slate-100 text-slate-700">
-                        {groupItems.length}
-                      </span>
+                      <h3 className="text-sm font-semibold text-slate-900">{stName}</h3>
+                      <span className="text-xs font-medium text-slate-600 tabular-nums">{groupItems.length}</span>
                     </div>
-
-                    <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                      {groupItems.map((item) => (
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
+                      {groupItems.map(item => (
                         <OperationalItemCard
                           key={item.id}
                           item={item}
                           isInternal={isInternal}
-                          onOpenBooking={onOpenBooking}
-                          onQuickDispatch={(it) => {
+                          onOpenBooking={bId => onOpenBooking(bId, 'OVERVIEW')}
+                          onQuickDispatch={it => {
                             setSelectedItemForDispatch(it);
                             setIsDispatchModalOpen(true);
                           }}
@@ -995,94 +1574,11 @@ export const OperationalHorizonDesk: React.FC<OperationalHorizonDeskProps> = ({
                   </div>
                 );
               })}
-            </div>
-          )}
+          </div>
+        )}
+      </div>
 
-          {/* VIEW 6: High-Density Operational Roster View (Table) */}
-          {viewMode === 'LIST' && (
-            <div className="bg-white rounded-3xl border border-slate-200 shadow-xs overflow-hidden">
-              <div className="overflow-x-auto">
-                <table className="w-full text-left text-xs border-collapse">
-                  <thead>
-                    <tr className="bg-slate-50 text-slate-700 border-b border-slate-200 font-bold">
-                      <th className="p-3.5 pl-6 w-24">Time</th>
-                      <th className="p-3.5 w-36">Booking Ref</th>
-                      <th className="p-3.5">Service Item</th>
-                      <th className="p-3.5">Lead Guest</th>
-                      <th className="p-3.5">Pickup / Route</th>
-                      <th className="p-3.5">Supplier / Fleet</th>
-                      <th className="p-3.5 text-center">Status</th>
-                      <th className="p-3.5 pr-6 text-right w-28">Actions</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-100">
-                    {filteredItems.map((it) => (
-                      <tr key={it.id} className="hover:bg-slate-50/80 transition-colors">
-                        <td className="p-3.5 pl-6 font-mono font-bold text-slate-900">
-                          {it.reportingTime || it.startTime || 'Flex'}
-                        </td>
-                        <td className="p-3.5 font-mono">
-                          <button
-                            type="button"
-                            onClick={() => onOpenBooking(it.bookingId)}
-                            className="font-bold text-slate-900 hover:text-[#008972] transition-colors cursor-pointer"
-                          >
-                            #{it.bookingReference}
-                          </button>
-                        </td>
-                        <td className="p-3.5 font-semibold text-slate-900">
-                          <div className="line-clamp-1">{it.title}</div>
-                          <div className="text-[10px] text-slate-400 font-normal">{it.operationalTypeLabel}</div>
-                        </td>
-                        <td className="p-3.5 text-slate-700 font-medium">
-                          {it.leadPassengerName} ({it.totalPax}p)
-                        </td>
-                        <td className="p-3.5 text-slate-600">
-                          <span className="line-clamp-1">{it.pickupLocation || it.hub}</span>
-                        </td>
-                        <td className="p-3.5 text-slate-700">
-                          <div className="font-semibold line-clamp-1">{it.supplierName || 'Unallocated'}</div>
-                          {it.driverName && <div className="text-[10px] text-teal-800">Chauffeur: {it.driverName}</div>}
-                        </td>
-                        <td className="p-3.5 text-center">
-                          <span className="px-2 py-0.5 rounded-full text-[11px] font-bold bg-slate-100 text-slate-700 border border-slate-200">
-                            {it.operationalStatus}
-                          </span>
-                        </td>
-                        <td className="p-3.5 pr-6 text-right">
-                          <div className="flex items-center justify-end space-x-1">
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setSelectedItemForDispatch(it);
-                                setIsDispatchModalOpen(true);
-                              }}
-                              className="p-1 rounded-lg hover:bg-slate-100 text-slate-600 cursor-pointer"
-                              title="Quick Dispatch"
-                            >
-                              <Send className="w-3.5 h-3.5" />
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => onOpenBooking(it.bookingId)}
-                              className="p-1 rounded-lg hover:bg-slate-100 text-[#008972] cursor-pointer"
-                              title="Open Booking Desk"
-                            >
-                              <ArrowRight className="w-3.5 h-3.5" />
-                            </button>
-                          </div>
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            </div>
-          )}
-        </div>
-      )}
-
-      {/* 7. Quick Dispatch Modal */}
+      {/* Preserved Ground Dispatch & Details Modal (opened explicitly ONLY) */}
       <OperationalDispatchModal
         item={selectedItemForDispatch}
         isOpen={isDispatchModalOpen}
@@ -1095,12 +1591,12 @@ export const OperationalHorizonDesk: React.FC<OperationalHorizonDeskProps> = ({
         onSaved={loadData}
       />
 
-      {/* 8. Daily Dispatch Print / Manifest Modal */}
+      {/* Preserved Daily Dispatch Print Roster Modal */}
       <DailyDispatchPrintView
         isOpen={isPrintModalOpen}
         onClose={() => setIsPrintModalOpen(false)}
-        selectedDate={filters.date}
-        items={allResolvedItems}
+        date={dateWindow.from}
+        items={filteredItems}
       />
     </div>
   );

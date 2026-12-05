@@ -46,6 +46,8 @@ export interface GlobalConfiguratorRouterProps {
   initialNotes?: string;
   onClose: () => void;
   onSuccess?: (item: any, details?: any) => void;
+  onFallbackEdit?: () => void;
+  fallbackActionLabel?: string;
 }
 
 /**
@@ -82,7 +84,9 @@ export const GlobalConfiguratorRouter: React.FC<GlobalConfiguratorRouterProps> =
   initialServiceTime,
   initialNotes,
   onClose,
-  onSuccess
+  onSuccess,
+  onFallbackEdit,
+  fallbackActionLabel = 'Open Service Item Editor'
 }) => {
   if (!isOpen || !itemOrProduct) return null;
 
@@ -98,14 +102,29 @@ export const GlobalConfiguratorRouter: React.FC<GlobalConfiguratorRouterProps> =
           </div>
           <h3 className="text-base font-bold text-slate-900 mb-2">Category Not Resolved</h3>
           <p className="text-xs text-slate-600 mb-5 leading-relaxed">
-            Unable to determine the configuration module for this product. Please contact an administrator.
+            Unable to determine the Product Management category for this service item. Assign an authoritative category in the Service Item Editor to launch its dedicated configurator.
           </p>
-          <button
-            onClick={onClose}
-            className="px-5 py-2.5 bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold rounded-xl transition-all cursor-pointer"
-          >
-            Close
-          </button>
+          <div className="flex items-center justify-center gap-2.5">
+            {onFallbackEdit && (
+              <button
+                type="button"
+                onClick={() => {
+                  onClose();
+                  onFallbackEdit();
+                }}
+                className="px-4 py-2.5 bg-[#00C6A6] hover:bg-[#00b093] text-slate-950 text-xs font-bold rounded-xl transition-all cursor-pointer"
+              >
+                {fallbackActionLabel}
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={onClose}
+              className="px-5 py-2.5 bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold rounded-xl transition-all cursor-pointer"
+            >
+              Close
+            </button>
+          </div>
         </div>
       </div>
     );

@@ -14,6 +14,7 @@ import {
   isTicketedActivityCategory,
   isTransportServiceCategory
 } from '../../services/bookingOperationsSyncService';
+import { AUTHORITATIVE_BOOKING_CATEGORY_DEFINITIONS } from '../../services/productCategorySyncService';
 import { 
   X, 
   Building2, 
@@ -43,17 +44,10 @@ import {
   Check
 } from 'lucide-react';
 
-const SERVICE_CATEGORIES = [
-  { id: 'Hotel accommodation', label: 'Hotel Accommodation' },
-  { id: 'Private transfer', label: 'Private Transfer' },
-  { id: 'Guided tour', label: 'Guided Tour' },
-  { id: 'Activity/experience', label: 'Activity / Experience' },
-  { id: 'Rail ticket', label: 'Rail / Train Service' },
-  { id: 'Guide service', label: 'Licensed Guide' },
-  { id: 'Visa assistance', label: 'Visa Service' },
-  { id: 'Private Yacht charter', label: 'Private Yacht Charter' },
-  { id: 'Other approved travel service', label: 'Other Travel Service' }
-];
+const SERVICE_CATEGORIES = AUTHORITATIVE_BOOKING_CATEGORY_DEFINITIONS.map(def => ({
+  id: def.label,
+  label: def.label
+}));
 
 // =========================================================================
 // 1. ADD SERVICE ITEM MODAL
@@ -75,7 +69,7 @@ export const AddServiceItemModal: React.FC<AddServiceItemModalProps> = ({
 }) => {
   const db = AppDatabase.getInstance();
   const [sourceMode, setSourceMode] = useState<'MASTER_INVENTORY' | 'MANUAL_ITEM'>('MANUAL_ITEM');
-  const [category, setCategory] = useState('Private transfer');
+  const [category, setCategory] = useState('Transfers');
   const [productName, setProductName] = useState('');
   const [productId, setProductId] = useState('');
   const [destination, setDestination] = useState(booking.destination || 'Bali');

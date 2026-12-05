@@ -345,11 +345,11 @@ export const AdminActivityCenter: React.FC<AdminActivityCenterProps> = ({
         {/* 2. TODAY'S ACTIVITY METRIC CARDS (Section 53) */}
         {/* ========================================================================= */}
         <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-9 gap-3 pt-6 mt-6 border-t border-slate-100">
-          {todayMetrics.map(card => {
+          {todayMetrics.map((card, idx) => {
             const isAlert = card.alert;
             return (
               <button
-                key={card.id}
+                key={card.id || `today-metric-${idx}`}
                 onClick={() => {
                   if (card.section === 'LEAD_MANAGEMENT' && card.subTab === 'LEADS') {
                     setSelectedCategory('LEAD');
@@ -496,11 +496,11 @@ export const AdminActivityCenter: React.FC<AdminActivityCenterProps> = ({
 
         {/* Category Horizontal Filter Pills */}
         <div className="flex items-center space-x-2 overflow-x-auto pb-1 scrollbar-none pt-1">
-          {categories.map(cat => {
+          {categories.map((cat, idx) => {
             const isSelected = selectedCategory === cat.id;
             return (
               <button
-                key={cat.id}
+                key={cat.id || `category-${idx}`}
                 onClick={() => setSelectedCategory(cat.id)}
                 className={`px-3.5 py-1.5 rounded-full text-xs font-bold shrink-0 transition-all cursor-pointer whitespace-nowrap ${
                   isSelected
@@ -573,14 +573,15 @@ export const AdminActivityCenter: React.FC<AdminActivityCenterProps> = ({
           </div>
         ) : (
           <div className="divide-y divide-slate-100">
-            {filteredActivities.map(activity => {
+            {filteredActivities.map((activity, idx) => {
               const badge = getCategoryBadge(activity.category);
               const severityIcon = getSeverityIcon(activity.severity);
               const isUnread = !activity.read;
+              const stableKey = `${activity.activityId || (activity as any).id || 'activity'}-${activity.timestamp || 'ts'}-${idx}`;
 
               return (
                 <div
-                  key={activity.activityId}
+                  key={stableKey}
                   onClick={() => setSelectedActivity(activity)}
                   className={`p-4 sm:p-5 transition-all hover:bg-slate-50/80 cursor-pointer flex flex-col md:flex-row md:items-start justify-between gap-4 ${
                     isUnread ? 'bg-slate-50/40' : 'bg-white'

@@ -207,6 +207,24 @@ export const VisaServiceAndFacilitationConfigurator: React.FC<VisaConfiguratorPr
           (vCountryLower && prodNameLower.includes(vCountryLower));
       });
       if (found) return found;
+      if (allVisas[0]) return allVisas[0];
+
+      // Safe fallback VisaProduct when visa catalog is empty or item is a custom booking visa service
+      return {
+        id: prod.id || `visa-${Date.now()}`,
+        country: prod.country || prod.destinationName || 'Japan',
+        visaType: prod.name || 'Tourist Visa Facilitation',
+        entryType: 'Single Entry',
+        processingDays: '5-7 Business Days',
+        validity: '90 Days',
+        maxStay: '15 Days',
+        currency: prod.currency || 'USD',
+        embassyFee: 0,
+        serviceFee: Number(prod.adultNetPrice || prod.sellingPriceStartingFrom || 0),
+        adultNetPrice: Number(prod.adultNetPrice || 0),
+        sellingPriceStartingFrom: Number(prod.sellingPriceStartingFrom || prod.adultNetPrice || 0),
+        status: 'ACTIVE'
+      } as unknown as VisaProduct;
     }
     return allVisas[0] || null;
   }, [initialVisaProp, itemOrProduct, allVisas]);

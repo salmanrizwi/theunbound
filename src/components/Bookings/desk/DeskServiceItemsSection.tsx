@@ -82,15 +82,18 @@ import {
   sortBookingItemsByItineraryOrder
 } from '../../../services/bookingOperationsSyncService';
 import {
-  buildConfiguredCategoryFilterOptions,
   calculateMarginMetrics,
   convertServiceAmountWithCentralFx,
   groupItemsByItineraryDay,
   isItemEligibleForNewConsolidatedAllocation,
-  matchesCategoryFilter,
   roundCurrency,
   roundCurrencyForCode
 } from '../../../services/supplierAllocationEngine';
+import {
+  buildAuthoritativeProductCategoryFilterOptions,
+  matchesAuthoritativeCategoryFilter,
+  resolveStrictProductCategory
+} from '../../../services/productCategorySyncService';
 import { formatOrderMoney } from '../../../services/bookingOrderEngine';
 import { fetchBookingOrdersViaApiAsync } from '../../../services/bookingOrderApiService';
 import { triggerBrowserFileDownload } from '../../../services/bookingOrderStorageService';
@@ -98,6 +101,10 @@ import {
   evaluateServiceItemTicketEligibility,
   listBookingServiceItemTicketsAsync
 } from '../../../services/serviceItemTicketService';
+import {
+  buildConfiguratorPayloadForBookingItem,
+  extractBookingItemUpdatesFromConfiguratorResult
+} from '../../../services/bookingItemConfiguratorHelper';
 
 const SERVICE_DISPLAY_CURRENCIES: CurrencyCode[] = [
   'USD', 'INR', 'JPY', 'EUR', 'GBP', 'THB', 'SGD', 'AED', 'AUD'
@@ -274,9 +281,14 @@ export const DeskServiceItemsSection: React.FC<DeskServiceItemsSectionProps> = (
   // Existing Modals State
   const [isAddModalOpen, setIsAddModalOpen] = useState(false);
   const [editingItem, setEditingItem] = useState<BookingItem | null>(null);
-  const [configuringItem, setConfiguringItem] = useState<BookingItem | null>(null);
+  const [configuringItem, setConfiguringItem] = useState<HydratedBookingServiceItem | null>(null);
   const [selectedVoucherForPreview, setSelectedVoucherForPreview] = useState<BookingVoucher | null>(null);
   const [deletingItem, setDeletingItem] = useState<BookingItem | null>(null);
+
+  const configuringTarget = useMemo(() => {
+    if (!configuringItem) return null;
+    return buildConfiguratorPayloadForBookingItem(configuringItem, productMap, hotelMap);
+  }, [configuringItem, productMap, hotelMap]);
 
   // Individual Synchronised Supplier Allocation Modal State
   const [isQuickAllocOpen, setIsQuickAllocOpen] = useState(false);
@@ -298,10 +310,15 @@ export const DeskServiceItemsSection: React.FC<DeskServiceItemsSectionProps> = (
     return db.getSuppliers().filter((s: Supplier) => s.status !== 'ARCHIVED');
   }, [db]);
 
-  // Authoritative Category Filter Options (from Product Management & Hotel Management)
+  // Authoritative Category Filter Options (strictly from Product Management & Hotel Management)
   const categoryOptions = useMemo(() => {
-    return buildConfiguredCategoryFilterOptions(booking.items || [], productMap, hotelMap);
-  }, [booking.items, productMap, hotelMap]);
+    return buildAuthoritativeProductCategoryFilterOptions(
+      (booking.items || []).map(it => ({ ...it, bookingStatus: booking.status })),
+      productMap,
+      hotelMap,
+      Array.from(productMap.values())
+    );
+  }, [booking.items, booking.status, productMap, hotelMap]);
 
   // Unique Suppliers & Destinations for Combined Filters
   const supplierFilterOptions = useMemo(() => {
@@ -427,12 +444,16 @@ export const DeskServiceItemsSection: React.FC<DeskServiceItemsSectionProps> = (
         item.resolvedCategoryLabel.toLowerCase().includes(q);
       if (!matchesSearch) return false;
 
-      // Authoritative Category Filter (Product Management / Hotel Management / canonical snapshot)
+      // Authoritative Category Filter (strictly matching Product Management & Hotel Management)
       const prod = item.productId ? productMap.get(item.productId) || null : null;
       const hotel = (item.hotelId || item.productId)
         ? hotelMap.get(item.hotelId || item.productId) || null
         : null;
-      if (!matchesCategoryFilter(item, categoryFilter, prod, hotel)) return false;
+      const strictCat = resolveStrictProductCategory(item, prod, hotel, {
+        bookingStatus: booking.status,
+        respectConfirmedSnapshot: true
+      });
+      if (!matchesAuthoritativeCategoryFilter(strictCat, categoryFilter)) return false;
 
       // Allocation Status Filter
       if (allocationFilter === 'ALLOCATED' && !item.supplierId && !item.supplierName) return false;
@@ -1303,7 +1324,7 @@ export const DeskServiceItemsSection: React.FC<DeskServiceItemsSectionProps> = (
             >
               <option value="ALL">All Categories ({items.length})</option>
               {categoryOptions.map(opt => (
-                <option key={opt.id} value={opt.id}>
+                <option key={opt.value} value={opt.value}>
                   {opt.label} ({opt.count})
                 </option>
               ))}
@@ -2180,7 +2201,14 @@ export const DeskServiceItemsSection: React.FC<DeskServiceItemsSectionProps> = (
                                             Unsaved
                                           </span>
                                         )}
-                                        <span className="px-2 py-0.5 rounded-full bg-slate-100 text-slate-700 font-bold text-[9px] uppercase tracking-wide border border-slate-200">
+                                        <span
+                                          className={`px-2 py-0.5 rounded-md font-semibold text-[10px] border ${
+                                            item.categoryReviewRequired
+                                              ? 'bg-rose-50 text-rose-800 border-rose-200'
+                                              : 'bg-slate-50 text-slate-700 border-slate-200'
+                                          }`}
+                                          title={item.categoryReviewRequired ? item.categoryReviewReason : `Product Management Category: ${item.resolvedCategoryLabel}`}
+                                        >
                                           {item.resolvedCategoryLabel}
                                         </span>
                                         {item.dayDateConflictFlag && (
@@ -2560,7 +2588,10 @@ export const DeskServiceItemsSection: React.FC<DeskServiceItemsSectionProps> = (
                               <button
                                 id={`btn-config-item-${item.id}`}
                                 type="button"
-                                onClick={() => setConfiguringItem(item)}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setConfiguringItem(item);
+                                }}
                                 className="p-1.5 rounded-lg border border-slate-200 hover:bg-slate-100 text-teal-700 hover:text-teal-900 cursor-pointer"
                                 title="Launch Dedicated Category Configurator"
                               >
@@ -2832,26 +2863,47 @@ export const DeskServiceItemsSection: React.FC<DeskServiceItemsSectionProps> = (
       )}
 
       {/* 0. DEDICATED CATEGORY CONFIGURATOR ROUTER */}
-      {configuringItem && (
+      {configuringItem && configuringTarget && (
         <GlobalConfiguratorRouter
           isOpen={true}
-          itemOrProduct={{
-            ...configuringItem,
-            id: configuringItem.productId || configuringItem.id,
-            name: configuringItem.productName,
-            product_category: configuringItem.category,
-            category: configuringItem.category,
-            city: configuringItem.city,
-            destinationName: configuringItem.destinationName
-          }}
+          itemOrProduct={configuringTarget.itemOrProduct}
           portalOrigin="ADMIN_CMS"
-          initialTravelDate={configuringItem.serviceDate || configuringItem.travelDate}
-          initialAdults={configuringItem.adults || configuringItem.totalPax}
-          initialChildren={configuringItem.children}
-          initialNotes={configuringItem.operationalInstructions || configuringItem.internalNotes}
+          initialTravelDate={configuringTarget.initialTravelDate}
+          initialDayNumber={configuringItem.resolvedDayNumber ?? configuringItem.dayNumber}
+          initialServiceTime={configuringTarget.initialServiceTime}
+          initialAdults={configuringTarget.initialAdults}
+          initialChildren={configuringTarget.initialChildren}
+          initialInfants={configuringTarget.initialInfants}
+          initialNotes={configuringTarget.initialNotes}
           onClose={() => setConfiguringItem(null)}
-          onSuccess={() => {
+          onFallbackEdit={() => {
+            const target = configuringItem;
             setConfiguringItem(null);
+            if (target) setEditingItem(target);
+          }}
+          fallbackActionLabel="Edit Service Item & Assign Category"
+          onSuccess={(configuredResult, details) => {
+            const targetItem = configuringItem;
+            setConfiguringItem(null);
+            if (targetItem) {
+              const updates = extractBookingItemUpdatesFromConfiguratorResult(
+                targetItem,
+                configuredResult,
+                details
+              );
+              const res = db.updateServiceItem(booking.id, targetItem.id, updates, currentUser);
+              if (res.success) {
+                setFeedbackBanner({
+                  type: 'success',
+                  message: `Updated "${targetItem.productName}" configuration.`
+                });
+              } else if (res.error) {
+                setFeedbackBanner({
+                  type: 'error',
+                  message: res.error
+                });
+              }
+            }
             onRefresh();
           }}
         />

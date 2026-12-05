@@ -1211,7 +1211,7 @@ class ActionCenterReminderService {
     user?: User | null
   ) {
     const canonicalStatus = normalizeLeadStatus(newStatus);
-    if (!['WON', 'LOST', 'CONTACTED', 'CONVERTED'].includes(canonicalStatus)) return;
+    if (!['CONVERTED', 'CANCELLED', 'BOOKED_OUTSIDE', 'FOLLOWING_UP'].includes(canonicalStatus)) return;
 
     const normId = this.normalizeId(leadId);
     const normNum = this.normalizeId(leadNumber);

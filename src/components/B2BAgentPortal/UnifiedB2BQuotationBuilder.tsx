@@ -1,4 +1,5 @@
 import React, { useState, useMemo, useEffect, useLayoutEffect, useRef, useCallback, lazy, Suspense } from 'react';
+import { linkQuotationToLeadBackend } from '../../services/leadManagementService';
 import { 
   Building2, 
   MapPin, 
@@ -1785,13 +1786,50 @@ const UnifiedB2BQuotationBuilderBase: React.FC<UnifiedB2BQuotationBuilderProps> 
         setClientName(prefillLead.contactName || prefillLead.clientName || '');
         setClientEmail(prefillLead.email || '');
         setClientPhone(prefillLead.phone || '');
-        setClientCompany(prefillLead.agencyName || '');
+        setClientCompany(
+          prefillLead.agencyName ||
+            prefillLead.responsibleAgentAgencySnapshot ||
+            prefillLead.assignedAgentAgencySnapshot ||
+            ''
+        );
         setSelectedLeadId(prefillLead.id || prefillLead.leadNumber || '');
         if (prefillLead.paxAdults || prefillLead.passengersCount) {
           setAdultsCount(prefillLead.paxAdults || prefillLead.passengersCount || 2);
         }
         if (prefillLead.paxChildren !== undefined) {
           setChildrenCount(prefillLead.paxChildren);
+        }
+        if (prefillLead.paxInfants !== undefined && prefillLead.paxInfants !== null) {
+          setInfantsCount(Number(prefillLead.paxInfants) || 0);
+        }
+        if (prefillLead.roomsCount && prefillLead.roomsCount > 0) {
+          setRoomingConfig((prev: any) => ({
+            ...prev,
+            roomsCount: Number(prefillLead.roomsCount)
+          }));
+        }
+        if (prefillLead.mealPlan) {
+          setMealPlanPreference(prefillLead.mealPlan);
+        }
+        const requirementLines = [
+          prefillLead.travelRequirements,
+          prefillLead.hotelPreferences ? `Hotel: ${prefillLead.hotelPreferences}` : '',
+          prefillLead.transportPreferences ? `Transport: ${prefillLead.transportPreferences}` : '',
+          prefillLead.activityPreferences ? `Activities: ${prefillLead.activityPreferences}` : '',
+          prefillLead.visaRequirements ? `Visa: ${prefillLead.visaRequirements}` : '',
+          prefillLead.specialRequests ? `Special Requests: ${prefillLead.specialRequests}` : ''
+        ].filter((line): line is string => typeof line === 'string' && line.trim().length > 0);
+        if (requirementLines.length > 0) {
+          setAgentNotes(requirementLines.join('\n'));
+        }
+        if (!prefillAgent && (prefillLead.responsibleAgentId || prefillLead.assignedAgentId)) {
+          setQuoteAgentId(prefillLead.responsibleAgentId || prefillLead.assignedAgentId);
+          setQuoteAgentAgency(
+            prefillLead.responsibleAgentAgencySnapshot ||
+              prefillLead.assignedAgentAgencySnapshot ||
+              prefillLead.agencyName ||
+              ''
+          );
         }
         if (prefillLead.destinationName) {
           const pLeadDestLower = prefillLead.destinationName.toLowerCase();
@@ -4593,6 +4631,13 @@ const UnifiedB2BQuotationBuilderBase: React.FC<UnifiedB2BQuotationBuilderProps> 
       validUntil: existingSaved?.validUntil || new Date(Date.now() + 14 * 86400000).toISOString(),
       leadId: selectedLeadId || '',
       linkedLeadId: selectedLeadId || undefined,
+      leadNumber:
+        (prefillLead && (prefillLead.id === selectedLeadId || prefillLead.leadNumber === selectedLeadId)
+          ? prefillLead.leadNumber
+          : crmLeads.find((l) => l.id === selectedLeadId || l.leadNumber === selectedLeadId)?.leadNumber) ||
+        existingSaved?.leadNumber ||
+        undefined,
+      createdByUid: existingSaved?.createdByUid || user?.id || undefined,
       routeHubs,
       itineraryDays: canonicalItineraryDays,
       dayThemes,
@@ -4921,6 +4966,9 @@ const UnifiedB2BQuotationBuilderBase: React.FC<UnifiedB2BQuotationBuilderProps> 
         resultRef: persistedQuote.snapshotHash || persistedQuote.id
       });
       onQuoteSaved?.(persistedQuote);
+      if (persistedQuote.leadId || selectedLeadId) {
+        linkQuotationToLeadBackend(persistedQuote.leadId || selectedLeadId, persistedQuote.id, user).catch(() => {});
+      }
 
       showBuilderToast(
         `✓ Saved quotation version v${saveRes.versionNumber} (${persistedQuote.snapshotHash || ''})`,
@@ -6802,6 +6850,40 @@ const UnifiedB2BQuotationBuilderBase: React.FC<UnifiedB2BQuotationBuilderProps> 
         /* VIEW: PRIMARY ITINERARY BUILDER & DAY-WISE WORKSPACE (GUIDED WORKSPACE) */
         /* ========================================================================= */
         <main className="w-full max-w-[1920px] mx-auto min-w-0 px-4 sm:px-6 py-6 pb-36">
+          {(selectedLeadId || prefillLead) && (() => {
+            const linkedLeadObj =
+              (prefillLead && (!selectedLeadId || prefillLead.id === selectedLeadId || prefillLead.leadNumber === selectedLeadId)
+                ? prefillLead
+                : crmLeads.find((l) => l.id === selectedLeadId || l.leadNumber === selectedLeadId)) || prefillLead;
+            if (!linkedLeadObj) return null;
+            return (
+              <div
+                id="builder-linked-lead-banner"
+                className="mb-4 px-4 py-3 rounded-xl bg-teal-50/70 border border-[#00C6A6]/40 flex flex-wrap items-center justify-between gap-3 text-xs"
+              >
+                <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-slate-700">
+                  <span className="font-mono font-bold text-[#007a66] bg-white px-2 py-0.5 rounded-md border border-[#00C6A6]/30">
+                    Linked Lead: {linkedLeadObj.leadNumber || linkedLeadObj.id}
+                  </span>
+                  <span className="font-semibold text-slate-900">
+                    {linkedLeadObj.contactName || linkedLeadObj.clientName || clientName}
+                  </span>
+                  {(linkedLeadObj.agencyName || clientCompany) && (
+                    <span className="text-slate-600">· {linkedLeadObj.agencyName || clientCompany}</span>
+                  )}
+                  {linkedLeadObj.destinationName && (
+                    <span className="text-slate-600">· {linkedLeadObj.destinationName}</span>
+                  )}
+                  {linkedLeadObj.assignedTeamMemberNameSnapshot && (
+                    <span className="text-slate-500">· Account Manager: {linkedLeadObj.assignedTeamMemberNameSnapshot}</span>
+                  )}
+                </div>
+                <span className="text-[11px] font-semibold text-[#007a66]">
+                  Lead ID is permanently attached when saved
+                </span>
+              </div>
+            );
+          })()}
           <StepByStepQuotationWorkspace
               activeStepId={activeStepId}
               setActiveStepId={setActiveStepId}

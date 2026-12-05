@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { 
   TravelLead, 
+  ApprovedLeadStatusId,
   LeadStatus, 
   LeadPriority, 
   LeadNote,
@@ -13,7 +14,16 @@ import {
   QuoteVersionRecord
 } from '../../types';
 import { AppDatabase } from '../../services/db';
-import { getLeadStatusLabel, normalizeLeadStatus, LEAD_STATUS_OPTIONS, replaceLegacyQualifiedStatusText } from '../../services/crmOperationsEngine';
+import {
+  getLeadStatusBadgeClasses,
+  getLeadStatusConfig,
+  getLeadStatusLabel,
+  LEAD_STATUS_OPTIONS,
+  normalizeLeadStatus,
+  replaceLegacyQualifiedStatusText,
+  resolveAuthoritativeLeadStatus
+} from '../../services/crmOperationsEngine';
+import { transitionLeadViaBackend } from '../../services/leadManagementService';
 import { useAuth } from '../../context/AuthContext';
 import { useDisplayCurrency } from '../../context/DisplayCurrencyContext';
 import { canUserViewInternalCostBreakdown } from '../../services/permissionEngine';
@@ -72,6 +82,7 @@ import { CheckSquare } from 'lucide-react';
 
 interface LeadDetailDrawerProps {
   lead: TravelLead | null;
+  initialTab?: 'overview' | 'quotes';
   onClose: () => void;
   onUpdateLead: (updatedLead: TravelLead) => void;
   onNavigateToTasks?: () => void;
@@ -79,17 +90,20 @@ interface LeadDetailDrawerProps {
   onOpenQuote?: (quoteId: string, options?: { version?: number; mode?: 'inspect' | 'edit' | 'readonly' | 'restore'; leadId?: string }) => void;
   onOpenEdit?: (lead: TravelLead) => void;
   onCreateQuoteForLead?: (lead: TravelLead) => void;
+  onViewQuoteInLedger?: (quoteId: string) => void;
 }
 
 export const LeadDetailDrawer: React.FC<LeadDetailDrawerProps> = ({
   lead,
+  initialTab = 'overview',
   onClose,
   onUpdateLead,
   onNavigateToTasks,
   onOpenBooking,
   onOpenQuote,
   onOpenEdit,
-  onCreateQuoteForLead
+  onCreateQuoteForLead,
+  onViewQuoteInLedger
 }) => {
   const { user } = useAuth();
   const { displayCurrency, fxVersion, convertForDisplay, formatDisplayCurrency } = useDisplayCurrency();
@@ -97,11 +111,18 @@ export const LeadDetailDrawer: React.FC<LeadDetailDrawerProps> = ({
 
   const [activeTab, setActiveTab] = useState<
     'overview' | 'requirements' | 'products' | 'quotes' | 'bookings' | 'vouchers' | 'financials' | 'timeline' | 'followups' | 'notes' | 'documents'
-  >('overview');
+  >(initialTab);
+
+  React.useEffect(() => {
+    if (initialTab) {
+      setActiveTab(initialTab);
+    }
+  }, [initialTab, lead?.id]);
 
   const [previewVoucher, setPreviewVoucher] = useState<BookingVoucher | null>(null);
   const [previewInvoice, setPreviewInvoice] = useState<BookingInvoice | null>(null);
   const [isConverting, setIsConverting] = useState(false);
+  const [isUpdatingStatus, setIsUpdatingStatus] = useState(false);
   const [actionSuccessMessage, setActionSuccessMessage] = useState<string | null>(null);
   const [actionErrorMessage, setActionErrorMessage] = useState<string | null>(null);
 
@@ -291,9 +312,33 @@ export const LeadDetailDrawer: React.FC<LeadDetailDrawerProps> = ({
     }
   };
 
-  const handleStatusChange = (newStatus: LeadStatus) => {
-    const updated = db.updateLeadStatus(lead.id, newStatus, user);
-    if (updated) onUpdateLead(updated);
+  const handleStatusChange = async (newStatus: ApprovedLeadStatusId) => {
+    if (!newStatus || isUpdatingStatus) return;
+    setActionErrorMessage(null);
+    setActionSuccessMessage(null);
+    setIsUpdatingStatus(true);
+    try {
+      const res = await transitionLeadViaBackend(
+        lead.id,
+        {
+          status: newStatus,
+          stageId: newStatus,
+          source: 'LEAD_DETAILS',
+          expectedUpdatedAt: lead.updatedAt
+        },
+        user
+      );
+      if (!res.ok || !res.lead) {
+        setActionErrorMessage(res.error || 'Unable to update lead status. Current status preserved.');
+        return;
+      }
+      onUpdateLead(res.lead);
+      setActionSuccessMessage(`Lead status updated to "${getLeadStatusLabel(newStatus)}".`);
+    } catch (err: any) {
+      setActionErrorMessage(err?.message || 'Unable to update lead status.');
+    } finally {
+      setIsUpdatingStatus(false);
+    }
   };
 
   const handlePriorityChange = (newPriority: LeadPriority) => {
@@ -377,19 +422,8 @@ export const LeadDetailDrawer: React.FC<LeadDetailDrawerProps> = ({
     }
   };
 
-  const getStatusBadge = (status: LeadStatus) => {
-    switch (normalizeLeadStatus(status)) {
-      case 'NEW': return 'bg-blue-100 text-blue-800 border-blue-300';
-      case 'PROPOSAL_SAVED': return 'bg-purple-100 text-purple-800 border-purple-300';
-      case 'QUOTE_DOWNLOADED': return 'bg-amber-100 text-amber-800 border-amber-300';
-      case 'BOOKING_SUBMITTED': return 'bg-emerald-100 text-emerald-900 border-emerald-300 font-bold';
-      case 'QUALIFIED': return 'bg-indigo-100 text-indigo-800 border-indigo-300';
-      case 'QUOTED': return 'bg-yellow-100 text-yellow-800 border-yellow-300';
-      case 'WON': return 'bg-teal-100 text-teal-800 border-teal-300 font-bold';
-      case 'LOST': return 'bg-slate-100 text-slate-600 border-slate-300';
-      default: return 'bg-slate-100 text-slate-700 border-slate-200';
-    }
-  };
+  const resolvedLeadStatus = resolveAuthoritativeLeadStatus(lead);
+  const statusConfig = resolvedLeadStatus.status ? getLeadStatusConfig(resolvedLeadStatus.status) : null;
 
   return (
     <div id={`lead-workspace-${lead.id}`} className="w-full min-w-0 bg-[#F8FAFA] space-y-6 pb-12 animate-in fade-in duration-200">
@@ -434,11 +468,13 @@ export const LeadDetailDrawer: React.FC<LeadDetailDrawerProps> = ({
           )}
           {onCreateQuoteForLead && (
             <button
+              id="lead-detail-create-quote-btn"
               type="button"
               onClick={() => onCreateQuoteForLead(lead)}
-              className="px-3.5 py-1.5 rounded-xl bg-[#008f77] hover:bg-[#00705d] text-white text-xs font-bold transition-colors cursor-pointer flex items-center shadow-2xs"
+              className="px-4 py-2 rounded-xl bg-[#00C6A6] hover:bg-[#00b094] text-slate-950 text-xs font-bold transition-colors cursor-pointer inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
             >
-              <span>Create Quotation</span>
+              <Plus className="w-3.5 h-3.5" />
+              <span>Create Quote</span>
             </button>
           )}
         </div>
@@ -450,11 +486,37 @@ export const LeadDetailDrawer: React.FC<LeadDetailDrawerProps> = ({
           <div>
             <div className="flex flex-wrap items-center gap-2.5 mb-1.5">
               <h1 className="text-2xl font-black text-slate-900 tracking-tight">{lead.contactName}</h1>
-              <span className={`text-xs font-extrabold px-3 py-1 rounded-full border ${getStatusBadge(lead.status)}`}>
-                {getLeadStatusLabel(lead.status)}
+              <span
+                id="lead-detail-status-badge"
+                className={`inline-flex items-center gap-1.5 text-xs font-extrabold px-3 py-1 rounded-full border ${
+                  resolvedLeadStatus.isAmbiguous
+                    ? 'bg-amber-50 text-amber-800 border-amber-300'
+                    : getLeadStatusBadgeClasses(resolvedLeadStatus.status)
+                }`}
+              >
+                {statusConfig && (
+                  <span
+                    className="w-2 h-2 rounded-full shrink-0"
+                    style={{ backgroundColor: statusConfig.color }}
+                  />
+                )}
+                <span>
+                  {resolvedLeadStatus.isAmbiguous
+                    ? `Review Required (${resolvedLeadStatus.rawValue})`
+                    : resolvedLeadStatus.label}
+                </span>
               </span>
               {getPriorityBadge(lead.priority)}
             </div>
+
+            {resolvedLeadStatus.isAmbiguous && (
+              <div className="mb-2 rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900 flex items-center gap-2">
+                <AlertTriangle className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+                <span>
+                  Legacy status <strong>"{resolvedLeadStatus.rawValue}"</strong> could not be mapped automatically. Select one of the eight approved Lead Statuses to resolve.
+                </span>
+              </div>
+            )}
 
             <div className="flex flex-wrap items-center gap-4 text-xs text-slate-500">
               {lead.agencyName && (
@@ -485,13 +547,22 @@ export const LeadDetailDrawer: React.FC<LeadDetailDrawerProps> = ({
           {/* Quick Header Selectors */}
           <div className="flex flex-wrap items-center gap-3">
             <div className="flex flex-col">
-              <span className="text-[10px] text-slate-400 uppercase font-bold mb-0.5">Stage / Status</span>
+              <span className="text-[10px] text-slate-400 uppercase font-bold mb-0.5">Lead Status</span>
               <select
                 id="lead-status-quick-select"
-                value={normalizeLeadStatus(lead.status)}
-                onChange={e => handleStatusChange(e.target.value as LeadStatus)}
-                className="bg-slate-50 text-slate-900 text-xs font-bold px-3 py-1.5 rounded-xl border border-slate-200 focus:outline-none focus:border-[#008f77]"
+                disabled={isUpdatingStatus}
+                value={resolvedLeadStatus.status || ''}
+                onChange={e => {
+                  if (!e.target.value) return;
+                  handleStatusChange(e.target.value as ApprovedLeadStatusId);
+                }}
+                className="bg-slate-50 text-slate-900 text-xs font-bold px-3 py-1.5 rounded-xl border border-slate-200 focus:outline-none focus:border-[#008f77] disabled:opacity-60"
               >
+                {resolvedLeadStatus.isAmbiguous && (
+                  <option value="" disabled>
+                    Unmapped: {resolvedLeadStatus.rawValue}
+                  </option>
+                )}
                 {LEAD_STATUS_OPTIONS.map(opt => (
                   <option key={opt.value} value={opt.value}>
                     {opt.label}
@@ -1103,6 +1174,18 @@ export const LeadDetailDrawer: React.FC<LeadDetailDrawerProps> = ({
                       <p className="text-slate-600 mt-0.5">{lead.activityPreferences}</p>
                     </div>
                   )}
+                  {lead.visaRequirements && (
+                    <div>
+                      <span className="font-bold text-slate-700 block">Visa & Documentation Requirements:</span>
+                      <p className="text-slate-600 mt-0.5">{lead.visaRequirements}</p>
+                    </div>
+                  )}
+                  {lead.specialRequests && (
+                    <div>
+                      <span className="font-bold text-slate-700 block">Special Requests:</span>
+                      <p className="text-slate-600 mt-0.5">{lead.specialRequests}</p>
+                    </div>
+                  )}
                 </div>
               </div>
             </div>
@@ -1194,7 +1277,10 @@ export const LeadDetailDrawer: React.FC<LeadDetailDrawerProps> = ({
               groupedQuoteVersions={groupedQuoteVersions}
               currentUser={user}
               onOpenQuote={onOpenQuote}
+              onCreateQuoteForLead={onCreateQuoteForLead}
+              onViewQuoteInLedger={onViewQuoteInLedger}
               onConvertToBooking={handleConvertToBooking}
+              onNavigateToBookingsTab={() => setActiveTab('bookings')}
               isConverting={isConverting}
             />
           )}
@@ -1237,6 +1323,74 @@ export const LeadDetailDrawer: React.FC<LeadDetailDrawerProps> = ({
           {/* TAB: ACTIVITY TIMELINE */}
           {activeTab === 'timeline' && (
             <div className="space-y-6">
+              {/* Chronological Lead Status History */}
+              <div
+                id="lead-status-history-card"
+                className="bg-white p-5 rounded-2xl border border-slate-200 shadow-xs"
+              >
+                <h3 className="text-sm font-bold text-slate-900 uppercase tracking-wider mb-4 flex items-center justify-between">
+                  <span className="flex items-center gap-2">
+                    <Tag className="w-4 h-4 text-[#008f77]" />
+                    <span>Lead Status History</span>
+                  </span>
+                  <span className="text-[10px] font-bold text-slate-500 uppercase tabular-nums">
+                    {lead.statusHistory?.length || 0} Changes
+                  </span>
+                </h3>
+
+                {(!lead.statusHistory || lead.statusHistory.length === 0) ? (
+                  <div className="text-center py-4 text-slate-400 text-xs">
+                    No status transitions recorded yet. Current status: <strong className="text-slate-700">{resolvedLeadStatus.label}</strong>.
+                  </div>
+                ) : (
+                  <div className="space-y-2.5">
+                    {[...lead.statusHistory]
+                      .sort((a, b) => (Date.parse(b.timestamp || '') || 0) - (Date.parse(a.timestamp || '') || 0))
+                      .map((entry, hIdx) => {
+                        const sourceLabel = String(entry.source || 'SYSTEM').replace(/_/g, ' ');
+                        return (
+                          <div
+                            key={entry.id || hIdx}
+                            className="p-3.5 rounded-xl border border-slate-200 bg-slate-50/70 text-xs space-y-2"
+                          >
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <div className="flex flex-wrap items-center gap-2">
+                                <span
+                                  className={`inline-flex items-center px-2 py-0.5 rounded-md border text-[11px] font-semibold ${getLeadStatusBadgeClasses(entry.previousStatus)}`}
+                                >
+                                  {entry.previousStatusLabel || getLeadStatusLabel(entry.previousStatus)}
+                                </span>
+                                <span className="text-slate-400 font-bold">→</span>
+                                <span
+                                  className={`inline-flex items-center px-2 py-0.5 rounded-md border text-[11px] font-semibold ${getLeadStatusBadgeClasses(entry.newStatus)}`}
+                                >
+                                  {entry.newStatusLabel || getLeadStatusLabel(entry.newStatus)}
+                                </span>
+                                <span className="px-2 py-0.5 rounded bg-white border border-slate-200 text-[10px] font-semibold text-slate-600 uppercase">
+                                  {sourceLabel}
+                                </span>
+                              </div>
+                              <span className="text-[10px] font-mono text-slate-400">
+                                {new Date(entry.timestamp).toLocaleString()}
+                              </span>
+                            </div>
+                            {entry.note && (
+                              <p className="text-[11px] text-slate-600 italic">"{entry.note}"</p>
+                            )}
+                            <div className="text-[10px] text-slate-400 pt-1 border-t border-slate-200/60 flex items-center justify-between">
+                              <span>
+                                Changed by: <strong className="text-slate-700">{entry.changedByName}</strong>
+                                {entry.changedByRole ? ` (${entry.changedByRole})` : ''}
+                              </span>
+                              <span className="font-mono text-[9px] text-slate-400">UID: {entry.changedByUid}</span>
+                            </div>
+                          </div>
+                        );
+                      })}
+                  </div>
+                )}
+              </div>
+
               {/* Chronological Dual-Ownership & Assignment Audit Trail */}
               <div className="bg-white p-5 rounded-2xl border border-slate-200 shadow-xs">
                 <h3 className="text-sm font-bold text-slate-900 uppercase tracking-wider mb-4 flex items-center justify-between">

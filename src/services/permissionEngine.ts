@@ -1861,3 +1861,210 @@ export function canUserManageAgentCarts(user: User | null | undefined): boolean 
 
   return false;
 }
+
+// =========================================================================
+// LEAD MANAGEMENT RBAC, ACCOUNT MANAGER SCOPING & SAVED VIEWS PERMISSIONS
+// =========================================================================
+
+export interface LeadAccessEvaluationContext {
+  assignedAgentIds?: Set<string>;
+  assignedAgentIdsForTeamMember?: Set<string>;
+}
+
+/**
+ * Determines whether an internal Team Member is scoped strictly to their assigned leads
+ * and leads belonging to their user-level assigned B2B Agents (Account Manager relationships).
+ * Super Admins and Admins retain full Lead Management scope.
+ */
+export function isTeamMemberScopedToAssignedLeads(user: User | null | undefined): boolean {
+  if (!user) return true;
+  if (isMasterAdmin(user) || user.role === 'SUPER_ADMIN' || user.role === 'ADMIN') {
+    return false;
+  }
+  if (user.role === 'TEAM_MEMBER' || user.role === 'DMC_STAFF') {
+    const perms = user.permissions as Record<string, any> | undefined;
+    if (perms?.leadManagementScope === 'ALL' || perms?.canViewAllLeads === true) {
+      return false;
+    }
+    return true;
+  }
+  return true;
+}
+
+/**
+ * Authoritative lead visibility check respecting Super Admin, Admin, Team Member,
+ * and user-level Account Manager relationships (never agency-level fallback).
+ */
+export function canUserAccessLeadRecord(
+  user: User | null | undefined,
+  lead: {
+    id?: string;
+    assignedTeamMemberId?: string;
+    assignedTeamMemberEmailSnapshot?: string;
+    assignedStaffId?: string;
+    assignedStaffEmail?: string;
+    accountManagerId?: string;
+    salesOwnerId?: string;
+    operationsOwnerId?: string;
+    responsibleAgentId?: string;
+    assignedAgentId?: string;
+    submittingAgentId?: string;
+    b2bAgentId?: string;
+    userId?: string;
+    email?: string;
+    createdByUserId?: string;
+  } | null | undefined,
+  context?: LeadAccessEvaluationContext
+): boolean {
+  if (!user || !lead) return false;
+  if ((user.approvalStatus || 'APPROVED') !== 'APPROVED') return false;
+
+  if (isMasterAdmin(user) || user.role === 'SUPER_ADMIN' || user.role === 'ADMIN') {
+    if (user.role === 'ADMIN' && user.permissions?.cmsOperations?.leadManagement === false) {
+      return false;
+    }
+    return true;
+  }
+
+  const normalizedEmail = String(user.email || '').trim().toLowerCase();
+  const userIds = new Set(
+    [user.id, (user as any).uid]
+      .map(v => String(v || '').trim())
+      .filter(Boolean)
+  );
+
+  if (user.role === 'TEAM_MEMBER' || user.role === 'DMC_STAFF') {
+    if (user.permissions?.cmsOperations?.enabled === false) return false;
+    if (user.permissions?.cmsOperations?.leadManagement === false) return false;
+    if (!isTeamMemberScopedToAssignedLeads(user)) {
+      return true;
+    }
+
+    const leadInternalIds = [
+      lead.assignedTeamMemberId,
+      lead.assignedStaffId,
+      lead.accountManagerId,
+      lead.salesOwnerId,
+      lead.operationsOwnerId,
+      lead.createdByUserId
+    ]
+      .map(v => String(v || '').trim())
+      .filter(Boolean);
+
+    if (leadInternalIds.some(id => userIds.has(id))) {
+      return true;
+    }
+
+    const leadInternalEmails = [
+      lead.assignedTeamMemberEmailSnapshot,
+      lead.assignedStaffEmail
+    ]
+      .map(v => String(v || '').trim().toLowerCase())
+      .filter(Boolean);
+
+    if (normalizedEmail && leadInternalEmails.includes(normalizedEmail)) {
+      return true;
+    }
+
+    const agentUidCandidates = [
+      lead.responsibleAgentId,
+      lead.assignedAgentId,
+      lead.submittingAgentId,
+      lead.b2bAgentId,
+      lead.userId
+    ]
+      .map(v => String(v || '').trim())
+      .filter(Boolean);
+
+    const managedAgentSet = context?.assignedAgentIds || context?.assignedAgentIdsForTeamMember;
+    if (
+      managedAgentSet &&
+      agentUidCandidates.some(agentId => managedAgentSet.has(agentId))
+    ) {
+      return true;
+    }
+
+    return false;
+  }
+
+  if (user.role === 'B2B_AGENT' || (user.role as string) === 'AGENT' || (user.role as string) === 'AGENCY_OWNER') {
+    const agentLinks = [
+      lead.responsibleAgentId,
+      lead.assignedAgentId,
+      lead.submittingAgentId,
+      lead.b2bAgentId,
+      lead.userId
+    ]
+      .map(v => String(v || '').trim())
+      .filter(Boolean);
+    return agentLinks.some(id => userIds.has(id));
+  }
+
+  return (
+    Boolean(lead.userId && userIds.has(String(lead.userId).trim())) ||
+    Boolean(normalizedEmail && String(lead.email || '').trim().toLowerCase() === normalizedEmail)
+  );
+}
+
+/**
+ * Checks whether the current user can transition a lead's status / Kanban stage.
+ */
+export function canUserTransitionLeadStatus(
+  user: User | null | undefined,
+  lead?: Parameters<typeof canUserAccessLeadRecord>[1],
+  targetStatusOrStage?: string,
+  context?: LeadAccessEvaluationContext
+): { allowed: boolean; reason?: string } {
+  if (!user) return { allowed: false, reason: 'Authentication required.' };
+  if ((user.approvalStatus || 'APPROVED') !== 'APPROVED') {
+    return { allowed: false, reason: 'Account is not approved.' };
+  }
+  if (isExternalUser(user)) {
+    return { allowed: false, reason: 'External accounts cannot transition CRM pipeline stages.' };
+  }
+  if (isMasterAdmin(user) || user.role === 'SUPER_ADMIN' || user.role === 'ADMIN') {
+    return { allowed: true };
+  }
+  if (user.role === 'TEAM_MEMBER' || user.role === 'DMC_STAFF') {
+    if (user.permissions?.cmsOperations?.enabled === false || user.permissions?.cmsOperations?.leadManagement === false) {
+      return { allowed: false, reason: 'Lead Management access is disabled for your role.' };
+    }
+    if (lead && !canUserAccessLeadRecord(user, lead, context)) {
+      return { allowed: false, reason: 'You can only update leads assigned to you or your managed B2B agents.' };
+    }
+    const targetUpper = String(targetStatusOrStage || '').trim().toUpperCase();
+    if (targetUpper === 'ARCHIVED' && (user.permissions as any)?.canArchiveLeads !== true) {
+      return { allowed: false, reason: 'Only Admins can archive leads.' };
+    }
+    return { allowed: true };
+  }
+  return { allowed: false, reason: 'Insufficient permissions to transition lead status.' };
+}
+
+/**
+ * Checks whether the user can create, edit, or delete Admin-managed shared saved views.
+ */
+export function canUserManageSharedLeadViews(user: User | null | undefined): boolean {
+  if (!user) return false;
+  if ((user.approvalStatus || 'APPROVED') !== 'APPROVED') return false;
+  return isMasterAdmin(user) || user.role === 'SUPER_ADMIN' || user.role === 'ADMIN';
+}
+
+/**
+ * Checks whether the user can create a quotation from Lead Management.
+ */
+export function canUserCreateQuoteFromLead(user: User | null | undefined): { allowed: boolean; reason?: string } {
+  if (!user) return { allowed: false, reason: 'Please sign in to create a quotation.' };
+  if ((user.approvalStatus || 'APPROVED') !== 'APPROVED') {
+    return { allowed: false, reason: 'Your account must be approved before creating quotations.' };
+  }
+  if (isMasterAdmin(user) || user.role === 'SUPER_ADMIN' || user.role === 'ADMIN') {
+    return { allowed: true };
+  }
+  const qbAccess = canUserAccessQuoteBuilder(user, 'B2B');
+  if (!qbAccess.allowed) {
+    return { allowed: false, reason: qbAccess.reason || 'Your account is not authorised to access the B2B Quote Builder.' };
+  }
+  return { allowed: true };
+}
+

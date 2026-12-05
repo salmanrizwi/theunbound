@@ -1909,6 +1909,27 @@
         "idempotencyKey": { "type": "string", "required": false, "maxLength": 256 },
         "isInternalOnly": { "type": "boolean", "required": true }
       }
+    },
+    "LeadSavedView": {
+      "collection": "lead_saved_views",
+      "description": "Personal and Admin-managed shared saved views for Lead Management CRM workspace (filters, sorting, preferred view mode, and visible columns).",
+      "fields": {
+        "id": { "type": "string", "required": true, "maxLength": 128 },
+        "name": { "type": "string", "required": true, "maxLength": 80 },
+        "description": { "type": "string", "required": false, "maxLength": 240 },
+        "visibility": { "type": "string", "required": true, "enum": ["PERSONAL", "SHARED"] },
+        "ownerUid": { "type": "string", "required": true, "maxLength": 128 },
+        "ownerName": { "type": "string", "required": false, "maxLength": 160 },
+        "ownerEmail": { "type": "string", "required": false, "maxLength": 160 },
+        "viewMode": { "type": "string", "required": true, "enum": ["list", "kanban", "cards"] },
+        "filters": { "type": "object", "required": true },
+        "sortBy": { "type": "string", "required": false, "maxLength": 64 },
+        "sortDir": { "type": "string", "required": false, "enum": ["asc", "desc"] },
+        "visibleColumns": { "type": "array", "required": false },
+        "isDefault": { "type": "boolean", "required": false },
+        "createdAt": { "type": "string", "required": true, "maxLength": 64 },
+        "updatedAt": { "type": "string", "required": true, "maxLength": 64 }
+      }
     }
   }
 }

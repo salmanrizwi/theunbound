@@ -26,6 +26,7 @@ import {
   roundCurrency,
   sortItemsByQuotationSequence
 } from './supplierAllocationEngine';
+import { resolveStrictProductCategory } from './productCategorySyncService';
 
 // ============================================================================
 // AUTHORITATIVE BOOKING OPERATIONS SYNCHRONISATION & VALIDATION ENGINE
@@ -86,6 +87,8 @@ export interface HydratedBookingServiceItem extends BookingItem {
   resolvedProductCategoryEnum?: string;
   categoryDriftDetected?: boolean;
   liveProductCategory?: string;
+  categoryReviewRequired?: boolean;
+  categoryReviewReason?: string;
   resolvedQuotationSequence?: number;
   resolvedNetPrice: number;
   resolvedNetCurrency: CurrencyCode;
@@ -583,8 +586,12 @@ export function hydrateBookingServiceItem(
     }
   }
 
-  // Authoritative Category Identity & Financials (respecting locked confirmed-booking snapshots)
+  // Authoritative Category Identity & Financials (strict Product Management single source of truth; respects locked confirmed-booking snapshots)
   const resolvedCat = resolveAuthoritativeCategory(item, productRecord, hotelRecord, {
+    bookingStatus: booking?.status,
+    respectConfirmedSnapshot: true
+  });
+  const strictCat = resolveStrictProductCategory(item, productRecord, hotelRecord, {
     bookingStatus: booking?.status,
     respectConfirmedSnapshot: true
   });
@@ -1037,11 +1044,13 @@ export function hydrateBookingServiceItem(
     resolvedTicketTierName,
     resolvedTicketTierDescription,
     resolvedSelectedOptionsSummary,
-    resolvedCategoryId: resolvedCat.categoryId,
-    resolvedCategoryLabel: resolvedCat.categoryLabel,
-    resolvedProductCategoryEnum: resolvedCat.productCategoryEnum,
-    categoryDriftDetected: resolvedCat.categoryDriftDetected,
-    liveProductCategory: resolvedCat.liveProductCategory,
+    resolvedCategoryId: strictCat.canonicalCategoryId || resolvedCat.categoryId,
+    resolvedCategoryLabel: strictCat.productCategoryLabel,
+    resolvedProductCategoryEnum: strictCat.productCategoryId || resolvedCat.productCategoryEnum,
+    categoryDriftDetected: strictCat.categoryDriftDetected || resolvedCat.categoryDriftDetected,
+    liveProductCategory: strictCat.liveProductCategory || resolvedCat.liveProductCategory,
+    categoryReviewRequired: strictCat.categoryReviewRequired,
+    categoryReviewReason: strictCat.categoryReviewReason,
     resolvedQuotationSequence:
       typeof item.quotationSequence === 'number' && Number.isFinite(item.quotationSequence) && item.quotationSequence >= 1
         ? item.quotationSequence
@@ -2964,11 +2973,11 @@ export function buildBookingItemFromQuoteItem(params: {
     hub: cityHub,
     cityHub,
     city: cityHub || 'City',
-    category: resolvedCat.categoryLabel || resolvedCat.sourceCategoryLabel || item.product?.category || item.product?.productType || 'Activity',
+    category: masterProduct?.category?.trim() || item.product?.category?.trim() || (resolvedCat.source !== 'SERVICE_ITEM_SNAPSHOT' ? resolvedCat.categoryLabel : (itemAny.sourceCategoryLabel || item.category || '')),
     categoryId: resolvedCat.categoryId,
     ...(resolvedCat.productCategoryEnum ? { productCategoryEnum: resolvedCat.productCategoryEnum } : {}),
-    sourceCategoryLabel: resolvedCat.sourceCategoryLabel,
-    categorySnapshotLocked: true,
+    sourceCategoryLabel: masterProduct?.category?.trim() || item.product?.category?.trim() || resolvedCat.sourceCategoryLabel || '',
+    categorySnapshotLocked: Boolean(masterProduct?.category?.trim() || item.product?.category?.trim() || resolvedCat.sourceCategoryLabel),
     ...(resolvedQuotationSequence !== undefined ? { quotationSequence: resolvedQuotationSequence } : {}),
     ...(quote.id ? { sourceQuoteId: quote.id, quotationId: quote.id } : {}),
     ...(resolvedQuotationVersionId ? { quotationVersionId: resolvedQuotationVersionId } : {}),

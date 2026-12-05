@@ -1,7 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { TravelLead, LeadStatus, LeadPriority, LeadSource } from '../../types';
 import { AppDatabase } from '../../services/db';
-import { LEAD_STATUS_OPTIONS, normalizeLeadStatus } from '../../services/crmOperationsEngine';
+import { LEAD_STATUS_OPTIONS, getLeadStatusLabel, normalizeLeadStatus } from '../../services/crmOperationsEngine';
 import { useAuth } from '../../context/AuthContext';
 import { X, Save, User, Mail, Phone, Building, MapPin, Calendar, DollarSign, Plus, UserCheck, ShieldCheck, AlertTriangle } from 'lucide-react';
 
@@ -86,7 +86,10 @@ export const LeadEditModal: React.FC<LeadEditModalProps> = ({
       b2bAgentId: formData.responsibleAgentId || formData.b2bAgentId,
       source: formData.source || 'WEBSITE',
       campaignName: formData.campaignName,
-      status: normalizeLeadStatus(formData.status || 'NEW'),
+      status: normalizeLeadStatus(formData.status || 'NEW_LEAD'),
+      stageId: normalizeLeadStatus(formData.status || 'NEW_LEAD'),
+      stageName: getLeadStatusLabel(normalizeLeadStatus(formData.status || 'NEW_LEAD')),
+      statusHistory: formData.statusHistory || [],
       priority: formData.priority || 'NORMAL',
 
       // Commercial B2B Agent (authoritative)
@@ -255,10 +258,10 @@ export const LeadEditModal: React.FC<LeadEditModalProps> = ({
               </div>
 
               <div className="sm:col-span-2">
-                <label className="font-semibold text-slate-700 block mb-1">Stage / Status</label>
+                <label className="font-semibold text-slate-700 block mb-1">Lead Status</label>
                 <select
                   id="lead-edit-status-select"
-                  value={normalizeLeadStatus(formData.status || 'NEW')}
+                  value={normalizeLeadStatus(formData.status || 'NEW_LEAD')}
                   onChange={e => setFormData({ ...formData, status: e.target.value as LeadStatus })}
                   className="w-full px-3 py-2 rounded-xl border border-slate-200 bg-slate-50 font-semibold focus:bg-white focus:outline-none focus:border-[#00C6A6]"
                 >

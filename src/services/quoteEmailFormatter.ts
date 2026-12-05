@@ -1521,7 +1521,7 @@ export function renderSimpleSemanticQuotationEmailFromModel(
 }
 
 // ============================================================================
-// OPTION 2: COMPLETE FORMATTED QUOTATION (EXCEL-STYLE SPREADSHEET HTML)
+// OPTION 2: COMPLETE FORMATTED QUOTATION (SPREADSHEET TABLE HTML)
 // ============================================================================
 
 const EXCEL_FONT = 'Arial, Helvetica, sans-serif';
@@ -1530,28 +1530,230 @@ const EXCEL_HEADER_TEXT = '#FFFFFF';
 const EXCEL_BLUE_ROW = '#D9E2F3';
 const EXCEL_WHITE_ROW = '#FFFFFF';
 const EXCEL_BORDER = '#404040';
-const EXCEL_TEXT_PRIMARY = '#222222';
-const EXCEL_TEXT_SECONDARY = '#555555';
+const EXCEL_TEXT_PRIMARY = '#1E293B';
+const EXCEL_TEXT_SECONDARY = '#475569';
 const EXCEL_BRAND_TEAL = '#00C6A6';
 
+interface Option2Palette {
+  font: string;
+  brandAccent: string;
+  brandDarkText: string;
+  brandSoftBg: string;
+  headingText: string;
+  bodyText: string;
+  secondaryText: string;
+  mutedText: string;
+  surfaceWhite: string;
+  surfaceAlt: string;
+  surfaceHeader: string;
+  outerBg: string;
+  borderOuter: string;
+  borderInner: string;
+  calloutBg: string;
+  calloutBorder: string;
+  calloutAccent: string;
+  calloutHeading: string;
+  inclusionAccent: string;
+  exclusionAccent: string;
+}
+
+function resolveOption2Palette(model: QuotePresentationModel): Option2Palette {
+  const isWL = Boolean(model.isWhiteLabel);
+  const rawWlPrimary = model.brandPrimaryColor && !/#00c6a6/i.test(model.brandPrimaryColor)
+    ? model.brandPrimaryColor
+    : '#1E293B';
+  return {
+    font: EXCEL_FONT,
+    brandAccent: isWL ? rawWlPrimary : EXCEL_BRAND_TEAL,
+    brandDarkText: isWL ? rawWlPrimary : '#0F766E',
+    brandSoftBg: isWL ? '#F8FAFC' : '#F0FDFA',
+    headingText: '#0F172A',
+    bodyText: '#1E293B',
+    secondaryText: '#475569',
+    mutedText: '#64748B',
+    surfaceWhite: '#FFFFFF',
+    surfaceAlt: '#F8FAFC',
+    surfaceHeader: '#F1F5F9',
+    outerBg: '#F8FAFC',
+    borderOuter: '#CBD5E1',
+    borderInner: '#E2E8F0',
+    calloutBg: '#FFFBEB',
+    calloutBorder: '#FDE68A',
+    calloutAccent: '#D97706',
+    calloutHeading: '#92400E',
+    inclusionAccent: isWL ? rawWlPrimary : '#0F766E',
+    exclusionAccent: '#475569'
+  };
+}
+
+function normalizeComparableText(raw?: string | null): string {
+  if (!raw || typeof raw !== 'string') return '';
+  return convertHtmlToCleanPlainText(raw)
+    .toLowerCase()
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
 /**
- * Formats rich-text / HTML / Markdown into compact, email-client-safe HTML for spreadsheet table cells.
- * Zero literal HTML tags, preserves paragraphs, numbered lists, bullets, and bold headings.
+ * Extracts distinct Description and Overview content from a saved ServicePresentationItem
+ * strictly using committed snapshot / item fields (zero live fetching, zero fabrication).
+ * Prevents duplicate blocks when both fields contain identical text.
+ */
+function extractDistinctDescriptionAndOverview(s: ServicePresentationItem): {
+  description?: string;
+  overview?: string;
+} {
+  const raw: any = s.rawItem || {};
+  const snap: any = raw.contentSnapshot || {};
+  const prod: any = raw.product || {};
+
+  const candidateOverview = [
+    snap.overviewSpecifications,
+    snap.overview,
+    prod.overview
+  ].find((v) => typeof v === 'string' && v.trim().length > 0) as string | undefined;
+
+  const candidateDescription = [
+    snap.description,
+    prod.longDescription,
+    prod.description,
+    raw.description,
+    snap.shortDescription,
+    prod.shortDescription
+  ].find((v) => typeof v === 'string' && v.trim().length > 0) as string | undefined;
+
+  const primaryOverview = typeof s.overview === 'string' && s.overview.trim() ? s.overview.trim() : undefined;
+
+  if (candidateDescription && candidateOverview) {
+    const normDesc = normalizeComparableText(candidateDescription);
+    const normOver = normalizeComparableText(candidateOverview);
+    if (normDesc && normOver && normDesc !== normOver) {
+      if (normOver.includes(normDesc)) {
+        return { description: candidateOverview.trim() };
+      }
+      if (normDesc.includes(normOver)) {
+        return { description: candidateDescription.trim() };
+      }
+      return {
+        description: candidateDescription.trim(),
+        overview: candidateOverview.trim()
+      };
+    }
+    return { description: (candidateDescription.length >= candidateOverview.length ? candidateDescription : candidateOverview).trim() };
+  }
+
+  if (primaryOverview) {
+    if (candidateDescription) {
+      const normPrimary = normalizeComparableText(primaryOverview);
+      const normDesc = normalizeComparableText(candidateDescription);
+      if (normDesc && normPrimary && normDesc !== normPrimary && !normPrimary.includes(normDesc) && !normDesc.includes(normPrimary)) {
+        return { description: candidateDescription.trim(), overview: primaryOverview };
+      }
+    }
+    return { description: primaryOverview };
+  }
+
+  if (candidateDescription) return { description: candidateDescription.trim() };
+  if (candidateOverview) return { overview: candidateOverview.trim() };
+  return {};
+}
+
+/**
+ * Renders rich-text / HTML / Markdown into clean, email-client-safe HTML for Option 2 cells.
+ * Preserves paragraphs, headings, bold, italic, underline, strikethrough, ordered/unordered lists,
+ * nested bullets, blockquotes, and tables with comfortable readable typography.
  */
 function renderSpreadsheetRichText(
   content?: string | null,
-  options?: { fontSize?: string; color?: string; strongColor?: string }
+  options?: {
+    fontSize?: string;
+    lineHeight?: string;
+    color?: string;
+    strongColor?: string;
+    borderColor?: string;
+    linkColor?: string;
+    headerBgColor?: string;
+  }
 ): string {
   if (!content || typeof content !== 'string') return '';
-  const fontSize = options?.fontSize || '11px';
+  const trimmed = content.trim();
+  if (!trimmed) return '';
+  const fontSize = options?.fontSize || '13px';
+  const lineHeight = options?.lineHeight || '1.6';
   const color = options?.color || EXCEL_TEXT_PRIMARY;
-  const strongColor = options?.strongColor || EXCEL_TEXT_PRIMARY;
-  return renderRichTextForEmail(content, {
+  const strongColor = options?.strongColor || '#0F172A';
+  const borderColor = options?.borderColor || '#CBD5E1';
+  const linkColor = options?.linkColor || '#0F766E';
+  const headerBgColor = options?.headerBgColor || '#F1F5F9';
+
+  return renderCommercialTermsRichHtmlForEmail(trimmed, {
+    fontFamily: EXCEL_FONT,
     fontSize,
-    lineHeight: '1.42',
+    lineHeight,
     color,
-    darkHeadingColor: strongColor
+    headingColor: strongColor,
+    borderColor,
+    linkColor,
+    headerBgColor
   });
+}
+
+function renderOption2BulletListHtml(
+  items: string[],
+  palette: Option2Palette,
+  options?: { fontSize?: string; textColor?: string }
+): string {
+  const cleanItems = (items || []).filter((it) => typeof it === 'string' && it.trim().length > 0);
+  if (cleanItems.length === 0) return '';
+  const fontSize = options?.fontSize || '12.5px';
+  const textColor = options?.textColor || palette.bodyText;
+  return `<ul style="margin: 4px 0 0 0; padding-left: 20px; list-style-type: disc; color: ${textColor};">${cleanItems
+    .map(
+      (item) =>
+        `<li style="margin: 0 0 5px 0; font-family: ${palette.font}; font-size: ${fontSize}; line-height: 1.55; color: ${textColor};">${cleanInlineFormattedText(item)}</li>`
+    )
+    .join('')}</ul>`;
+}
+
+function renderOption2SpecialInstructionsBox(
+  heading: string,
+  content: string,
+  palette: Option2Palette
+): string {
+  if (!content || !content.trim()) return '';
+  const rendered = renderSpreadsheetRichText(content, {
+    fontSize: '12.5px',
+    lineHeight: '1.6',
+    color: palette.bodyText,
+    strongColor: palette.headingText,
+    borderColor: palette.calloutBorder,
+    linkColor: palette.brandDarkText,
+    headerBgColor: palette.surfaceHeader
+  });
+  if (!rendered) return '';
+  return `
+    <table role="presentation" width="100%" border="0" cellspacing="0" cellpadding="0" style="width: 100%; border-collapse: collapse; mso-table-lspace: 0pt; mso-table-rspace: 0pt; margin: 10px 0 2px 0; background-color: ${palette.calloutBg}; border: 1px solid ${palette.calloutBorder}; border-left: 3px solid ${palette.calloutAccent};">
+      <tr>
+        <td style="padding: 9px 12px; font-family: ${palette.font}; font-size: 12.5px; line-height: 1.6; color: ${palette.bodyText}; vertical-align: top;">
+          <div style="font-family: ${palette.font}; font-size: 11px; font-weight: bold; text-transform: uppercase; letter-spacing: 0.5px; color: ${palette.calloutHeading}; margin: 0 0 4px 0;">${cleanInlineFormattedText(heading)}</div>
+          <div>${rendered}</div>
+        </td>
+      </tr>
+    </table>
+  `;
+}
+
+function renderOption2SectionHeading(title: string, palette: Option2Palette, subtitle?: string): string {
+  return `
+    <table role="presentation" width="100%" border="0" cellspacing="0" cellpadding="0" style="width: 100%; border-collapse: collapse; mso-table-lspace: 0pt; mso-table-rspace: 0pt; margin: 22px 0 8px 0; page-break-after: avoid;">
+      <tr>
+        <td style="padding: 0 0 6px 10px; border-left: 4px solid ${palette.brandAccent}; border-bottom: 1px solid ${palette.borderInner}; vertical-align: bottom;">
+          <div style="font-family: ${palette.font}; font-size: 14px; font-weight: bold; color: ${palette.headingText}; letter-spacing: 0.3px; text-transform: uppercase; line-height: 1.3;">${title}</div>
+          ${subtitle ? `<div style="font-family: ${palette.font}; font-size: 11.5px; color: ${palette.secondaryText}; margin-top: 2px; line-height: 1.4;">${subtitle}</div>` : ''}
+        </td>
+      </tr>
+    </table>
+  `;
 }
 
 function classifyServiceTypeLabel(s: ServicePresentationItem): string {
@@ -1630,7 +1832,11 @@ function resolveServiceUnitText(s: ServicePresentationItem): string {
   return '1 Unit';
 }
 
-function buildOption2ServiceDetailsHtml(s: ServicePresentationItem, dateLabel: string): string {
+function buildOption2ServiceDetailsHtml(
+  s: ServicePresentationItem,
+  dateLabel: string,
+  palette: Option2Palette
+): string {
   const raw: any = s.rawItem || {};
   const prod: any = raw.product || {};
   const configSnap: any = raw.configuration_snapshot || raw.metadata?.configuration_payload || {};
@@ -1639,46 +1845,50 @@ function buildOption2ServiceDetailsHtml(s: ServicePresentationItem, dateLabel: s
 
   const parts: string[] = [];
   const lowerCat = (s.categoryLabel || s.category || '').toLowerCase();
-  const isTransfer = lowerCat.includes('transfer') || lowerCat.includes('transport') || lowerCat.includes('charter') || (s.listingName || '').toLowerCase().includes('charter');
+  const isTransfer =
+    lowerCat.includes('transfer') ||
+    lowerCat.includes('transport') ||
+    lowerCat.includes('charter') ||
+    (s.listingName || '').toLowerCase().includes('charter');
   const isCharter = lowerCat.includes('charter') || (s.listingName || '').toLowerCase().includes('charter');
 
-  // Primary bold listing title
+  // 1. Prominent Item Title (clear separation from description & specs below)
   parts.push(
-    `<div style="font-family: ${EXCEL_FONT}; font-size: 11.5px; font-weight: bold; color: ${EXCEL_TEXT_PRIMARY}; margin: 0 0 4px 0;">${cleanInlineFormattedText(s.listingName)}</div>`
+    `<div style="font-family: ${palette.font}; font-size: 14px; font-weight: bold; color: ${palette.headingText}; margin: 0 0 5px 0; line-height: 1.35;">${cleanInlineFormattedText(s.listingName)}</div>`
   );
 
-  // Meta badges line (plain text, zero rounded pill CSS)
+  // 2. Concise Operational Metadata Line (Category | Duration | Time | Date)
   const metaItems: string[] = [];
-  if (s.categoryLabel) metaItems.push(`<strong>Category:</strong> ${cleanInlineFormattedText(s.categoryLabel)}`);
-  if (s.duration) metaItems.push(`<strong>${isCharter ? 'Charter Duration' : 'Duration'}:</strong> ${cleanInlineFormattedText(s.duration)}`);
+  if (s.categoryLabel) metaItems.push(`<strong style="color: ${palette.headingText};">Category:</strong> ${cleanInlineFormattedText(s.categoryLabel)}`);
+  if (s.duration) metaItems.push(`<strong style="color: ${palette.headingText};">${isCharter ? 'Charter Duration' : 'Duration'}:</strong> ${cleanInlineFormattedText(s.duration)}`);
   const reportingTime = s.serviceTime || raw.metadata?.reportingTime || selOpts.reportingTime || prod.guideConfig?.reportingTime || prod.reportingTime;
-  if (reportingTime) metaItems.push(`<strong>Reporting / Time:</strong> ${cleanInlineFormattedText(String(reportingTime))}`);
-  if (dateLabel) metaItems.push(`<strong>Service Date:</strong> ${cleanInlineFormattedText(dateLabel)}`);
+  if (reportingTime) metaItems.push(`<strong style="color: ${palette.headingText};">Reporting / Time:</strong> ${cleanInlineFormattedText(String(reportingTime))}`);
+  if (dateLabel) metaItems.push(`<strong style="color: ${palette.headingText};">Service Date:</strong> ${cleanInlineFormattedText(dateLabel)}`);
   if (metaItems.length > 0) {
     parts.push(
-      `<div style="font-family: ${EXCEL_FONT}; font-size: 10.5px; color: ${EXCEL_TEXT_SECONDARY}; margin: 0 0 4px 0; line-height: 1.4;">${metaItems.join(' &nbsp;|&nbsp; ')}</div>`
+      `<div style="font-family: ${palette.font}; font-size: 12px; color: ${palette.secondaryText}; margin: 0 0 8px 0; line-height: 1.5;">${metaItems.join(' &nbsp;|&nbsp; ')}</div>`
     );
   }
 
-  // Rail details
+  // 3. Rail Journey Details (structured inset table)
   if (s.isRail && s.railDetails) {
     const rd = s.railDetails;
     const rawRail: any = raw.railJourneyDetails || {};
     const railLines: string[] = [
-      `<strong>Stations:</strong> ${cleanInlineFormattedText(rd.origin)} &rarr; ${cleanInlineFormattedText(rd.destination)}`,
-      `<strong>Train / Service:</strong> ${cleanInlineFormattedText(rd.serviceGroup)}${rawRail.trainNumber ? ` (#${cleanInlineFormattedText(String(rawRail.trainNumber))})` : ''}`,
-      `<strong>Class &amp; Seat:</strong> ${cleanInlineFormattedText(rd.carType)} (${cleanInlineFormattedText(rd.seatType)})${rd.seatPreference ? ` &bull; ${cleanInlineFormattedText(rd.seatPreference)}` : ''}`,
-      `<strong>Travel Date &amp; Pax:</strong> ${cleanInlineFormattedText(dateLabel)} &bull; ${cleanInlineFormattedText(s.paxText)}`
+      `<strong style="color: ${palette.headingText};">Stations:</strong> ${cleanInlineFormattedText(rd.origin)} &rarr; ${cleanInlineFormattedText(rd.destination)}`,
+      `<strong style="color: ${palette.headingText};">Train / Service:</strong> ${cleanInlineFormattedText(rd.serviceGroup)}${rawRail.trainNumber ? ` (#${cleanInlineFormattedText(String(rawRail.trainNumber))})` : ''}`,
+      `<strong style="color: ${palette.headingText};">Class &amp; Seat:</strong> ${cleanInlineFormattedText(rd.carType)} (${cleanInlineFormattedText(rd.seatType)})${rd.seatPreference ? ` &bull; ${cleanInlineFormattedText(rd.seatPreference)}` : ''}`,
+      `<strong style="color: ${palette.headingText};">Travel Date &amp; Pax:</strong> ${cleanInlineFormattedText(dateLabel)} &bull; ${cleanInlineFormattedText(s.paxText)}`
     ];
     if (rd.pnrReference) {
-      railLines.push(`<strong>PNR / Reference:</strong> ${cleanInlineFormattedText(rd.pnrReference)}`);
+      railLines.push(`<strong style="color: ${palette.headingText};">PNR / Reference:</strong> ${cleanInlineFormattedText(rd.pnrReference)}`);
     }
     parts.push(
-      `<div style="font-family: ${EXCEL_FONT}; font-size: 11px; color: ${EXCEL_TEXT_PRIMARY}; margin: 4px 0; padding: 4px 6px; border-left: 3px solid ${EXCEL_NAVY}; background-color: ${EXCEL_WHITE_ROW}; line-height: 1.45;">${railLines.join('<br/>')}</div>`
+      `<table role="presentation" width="100%" border="0" cellspacing="0" cellpadding="0" style="width: 100%; border-collapse: collapse; margin: 6px 0 10px 0; background-color: ${palette.surfaceAlt}; border: 1px solid ${palette.borderInner}; border-left: 3px solid ${palette.brandAccent};"><tr><td style="padding: 8px 11px; font-family: ${palette.font}; font-size: 12.5px; color: ${palette.bodyText}; line-height: 1.55;">${railLines.join('<br/>')}</td></tr></table>`
     );
   }
 
-  // Vehicle & Transfer / Charter capacity & route specifications
+  // 4. Vehicle, Transfer, Charter, Pickup / Drop-off & Meeting Point Specifications
   const vehicleModel =
     vehicleCalc.vehicleModel ||
     vehicleCalc.vehicleName ||
@@ -1720,44 +1930,44 @@ function buildOption2ServiceDetailsHtml(s: ServicePresentationItem, dateLabel: s
         ? cleanInlineFormattedText(String(vehicleModel))
         : ''
     ].filter(Boolean).join(' — ');
-    if (vText) transferLines.push(`<strong>Vehicle:</strong> ${vText}`);
+    if (vText) transferLines.push(`<strong style="color: ${palette.headingText};">Vehicle:</strong> ${vText}`);
   }
   if (paxCapacity || luggageCapacity) {
     const capBits: string[] = [];
     if (paxCapacity) capBits.push(`Up to ${cleanInlineFormattedText(String(paxCapacity))} Passengers`);
     if (luggageCapacity) capBits.push(`${cleanInlineFormattedText(String(luggageCapacity))} Standard Suitcases`);
-    transferLines.push(`<strong>Capacity:</strong> ${capBits.join(' &bull; ')}`);
+    transferLines.push(`<strong style="color: ${palette.headingText};">Capacity:</strong> ${capBits.join(' &bull; ')}`);
   }
 
   const pickupLoc = s.pickupPoint || selOpts.pickupLocation || prod.pickupPoint || prod.pickupInformation;
   const dropoffLoc = s.dropoffPoint || selOpts.dropoffLocation || prod.dropoffPoint || prod.dropoffLocation;
   const meetingLoc = s.meetingPoint || raw.metadata?.reportingLocation || selOpts.reportingLocation;
-  if (pickupLoc) transferLines.push(`<strong>Pickup Location:</strong> ${cleanInlineFormattedText(String(pickupLoc))}`);
-  if (dropoffLoc) transferLines.push(`<strong>Drop-off Location:</strong> ${cleanInlineFormattedText(String(dropoffLoc))}`);
+  if (pickupLoc) transferLines.push(`<strong style="color: ${palette.headingText};">Pickup Location:</strong> ${cleanInlineFormattedText(String(pickupLoc))}`);
+  if (dropoffLoc) transferLines.push(`<strong style="color: ${palette.headingText};">Drop-off Location:</strong> ${cleanInlineFormattedText(String(dropoffLoc))}`);
   if (meetingLoc && String(meetingLoc) !== String(pickupLoc || '')) {
-    transferLines.push(`<strong>Meeting / Reporting Point:</strong> ${cleanInlineFormattedText(String(meetingLoc))}`);
+    transferLines.push(`<strong style="color: ${palette.headingText};">Meeting / Reporting Point:</strong> ${cleanInlineFormattedText(String(meetingLoc))}`);
   }
 
   const routeSequence = raw.metadata?.routeSequence || selOpts.routeSequence || (isCharter && prod.location ? prod.location : '');
   if (routeSequence) {
-    transferLines.push(`<strong>Route / Sequence:</strong> ${cleanInlineFormattedText(String(routeSequence))}`);
+    transferLines.push(`<strong style="color: ${palette.headingText};">Route / Sequence:</strong> ${cleanInlineFormattedText(String(routeSequence))}`);
   }
 
   if (transferLines.length > 0) {
     parts.push(
-      `<div style="font-family: ${EXCEL_FONT}; font-size: 10.5px; color: ${EXCEL_TEXT_PRIMARY}; margin: 3px 0 4px 0; line-height: 1.45;">${transferLines.join('<br/>')}</div>`
+      `<table role="presentation" width="100%" border="0" cellspacing="0" cellpadding="0" style="width: 100%; border-collapse: collapse; margin: 6px 0 10px 0; background-color: ${palette.surfaceAlt}; border: 1px solid ${palette.borderInner}; border-left: 3px solid ${palette.brandAccent};"><tr><td style="padding: 8px 11px; font-family: ${palette.font}; font-size: 12.5px; color: ${palette.bodyText}; line-height: 1.55;">${transferLines.join('<br/>')}</td></tr></table>`
     );
   } else if (s.configurationSummary && !s.isRail && !isTransfer) {
     parts.push(
-      `<div style="font-family: ${EXCEL_FONT}; font-size: 10.5px; color: ${EXCEL_TEXT_PRIMARY}; margin: 2px 0 4px 0; line-height: 1.4;"><strong>Configuration:</strong> ${cleanInlineFormattedText(s.configurationSummary)}</div>`
+      `<div style="font-family: ${palette.font}; font-size: 12.5px; color: ${palette.bodyText}; margin: 4px 0 8px 0; line-height: 1.5;"><strong style="color: ${palette.headingText};">Configuration:</strong> ${cleanInlineFormattedText(s.configurationSummary)}</div>`
     );
   } else if (s.configurationSummary && isTransfer) {
     parts.push(
-      `<div style="font-family: ${EXCEL_FONT}; font-size: 10.5px; color: ${EXCEL_TEXT_PRIMARY}; margin: 2px 0 4px 0; line-height: 1.4;"><strong>Specs:</strong> ${cleanInlineFormattedText(s.configurationSummary)}</div>`
+      `<div style="font-family: ${palette.font}; font-size: 12.5px; color: ${palette.bodyText}; margin: 4px 0 8px 0; line-height: 1.5;"><strong style="color: ${palette.headingText};">Specifications:</strong> ${cleanInlineFormattedText(s.configurationSummary)}</div>`
     );
   }
 
-  // Ticket / Pass tier & requirements
+  // 5. Ticket / Pass Tier & Tier Description
   const ticketTier =
     raw.ticketTierName ||
     (raw.calculation as any)?.selectedTicketTierName ||
@@ -1774,52 +1984,80 @@ function buildOption2ServiceDetailsHtml(s: ServicePresentationItem, dateLabel: s
     configSnap.ticketTierDescription;
   if (ticketTier) {
     parts.push(
-      `<div style="font-family: ${EXCEL_FONT}; font-size: 10.5px; color: ${EXCEL_TEXT_PRIMARY}; margin: 2px 0 4px 0;"><strong>Ticket Tier:</strong> ${cleanInlineFormattedText(String(ticketTier))}${ticketTierDesc ? ` <span style="color: ${EXCEL_TEXT_SECONDARY};">&mdash; ${cleanInlineFormattedText(String(ticketTierDesc))}</span>` : ''}</div>`
+      `<div style="font-family: ${palette.font}; font-size: 12.5px; color: ${palette.bodyText}; margin: 4px 0 8px 0; line-height: 1.5;"><strong style="color: ${palette.headingText};">Ticket Tier:</strong> ${cleanInlineFormattedText(String(ticketTier))}${ticketTierDesc ? ` <span style="color: ${palette.secondaryText};">&mdash; ${cleanInlineFormattedText(String(ticketTierDesc))}</span>` : ''}</div>`
     );
   }
 
-  // Overview / Full Service & Attraction Descriptions
-  if (s.overview && s.overview.trim()) {
-    const renderedOverview = renderSpreadsheetRichText(s.overview, {
-      fontSize: '11px',
-      color: EXCEL_TEXT_PRIMARY,
-      strongColor: EXCEL_NAVY
+  // 6. Complete Product / Service Description & Distinct Product Overview (zero truncation, never mixed)
+  const { description, overview } = extractDistinctDescriptionAndOverview(s);
+  if (description) {
+    const renderedDesc = renderSpreadsheetRichText(description, {
+      fontSize: '13px',
+      lineHeight: '1.6',
+      color: palette.bodyText,
+      strongColor: palette.headingText,
+      borderColor: palette.borderOuter,
+      linkColor: palette.brandDarkText,
+      headerBgColor: palette.surfaceHeader
+    });
+    if (renderedDesc) {
+      parts.push(
+        `<div style="margin: 8px 0 10px 0; padding-top: 8px; border-top: 1px solid ${palette.borderInner};"><div style="font-family: ${palette.font}; font-size: 11px; font-weight: bold; text-transform: uppercase; letter-spacing: 0.5px; color: ${palette.brandDarkText}; margin: 0 0 4px 0;">Description</div><div>${renderedDesc}</div></div>`
+      );
+    }
+  }
+  if (overview) {
+    const renderedOverview = renderSpreadsheetRichText(overview, {
+      fontSize: '13px',
+      lineHeight: '1.6',
+      color: palette.bodyText,
+      strongColor: palette.headingText,
+      borderColor: palette.borderOuter,
+      linkColor: palette.brandDarkText,
+      headerBgColor: palette.surfaceHeader
     });
     if (renderedOverview) {
       parts.push(
-        `<div style="margin: 4px 0;">${renderedOverview}</div>`
+        `<div style="margin: 8px 0 10px 0; padding-top: 8px; border-top: 1px solid ${palette.borderInner};"><div style="font-family: ${palette.font}; font-size: 11px; font-weight: bold; text-transform: uppercase; letter-spacing: 0.5px; color: ${palette.brandDarkText}; margin: 0 0 4px 0;">Overview</div><div>${renderedOverview}</div></div>`
       );
     }
   }
 
-  // Inclusions
+  // 7. Inclusions (separate bulleted list, clearly labelled)
   if (s.inclusions && s.inclusions.length > 0) {
     parts.push(
-      `<div style="font-family: ${EXCEL_FONT}; font-size: 10.5px; color: ${EXCEL_TEXT_PRIMARY}; margin: 4px 0; line-height: 1.4;"><strong>Inclusions:</strong><ul style="margin: 2px 0 2px 0; padding-left: 16px; list-style-type: disc;">${s.inclusions.map(inc => `<li style="margin-bottom: 1px;">${cleanInlineFormattedText(inc)}</li>`).join('')}</ul></div>`
+      `<div style="margin: 10px 0 8px 0;"><div style="font-family: ${palette.font}; font-size: 11px; font-weight: bold; text-transform: uppercase; letter-spacing: 0.5px; color: ${palette.inclusionAccent}; margin: 0 0 4px 0;">Inclusions</div>${renderOption2BulletListHtml(s.inclusions, palette, { fontSize: '12.5px', textColor: palette.bodyText })}</div>`
     );
   }
 
-  // Exclusions
+  // 8. Exclusions (separate clearly labelled bulleted list, never combined with Inclusions)
   if (s.exclusions && s.exclusions.length > 0) {
     parts.push(
-      `<div style="font-family: ${EXCEL_FONT}; font-size: 10.5px; color: ${EXCEL_TEXT_SECONDARY}; margin: 4px 0; line-height: 1.4;"><strong style="color: ${EXCEL_TEXT_PRIMARY};">Exclusions:</strong><ul style="margin: 2px 0 2px 0; padding-left: 16px; list-style-type: disc;">${s.exclusions.map(exc => `<li style="margin-bottom: 1px;">${cleanInlineFormattedText(exc)}</li>`).join('')}</ul></div>`
+      `<div style="margin: 10px 0 8px 0;"><div style="font-family: ${palette.font}; font-size: 11px; font-weight: bold; text-transform: uppercase; letter-spacing: 0.5px; color: ${palette.exclusionAccent}; margin: 0 0 4px 0;">Exclusions</div>${renderOption2BulletListHtml(s.exclusions, palette, { fontSize: '12.5px', textColor: palette.secondaryText })}</div>`
     );
   }
 
-  // Product important information & operational instructions
+  // 9. Product Important Information / Ticket Rules (preserved verbatim)
   const importantNotes: string[] = Array.isArray(prod.importantInformation)
     ? prod.importantInformation.filter((n: any) => typeof n === 'string' && n.trim())
     : (typeof prod.importantInformation === 'string' && prod.importantInformation.trim() ? [prod.importantInformation.trim()] : []);
   if (importantNotes.length > 0) {
+    const notesContent = importantNotes.length > 1
+      ? renderOption2BulletListHtml(importantNotes, palette, { fontSize: '12.5px', textColor: palette.secondaryText })
+      : `<div style="font-family: ${palette.font}; font-size: 12.5px; line-height: 1.55; color: ${palette.secondaryText};">${renderSpreadsheetRichText(importantNotes[0], { fontSize: '12.5px', lineHeight: '1.55', color: palette.secondaryText, strongColor: palette.headingText })}</div>`;
     parts.push(
-      `<div style="font-family: ${EXCEL_FONT}; font-size: 10.5px; color: ${EXCEL_TEXT_SECONDARY}; margin: 4px 0; line-height: 1.4;"><strong style="color: ${EXCEL_TEXT_PRIMARY};">Important Notes / Ticket Rules:</strong> ${importantNotes.map(n => cleanInlineFormattedText(n)).join(' &bull; ')}</div>`
+      `<div style="margin: 10px 0 8px 0;"><div style="font-family: ${palette.font}; font-size: 11px; font-weight: bold; text-transform: uppercase; letter-spacing: 0.5px; color: ${palette.secondaryText}; margin: 0 0 4px 0;">Important Notes &amp; Ticket Rules</div>${notesContent}</div>`
     );
   }
 
-  if (s.specialInstructions && s.specialInstructions.trim()) {
-    parts.push(
-      `<div style="font-family: ${EXCEL_FONT}; font-size: 10.5px; color: ${EXCEL_TEXT_PRIMARY}; margin: 4px 0 0 0; line-height: 1.4;"><strong>Operational Instructions:</strong> ${renderSpreadsheetRichText(s.specialInstructions, { fontSize: '10.5px', color: EXCEL_TEXT_PRIMARY })}</div>`
-    );
+  // 10. Special Instructions (prominent clearly identifiable callout block)
+  const resolvedSpecialInstructions =
+    (typeof s.specialInstructions === 'string' && s.specialInstructions.trim() ? s.specialInstructions.trim() : '') ||
+    (typeof (raw.contentSnapshot as any)?.specialInstructions === 'string' && (raw.contentSnapshot as any).specialInstructions.trim() ? (raw.contentSnapshot as any).specialInstructions.trim() : '') ||
+    (typeof (prod as any)?.specialInstructions === 'string' && (prod as any).specialInstructions.trim() ? (prod as any).specialInstructions.trim() : '') ||
+    (typeof raw.metadata?.specialInstructions === 'string' && raw.metadata.specialInstructions.trim() ? raw.metadata.specialInstructions.trim() : '');
+  if (resolvedSpecialInstructions) {
+    parts.push(renderOption2SpecialInstructionsBox('Special Instructions', resolvedSpecialInstructions, palette));
   }
 
   return parts.join('');
@@ -2172,6 +2410,7 @@ export function renderCommercialTermsRichHtmlForEmail(
     headingColor?: string;
     borderColor?: string;
     linkColor?: string;
+    headerBgColor?: string;
   }
 ): string {
   if (!content || typeof content !== 'string') return '';
@@ -2179,12 +2418,20 @@ export function renderCommercialTermsRichHtmlForEmail(
   if (!normalized) return '';
 
   const fontFamily = options?.fontFamily || EXCEL_FONT;
-  const fontSize = options?.fontSize || '11px';
-  const lineHeight = options?.lineHeight || '1.5';
+  const fontSize = options?.fontSize || '12.5px';
+  const lineHeight = options?.lineHeight || '1.55';
   const color = options?.color || EXCEL_TEXT_PRIMARY;
-  const headingColor = options?.headingColor || EXCEL_NAVY;
-  const borderColor = options?.borderColor || EXCEL_BORDER;
-  const linkColor = options?.linkColor || EXCEL_NAVY;
+  const headingColor = options?.headingColor || '#0F172A';
+  const borderColor = options?.borderColor || '#CBD5E1';
+  const linkColor = options?.linkColor || '#0F766E';
+  const headerBgColor = options?.headerBgColor || '#F1F5F9';
+
+  const formatInlineMarkdownInTextNode = (chunk: string): string => {
+    if (!chunk || !chunk.includes('*')) return chunk;
+    return chunk
+      .replace(/\*\*([^*\n]+)\*\*/g, `<strong style="font-weight: bold; color: ${headingColor};">$1</strong>`)
+      .replace(/(^|[^*])\*([^*\n]+)\*([^*]|$)/g, '$1<em>$2</em>$3');
+  };
 
   const hasHtml = /<\/?(?:p|br|div|h[1-6]|strong|b|em|i|u|s|del|strike|sub|sup|ul|ol|li|table|thead|tbody|tfoot|tr|td|th|span|a|blockquote|hr|font)\b/i.test(normalized);
 
@@ -2237,10 +2484,10 @@ export function renderCommercialTermsRichHtmlForEmail(
 
   let match: RegExpExecArray | null;
   while ((match = tagRegex.exec(sourceHtml)) !== null) {
-    // Preserve text node verbatim between tags (with **bold** support if legacy markdown leaked in)
+    // Preserve text node verbatim between tags (with **bold**/*italic* support if legacy markdown leaked in)
     if (match.index > lastIndex) {
       const textChunk = sourceHtml.slice(lastIndex, match.index);
-      output.push(textChunk);
+      output.push(formatInlineMarkdownInTextNode(textChunk));
     }
     lastIndex = tagRegex.lastIndex;
 
@@ -2500,7 +2747,7 @@ export function renderCommercialTermsRichHtmlForEmail(
         'text-align': 'left',
         'vertical-align': 'top',
         ...(isHeader
-          ? { 'background-color': EXCEL_BLUE_ROW, 'font-weight': 'bold', 'color': headingColor }
+          ? { 'background-color': headerBgColor, 'font-weight': 'bold', 'color': headingColor }
           : { 'color': color }),
         ...sourceCss
       };
@@ -2529,40 +2776,84 @@ export function renderCommercialTermsRichHtmlForEmail(
   }
 
   if (lastIndex < sourceHtml.length) {
-    output.push(sourceHtml.slice(lastIndex));
+    output.push(formatInlineMarkdownInTextNode(sourceHtml.slice(lastIndex)));
   }
 
   return output.join('').trim();
 }
 
 /**
- * OPTION 2: COMPLETE FORMATTED QUOTATION (EXCEL-STYLE SPREADSHEET HTML)
+ * OPTION 2: COMPLETE FORMATTED QUOTATION SPREADSHEET TABLE
  *
- * Email-client-compatible table layout built for Gmail, Google Workspace, and Outlook:
- * - Dark navy headers (#17365D) with white bold text (#FFFFFF)
- * - Pale blue service detail rows (#D9E2F3) alternating with crisp white (#FFFFFF)
- * - Explicit dark grey borders (#404040) on every cell
- * - Arial typography, table-only layout (no Flexbox/Grid/hero banners/CTAs)
- * - Section 3 displays strictly TWO totals: Land Part Total & Hotel Part Total
- * - Section 5 preserves original rich-text Commercial Quotation Terms verbatim
+ * Professionally designed, email-client-compatible structured quotation document
+ * built for Gmail, Google Workspace, Outlook, and Apple Mail:
+ * - Clean brand palette: Primary teal (#00C6A6) in Standard mode / partner primary in White-Label mode,
+ *   crisp white (#FFFFFF), neutral light backgrounds (#F8FAFC / #F1F5F9), dark readable typography
+ * - Content-aware column sizing within a compact 820px container: prioritizes the central
+ *   Activities, Services & Complete Details column (74%) while keeping side columns (13% / 13%) readable
+ * - Mobile-responsive scoped CSS stacking side cells cleanly above/below central details on small screens,
+ *   with full inline-CSS table fallback for Outlook Desktop and clients that strip <style>
+ * - Complete non-truncated presentation of every Description, Day-Wise Overview, Overview,
+ *   Inclusion, Exclusion, Special Instruction, Accommodation detail, and Commercial Term
+ * - Preserves authoritative committed quotation snapshot & exact pricing values verbatim
  * - Strict confidentiality: zero supplier nett cost, zero internal margins
  */
 export function renderOption2CompleteFormattedHtmlEmail(
   model: QuotePresentationModel,
   customNote?: string
 ): string {
-  const brandBorderColor = model.isWhiteLabel ? (model.brandPrimaryColor || EXCEL_NAVY) : EXCEL_BRAND_TEAL;
+  const palette = resolveOption2Palette(model);
   const brandTitle = model.isWhiteLabel ? model.agencyName.toUpperCase() : 'THEUNBOUND';
   const routeString = model.routeHubs.length > 0
-    ? model.routeHubs.map(h => `${h.hubName} (${h.nights}N)`).join(' &rarr; ')
+    ? model.routeHubs.map((h) => `${h.hubName} (${h.nights}N)`).join(' &rarr; ')
     : model.destination;
 
-  const thStyle = `background-color: ${EXCEL_NAVY}; color: ${EXCEL_HEADER_TEXT}; font-family: ${EXCEL_FONT}; font-size: 11px; font-weight: bold; padding: 7px 8px; border: 1px solid ${EXCEL_BORDER}; text-align: left; vertical-align: middle;`;
-  const thCenterStyle = `background-color: ${EXCEL_NAVY}; color: ${EXCEL_HEADER_TEXT}; font-family: ${EXCEL_FONT}; font-size: 11px; font-weight: bold; padding: 7px 8px; border: 1px solid ${EXCEL_BORDER}; text-align: center; vertical-align: middle;`;
-  const tdBase = `font-family: ${EXCEL_FONT}; font-size: 11px; color: ${EXCEL_TEXT_PRIMARY}; padding: 7px 8px; border: 1px solid ${EXCEL_BORDER}; vertical-align: top; word-wrap: break-word; overflow-wrap: break-word; word-break: break-word; line-height: 1.45;`;
+  const thStyle = `background-color: ${palette.surfaceHeader}; color: ${palette.headingText}; font-family: ${palette.font}; font-size: 11px; font-weight: bold; text-transform: uppercase; letter-spacing: 0.4px; padding: 9px 10px; border: 1px solid ${palette.borderOuter}; text-align: left; vertical-align: middle; line-height: 1.35;`;
+  const thMainStyle = `background-color: ${palette.surfaceHeader}; color: ${palette.headingText}; font-family: ${palette.font}; font-size: 11px; font-weight: bold; text-transform: uppercase; letter-spacing: 0.4px; padding: 9px 15px; border: 1px solid ${palette.borderOuter}; text-align: left; vertical-align: middle; line-height: 1.35;`;
+  const thSideStyle = `background-color: ${palette.surfaceHeader}; color: ${palette.headingText}; font-family: ${palette.font}; font-size: 10.5px; font-weight: bold; text-transform: uppercase; letter-spacing: 0.3px; padding: 9px 7px; border: 1px solid ${palette.borderOuter}; text-align: left; vertical-align: middle; line-height: 1.3;`;
+  const thSideCenterStyle = `background-color: ${palette.surfaceHeader}; color: ${palette.headingText}; font-family: ${palette.font}; font-size: 10.5px; font-weight: bold; text-transform: uppercase; letter-spacing: 0.3px; padding: 9px 7px; border: 1px solid ${palette.borderOuter}; text-align: center; vertical-align: middle; line-height: 1.3;`;
+  const thRightStyle = `background-color: ${palette.surfaceHeader}; color: ${palette.headingText}; font-family: ${palette.font}; font-size: 11px; font-weight: bold; text-transform: uppercase; letter-spacing: 0.4px; padding: 9px 12px; border: 1px solid ${palette.borderOuter}; text-align: right; vertical-align: middle; line-height: 1.35;`;
+
+  const tdBase = `font-family: ${palette.font}; font-size: 12.5px; color: ${palette.bodyText}; padding: 11px 12px; border: 1px solid ${palette.borderInner}; vertical-align: top; word-wrap: break-word; overflow-wrap: break-word; line-height: 1.55;`;
+  const tdMainDetails = `font-family: ${palette.font}; font-size: 12.5px; color: ${palette.bodyText}; padding: 12px 15px; border: 1px solid ${palette.borderInner}; vertical-align: top; word-wrap: break-word; overflow-wrap: break-word; line-height: 1.6;`;
+  const tdSideCompact = `font-family: ${palette.font}; font-size: 11.5px; color: ${palette.bodyText}; padding: 10px 7px; border: 1px solid ${palette.borderInner}; vertical-align: top; word-wrap: break-word; overflow-wrap: break-word; line-height: 1.4;`;
+  const tdScheduleCompact = `font-family: ${palette.font}; font-size: 11.5px; color: ${palette.bodyText}; padding: 10px 8px; border: 1px solid ${palette.borderInner}; vertical-align: top; word-wrap: break-word; overflow-wrap: break-word; line-height: 1.42; text-align: left;`;
+  const tdLabelStyle = `font-family: ${palette.font}; font-size: 11.5px; font-weight: bold; color: ${palette.headingText}; background-color: ${palette.surfaceHeader}; padding: 9px 10px; border: 1px solid ${palette.borderInner}; vertical-align: top; line-height: 1.45;`;
+
+  // Scoped mobile-responsive CSS (Gmail, Apple Mail, iOS Mail, Outlook Mobile).
+  // Strictly uses neutral slate tones (zero #00C6A6 / brand leak in White-Label mode).
+  // Clients that strip <style> (e.g., Outlook Desktop) reliably use the explicit 15%/65%/20% <colgroup> + HTML width attributes.
+  const responsiveStyleHtml = `<style type="text/css">
+@media only screen and (max-width: 620px) {
+  .opt2-outer-td { padding: 6px 4px !important; }
+  .opt2-inner-td { padding: 10px !important; }
+  .opt2-stack-table { display: block !important; width: 100% !important; max-width: 100% !important; table-layout: auto !important; }
+  .opt2-stack-table colgroup, .opt2-stack-table col { display: none !important; width: auto !important; }
+  .opt2-stack-table tbody, .opt2-stack-table tr { display: block !important; width: 100% !important; max-width: 100% !important; }
+  .opt2-hide-mobile { display: none !important; mso-hide: all !important; }
+  .opt2-header-left { display: block !important; width: 100% !important; padding-right: 0 !important; box-sizing: border-box !important; }
+  .opt2-header-right { display: block !important; width: 100% !important; text-align: left !important; padding-top: 10px !important; white-space: normal !important; box-sizing: border-box !important; }
+  .opt2-stack-cell { display: block !important; width: 100% !important; max-width: 100% !important; box-sizing: border-box !important; text-align: left !important; border-left: 0 !important; border-right: 0 !important; }
+  .opt2-side-top { display: block !important; width: 100% !important; max-width: 100% !important; box-sizing: border-box !important; text-align: left !important; padding: 8px 12px !important; background-color: #F1F5F9 !important; border-left: 0 !important; border-right: 0 !important; border-bottom: 1px solid #E2E8F0 !important; }
+  .opt2-main-cell { display: block !important; width: 100% !important; max-width: 100% !important; box-sizing: border-box !important; padding: 12px !important; border-left: 0 !important; border-right: 0 !important; }
+  .opt2-side-bottom { display: block !important; width: 100% !important; max-width: 100% !important; box-sizing: border-box !important; text-align: left !important; padding: 8px 12px !important; background-color: #F8FAFC !important; border-left: 0 !important; border-right: 0 !important; border-top: 1px dashed #CBD5E1 !important; border-bottom: 2px solid #CBD5E1 !important; }
+  .opt2-inline-mobile { display: inline-block !important; margin-right: 10px !important; margin-top: 0 !important; vertical-align: middle !important; }
+  .opt2-pricing-label { width: 60% !important; font-size: 12.5px !important; padding: 10px 10px !important; }
+  .opt2-pricing-val { width: 40% !important; font-size: 13px !important; padding: 10px 10px !important; }
+  .opt2-footer-cell { display: block !important; width: 100% !important; text-align: left !important; padding: 8px 12px !important; box-sizing: border-box !important; }
+}
+</style>`;
+
+  const itinerary3ColGroupHtml = `
+    <colgroup>
+      <col width="15%" style="width: 15%;" />
+      <col width="65%" style="width: 65%;" />
+      <col width="20%" style="width: 20%;" />
+    </colgroup>
+  `;
 
   // --------------------------------------------------------------------------
-  // A. COMPACT STRUCTURED QUOTATION HEADING
+  // SECTION 1: EMAIL HEADER, BRANDING & QUOTATION SUMMARY
   // --------------------------------------------------------------------------
   const brandMetaLines: string[] = [];
   if (model.agentEmail) brandMetaLines.push(`Email: ${cleanInlineFormattedText(model.agentEmail)}`);
@@ -2575,24 +2866,27 @@ export function renderOption2CompleteFormattedHtmlEmail(
   }
 
   const headingSectionHtml = `
-    <table role="presentation" width="100%" border="0" cellspacing="0" cellpadding="0" style="width: 100%; border-collapse: collapse; mso-table-lspace: 0pt; mso-table-rspace: 0pt; border: 1px solid ${EXCEL_BORDER}; border-top: 3px solid ${brandBorderColor}; margin-bottom: 12px; background-color: ${EXCEL_WHITE_ROW};">
+    <table role="presentation" width="100%" border="0" cellspacing="0" cellpadding="0" style="width: 100%; border-collapse: collapse; mso-table-lspace: 0pt; mso-table-rspace: 0pt; border: 1px solid ${palette.borderOuter}; border-top: 4px solid ${palette.brandAccent}; margin-bottom: 14px; background-color: ${palette.surfaceWhite};">
       <tr>
-        <td style="padding: 10px 12px; border-bottom: 1px solid ${EXCEL_BORDER}; vertical-align: middle;">
+        <td style="padding: 15px 16px; border-bottom: 1px solid ${palette.borderOuter}; vertical-align: middle; background-color: ${palette.surfaceWhite};">
           <table role="presentation" width="100%" border="0" cellspacing="0" cellpadding="0" style="width: 100%; border-collapse: collapse;">
             <tr>
-              <td style="vertical-align: middle;">
-                ${model.agentLogoUrl ? `<img src="${escapeHtml(model.agentLogoUrl)}" alt="${cleanInlineFormattedText(model.agencyName)}" style="max-height: 32px; max-width: 120px; vertical-align: middle; margin-right: 10px;" />` : ''}
-                <h1 style="margin: 0; display: inline-block; vertical-align: middle; font-family: ${EXCEL_FONT}; font-size: 15px; font-weight: bold; color: ${EXCEL_NAVY}; letter-spacing: 0.3px;">
+              <td class="opt2-header-left" style="vertical-align: middle; padding-right: 12px;">
+                ${model.agentLogoUrl ? `<img src="${escapeHtml(model.agentLogoUrl)}" alt="${cleanInlineFormattedText(model.agencyName)}" style="max-height: 36px; max-width: 140px; vertical-align: middle; margin-right: 10px; margin-bottom: 4px;" />` : ''}
+                <h1 style="margin: 0; font-family: ${palette.font}; font-size: 17px; font-weight: bold; color: ${palette.headingText}; letter-spacing: 0.3px; line-height: 1.3;">
                   ${cleanInlineFormattedText(brandTitle)} &mdash; COMPLETE TRAVEL QUOTATION
                 </h1>
-                <div style="font-family: ${EXCEL_FONT}; font-size: 10.5px; color: ${EXCEL_TEXT_SECONDARY}; margin-top: 2px;">
+                ${model.title ? `<div style="font-family: ${palette.font}; font-size: 13.5px; font-weight: bold; color: ${palette.brandDarkText}; margin-top: 4px; line-height: 1.35;">${cleanInlineFormattedText(model.title)}</div>` : ''}
+                <div style="font-family: ${palette.font}; font-size: 11.5px; color: ${palette.secondaryText}; margin-top: 4px; line-height: 1.45;">
                   ${cleanInlineFormattedText(model.agentAgencySubtitle)}
                   ${brandMetaLines.length > 0 ? `<br/>${brandMetaLines.join(' &nbsp;|&nbsp; ')}` : ''}
                 </div>
               </td>
-              <td style="vertical-align: middle; text-align: right; font-family: ${EXCEL_FONT}; font-size: 11px; color: ${EXCEL_TEXT_PRIMARY}; white-space: nowrap;">
-                <div style="font-weight: bold; color: ${EXCEL_NAVY}; font-size: 12px;">${cleanInlineFormattedText(model.quoteNumber)} (v${model.version})</div>
-                <div style="font-size: 10.5px; color: ${EXCEL_TEXT_SECONDARY};">Generated: ${cleanInlineFormattedText(model.createdDateFormatted)}</div>
+              <td class="opt2-header-right" style="vertical-align: top; text-align: right; font-family: ${palette.font}; font-size: 12px; color: ${palette.bodyText}; white-space: nowrap;">
+                <div style="font-weight: bold; color: ${palette.headingText}; font-size: 13.5px;">${cleanInlineFormattedText(model.quoteNumber)} (v${model.version})</div>
+                <div style="font-size: 11.5px; color: ${palette.brandDarkText}; font-weight: bold; margin-top: 2px;">Status: ${cleanInlineFormattedText(model.status)}</div>
+                <div style="font-size: 11px; color: ${palette.secondaryText}; margin-top: 2px;">Generated: ${cleanInlineFormattedText(model.createdDateFormatted)}</div>
+                <div style="font-size: 11px; color: ${palette.secondaryText};">Valid Until: ${cleanInlineFormattedText(model.validUntilFormatted)}</div>
               </td>
             </tr>
           </table>
@@ -2600,42 +2894,48 @@ export function renderOption2CompleteFormattedHtmlEmail(
       </tr>
       <tr>
         <td style="padding: 0;">
-          <table role="presentation" width="100%" border="0" cellspacing="0" cellpadding="0" style="width: 100%; border-collapse: collapse; table-layout: fixed;">
+          <table role="presentation" class="opt2-stack-table" width="100%" border="0" cellspacing="0" cellpadding="0" style="width: 100%; border-collapse: collapse; table-layout: fixed;">
+            <colgroup>
+              <col width="15%" style="width: 15%;" />
+              <col width="35%" style="width: 35%;" />
+              <col width="15%" style="width: 15%;" />
+              <col width="35%" style="width: 35%;" />
+            </colgroup>
             <tr>
-              <td style="${tdBase} width: 17%; background-color: ${EXCEL_BLUE_ROW}; font-weight: bold;">Client / Lead Name</td>
-              <td style="${tdBase} width: 33%; background-color: ${EXCEL_WHITE_ROW};">
-                <strong>${cleanInlineFormattedText(model.clientName)}</strong>
-                ${model.clientCompany ? `<br/><span style="color: ${EXCEL_TEXT_SECONDARY}; font-size: 10.5px;">${cleanInlineFormattedText(model.clientCompany)}</span>` : ''}
-                ${(model.clientEmail || model.clientPhone) ? `<br/><span style="color: ${EXCEL_TEXT_SECONDARY}; font-size: 10.5px;">${[model.clientEmail, model.clientPhone].filter(Boolean).map(v => cleanInlineFormattedText(String(v))).join(' &bull; ')}</span>` : ''}
+              <td width="15%" class="opt2-stack-cell" style="${tdLabelStyle} width: 15%;">Client / Lead Name</td>
+              <td width="35%" class="opt2-stack-cell" style="${tdBase} width: 35%; background-color: ${palette.surfaceWhite}; padding: 9px 11px;">
+                <strong style="color: ${palette.headingText};">${cleanInlineFormattedText(model.clientName)}</strong>
+                ${model.clientCompany ? `<br/><span style="color: ${palette.secondaryText}; font-size: 11.5px;">${cleanInlineFormattedText(model.clientCompany)}</span>` : ''}
+                ${(model.clientEmail || model.clientPhone) ? `<br/><span style="color: ${palette.secondaryText}; font-size: 11.5px;">${[model.clientEmail, model.clientPhone].filter(Boolean).map((v) => cleanInlineFormattedText(String(v))).join(' &bull; ')}</span>` : ''}
               </td>
-              <td style="${tdBase} width: 17%; background-color: ${EXCEL_BLUE_ROW}; font-weight: bold;">Quotation Reference</td>
-              <td style="${tdBase} width: 33%; background-color: ${EXCEL_WHITE_ROW};">
-                <strong>${cleanInlineFormattedText(model.quoteNumber)} (v${model.version})</strong> &bull; Status: ${cleanInlineFormattedText(model.status)}<br/>
-                <span style="color: ${EXCEL_TEXT_SECONDARY}; font-size: 10.5px;">Generated: ${cleanInlineFormattedText(model.createdDateFormatted)} &bull; Valid Until: ${cleanInlineFormattedText(model.validUntilFormatted)}</span>
+              <td width="15%" class="opt2-stack-cell" style="${tdLabelStyle} width: 15%;">Quotation Reference</td>
+              <td width="35%" class="opt2-stack-cell" style="${tdBase} width: 35%; background-color: ${palette.surfaceWhite}; padding: 9px 11px;">
+                <strong style="color: ${palette.headingText};">${cleanInlineFormattedText(model.quoteNumber)} (v${model.version})</strong><br/>
+                <span style="color: ${palette.secondaryText}; font-size: 11.5px;">Status: ${cleanInlineFormattedText(model.status)} &bull; Valid Until: ${cleanInlineFormattedText(model.validUntilFormatted)}</span>
               </td>
             </tr>
             <tr>
-              <td style="${tdBase} background-color: ${EXCEL_BLUE_ROW}; font-weight: bold;">Destination &amp; Route</td>
-              <td style="${tdBase} background-color: ${EXCEL_WHITE_ROW};">
-                <strong>${cleanInlineFormattedText(model.destination)}</strong>
-                ${routeString ? `<br/><span style="color: ${EXCEL_TEXT_SECONDARY}; font-size: 10.5px;">${routeString}</span>` : ''}
+              <td width="15%" class="opt2-stack-cell" style="${tdLabelStyle} width: 15%;">Destination &amp; Route</td>
+              <td width="35%" class="opt2-stack-cell" style="${tdBase} width: 35%; background-color: ${palette.surfaceWhite}; padding: 9px 11px;">
+                <strong style="color: ${palette.headingText};">${cleanInlineFormattedText(model.destination)}</strong>
+                ${routeString ? `<br/><span style="color: ${palette.secondaryText}; font-size: 11.5px;">${routeString}</span>` : ''}
               </td>
-              <td style="${tdBase} background-color: ${EXCEL_BLUE_ROW}; font-weight: bold;">Travel Dates</td>
-              <td style="${tdBase} background-color: ${EXCEL_WHITE_ROW};">
-                <strong>${cleanInlineFormattedText(model.dateSpanText || 'As specified in quotation')}</strong><br/>
-                <span style="color: ${EXCEL_TEXT_SECONDARY}; font-size: 10.5px;">${model.totalDays} Days / ${model.totalNights} Nights</span>
+              <td width="15%" class="opt2-stack-cell" style="${tdLabelStyle} width: 15%;">Travel Dates &amp; Duration</td>
+              <td width="35%" class="opt2-stack-cell" style="${tdBase} width: 35%; background-color: ${palette.surfaceWhite}; padding: 9px 11px;">
+                <strong style="color: ${palette.headingText};">${cleanInlineFormattedText(model.dateSpanText || 'As specified in quotation')}</strong><br/>
+                <span style="color: ${palette.secondaryText}; font-size: 11.5px;">${model.totalDays} Days / ${model.totalNights} Nights</span>
               </td>
             </tr>
             <tr>
-              <td style="${tdBase} background-color: ${EXCEL_BLUE_ROW}; font-weight: bold;">Passengers</td>
-              <td style="${tdBase} background-color: ${EXCEL_WHITE_ROW};">
-                ${cleanInlineFormattedText(model.paxDetailsText)}
-                ${(model.nationality || model.travelStyle) ? `<br/><span style="color: ${EXCEL_TEXT_SECONDARY}; font-size: 10.5px;">${[model.nationality ? `Nationality: ${model.nationality}` : '', model.travelStyle ? `Style: ${model.travelStyle}` : ''].filter(Boolean).map(cleanInlineFormattedText).join(' &bull; ')}</span>` : ''}
+              <td width="15%" class="opt2-stack-cell" style="${tdLabelStyle} width: 15%;">Travelers</td>
+              <td width="35%" class="opt2-stack-cell" style="${tdBase} width: 35%; background-color: ${palette.surfaceWhite}; padding: 9px 11px;">
+                <strong style="color: ${palette.headingText};">${cleanInlineFormattedText(model.paxDetailsText)}</strong>
+                ${(model.nationality || model.travelStyle) ? `<br/><span style="color: ${palette.secondaryText}; font-size: 11.5px;">${[model.nationality ? `Nationality: ${model.nationality}` : '', model.travelStyle ? `Travel Style: ${model.travelStyle}` : ''].filter(Boolean).map(cleanInlineFormattedText).join(' &bull; ')}</span>` : ''}
               </td>
-              <td style="${tdBase} background-color: ${EXCEL_BLUE_ROW}; font-weight: bold;">Prepared By</td>
-              <td style="${tdBase} background-color: ${EXCEL_WHITE_ROW};">
-                <strong>${cleanInlineFormattedText(model.agentName)}</strong> (${cleanInlineFormattedText(model.agencyName)})
-                ${model.selectedOptionTitle ? `<br/><span style="color: ${EXCEL_TEXT_SECONDARY}; font-size: 10.5px;">Selected Option: ${cleanInlineFormattedText(model.selectedOptionTitle)}</span>` : ''}
+              <td width="15%" class="opt2-stack-cell" style="${tdLabelStyle} width: 15%;">Prepared By</td>
+              <td width="35%" class="opt2-stack-cell" style="${tdBase} width: 35%; background-color: ${palette.surfaceWhite}; padding: 9px 11px;">
+                <strong style="color: ${palette.headingText};">${cleanInlineFormattedText(model.agentName)}</strong> (${cleanInlineFormattedText(model.agencyName)})
+                ${model.selectedOptionTitle ? `<br/><span style="color: ${palette.secondaryText}; font-size: 11.5px;">Selected Option: ${cleanInlineFormattedText(model.selectedOptionTitle)}</span>` : ''}
               </td>
             </tr>
           </table>
@@ -2645,28 +2945,286 @@ export function renderOption2CompleteFormattedHtmlEmail(
   `;
 
   const customNoteHtml = customNote && customNote.trim() ? `
-    <table role="presentation" width="100%" border="0" cellspacing="0" cellpadding="0" style="width: 100%; border-collapse: collapse; border: 1px solid ${EXCEL_BORDER}; margin-bottom: 12px; background-color: ${EXCEL_WHITE_ROW};">
+    <table role="presentation" width="100%" border="0" cellspacing="0" cellpadding="0" style="width: 100%; border-collapse: collapse; mso-table-lspace: 0pt; mso-table-rspace: 0pt; border: 1px solid ${palette.borderOuter}; border-left: 4px solid ${palette.brandAccent}; margin-bottom: 16px; background-color: ${palette.brandSoftBg};">
       <tr>
-        <td style="${tdBase} width: 17%; background-color: ${EXCEL_BLUE_ROW}; font-weight: bold;">Specialist Note</td>
-        <td style="${tdBase} width: 83%; background-color: ${EXCEL_WHITE_ROW};">${renderSpreadsheetRichText(customNote.trim(), { fontSize: '11px' })}</td>
-      </tr>
-    </table>
-  ` : '';
-
-  const tripOverviewHtml = model.itineraryOverview && model.itineraryOverview.trim() ? `
-    <table role="presentation" width="100%" border="0" cellspacing="0" cellpadding="0" style="width: 100%; border-collapse: collapse; border: 1px solid ${EXCEL_BORDER}; margin-bottom: 12px; background-color: ${EXCEL_WHITE_ROW};">
-      <tr>
-        <th style="${thStyle}">TRIP OVERVIEW</th>
-      </tr>
-      <tr>
-        <td style="${tdBase} background-color: ${EXCEL_WHITE_ROW};">${renderSpreadsheetRichText(model.itineraryOverview, { fontSize: '11px' })}</td>
+        <td style="padding: 12px 16px; font-family: ${palette.font}; font-size: 13px; color: ${palette.bodyText}; line-height: 1.6; vertical-align: top;">
+          <div style="font-family: ${palette.font}; font-size: 11px; font-weight: bold; text-transform: uppercase; letter-spacing: 0.5px; color: ${palette.brandDarkText}; margin: 0 0 4px 0;">Specialist Note</div>
+          <div>${renderSpreadsheetRichText(customNote.trim(), { fontSize: '13px', lineHeight: '1.6', color: palette.bodyText, strongColor: palette.headingText, linkColor: palette.brandDarkText })}</div>
+        </td>
       </tr>
     </table>
   ` : '';
 
   // --------------------------------------------------------------------------
-  // B. HOTEL ACCOMMODATION TABLE
-  // Columns: Type | Hotel City / Area | Details (Dynamic Hotel Price) | Nights | Dates | No.
+  // SECTION 2: TRIP OVERVIEW (JOURNEY OVERVIEW — DISTINCT FROM DAY-WISE OVERVIEWS)
+  // --------------------------------------------------------------------------
+  const hasJourneyOverview = Boolean(model.itineraryOverview && model.itineraryOverview.trim());
+  const tripOverviewHtml = hasJourneyOverview ? `
+    ${renderOption2SectionHeading('Trip Overview', palette, 'Overall journey summary and routing highlights')}
+    <table role="presentation" width="100%" border="0" cellspacing="0" cellpadding="0" style="width: 100%; border-collapse: collapse; mso-table-lspace: 0pt; mso-table-rspace: 0pt; border: 1px solid ${palette.borderOuter}; margin-bottom: 16px; background-color: ${palette.surfaceWhite};">
+      <tr>
+        <td style="padding: 14px 16px; background-color: ${palette.surfaceWhite}; font-family: ${palette.font}; font-size: 13px; line-height: 1.6; color: ${palette.bodyText}; vertical-align: top;">
+          <div style="font-family: ${palette.font}; font-size: 11px; font-weight: bold; text-transform: uppercase; letter-spacing: 0.5px; color: ${palette.brandDarkText}; margin: 0 0 6px 0;">Journey Overview</div>
+          <div>${renderSpreadsheetRichText(model.itineraryOverview, { fontSize: '13px', lineHeight: '1.6', color: palette.bodyText, strongColor: palette.headingText, borderColor: palette.borderOuter, linkColor: palette.brandDarkText, headerBgColor: palette.surfaceHeader })}</div>
+        </td>
+      </tr>
+    </table>
+  ` : '';
+
+  // --------------------------------------------------------------------------
+  // SECTION 3: DAY-WISE ITINERARY
+  // Desktop column proportions: 15% (Type & City) | 65% (Activities, Services & Complete Details) | 20% (Schedule)
+  // Each day/section card separates full-width heading/overview rows from the dedicated 3-column data table
+  // so <colgroup>, Row 1 <th> widths, and HTML width attributes lock exact 15%/65%/20% across Chrome, Gmail,
+  // Apple Mail, and Outlook without table-layout: fixed + colspan equal-column fallback.
+  // Mobile (<= 620px): Side columns stack compactly above/below full-width (100%) central details.
+  // --------------------------------------------------------------------------
+  const formatPaddedDayLabel = (num: number): string => `DAY ${String(num).padStart(2, '0')}`;
+
+  // 3A. Pre-Departure Visa & Ancillary Services
+  const preTripVisaHtml = model.visaServices && model.visaServices.length > 0 ? `
+    <table role="presentation" width="100%" border="0" cellspacing="0" cellpadding="0" style="width: 100%; border-collapse: collapse; mso-table-lspace: 0pt; mso-table-rspace: 0pt; border: 1px solid ${palette.borderOuter}; margin-bottom: 16px; background-color: ${palette.surfaceWhite};">
+      <tr>
+        <td style="background-color: ${palette.surfaceHeader}; color: ${palette.headingText}; font-family: ${palette.font}; font-size: 13px; font-weight: bold; padding: 10px 14px; border-bottom: 1px solid ${palette.borderOuter}; border-left: 4px solid ${palette.brandAccent}; text-align: left;">
+          PRE-TRIP &nbsp;|&nbsp; Visa &amp; Ancillary Services
+        </td>
+      </tr>
+      <tr>
+        <td style="padding: 0; border: 0;">
+          <table role="presentation" class="opt2-stack-table" width="100%" border="0" cellspacing="0" cellpadding="0" style="width: 100%; border-collapse: collapse; mso-table-lspace: 0pt; mso-table-rspace: 0pt; table-layout: fixed; background-color: ${palette.surfaceWhite};">
+            ${itinerary3ColGroupHtml}
+            <thead>
+              <tr class="opt2-hide-mobile">
+                <th width="15%" style="${thSideStyle} width: 15%; border-top: 0; border-left: 0;">Type &amp; City</th>
+                <th width="65%" style="${thMainStyle} width: 65%; border-top: 0;">Service Details, Description &amp; Inclusions</th>
+                <th width="20%" style="${thSideStyle} width: 20%; border-top: 0; border-right: 0;">Schedule</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${model.visaServices.map((v, idx) => {
+                const rowBg = idx % 2 === 0 ? palette.surfaceWhite : palette.surfaceAlt;
+                const isLastRow = idx === model.visaServices.length - 1;
+                const bottomBorderOverride = isLastRow ? ' border-bottom: 0;' : '';
+                const visaDate = v.rawItem?.travelDate || model.travelStartDate || 'Pre-Departure';
+                return `
+                  <tr>
+                    <td width="15%" class="opt2-side-top" style="${tdSideCompact} width: 15%; background-color: ${rowBg}; border-left: 0;${bottomBorderOverride}">
+                      <div class="opt2-inline-mobile" style="font-weight: bold; color: ${palette.headingText}; font-size: 11.5px; line-height: 1.35;">${cleanInlineFormattedText(classifyServiceTypeLabel(v))}</div>
+                      <div class="opt2-inline-mobile" style="font-size: 11px; color: ${palette.secondaryText}; margin-top: 3px; line-height: 1.35;">${cleanInlineFormattedText(model.destination)}</div>
+                    </td>
+                    <td width="65%" class="opt2-main-cell" style="${tdMainDetails} width: 65%; background-color: ${rowBg};${bottomBorderOverride}">${buildOption2ServiceDetailsHtml(v, visaDate, palette)}</td>
+                    <td width="20%" class="opt2-side-bottom" style="${tdScheduleCompact} width: 20%; background-color: ${rowBg}; border-right: 0;${bottomBorderOverride}">
+                      <div class="opt2-inline-mobile" style="font-weight: bold; color: ${palette.headingText}; font-size: 11.5px;">Pre-Trip</div>
+                      <div class="opt2-inline-mobile" style="font-size: 11px; color: ${palette.secondaryText}; margin-top: 3px;">${cleanInlineFormattedText(visaDate)}</div>
+                      <div class="opt2-inline-mobile" style="font-size: 11px; color: ${palette.bodyText}; margin-top: 4px; font-weight: bold;">${cleanInlineFormattedText(resolveServiceUnitText(v))}</div>
+                    </td>
+                  </tr>
+                `;
+              }).join('')}
+            </tbody>
+          </table>
+        </td>
+      </tr>
+    </table>
+  ` : '';
+
+  // 3B. Every Itinerary Day (Day 01 .. Day N)
+  const dayBlocksHtml = model.days.map((day) => {
+    const nonHotelServices = day.services.filter((s) => !isHotelPresentationService(s));
+    const dayDateLabel = `${day.dayOfWeek}, ${day.formattedDate}`;
+    const transitionTag = day.isTransitionDay && day.prevHubName
+      ? ` &nbsp;|&nbsp; <span style="font-weight: normal; color: ${palette.brandDarkText};">Transfer: ${cleanInlineFormattedText(day.prevHubName)} &rarr; ${cleanInlineFormattedText(day.hubName)}</span>`
+      : '';
+    const themeLine = day.customTheme && day.customTheme.trim()
+      ? `<div style="font-family: ${palette.font}; font-size: 12.5px; font-weight: normal; color: ${palette.secondaryText}; margin-top: 3px;">${cleanInlineFormattedText(day.customTheme)}</div>`
+      : '';
+
+    // Dedicated Day-Wise Overview row directly beneath the Day heading (strictly day.dayOverview)
+    const dayOverviewRowHtml = day.dayOverview && day.dayOverview.trim() ? `
+      <tr>
+        <td style="padding: 13px 16px; background-color: ${palette.brandSoftBg}; border-bottom: 1px solid ${palette.borderOuter}; font-family: ${palette.font}; font-size: 13px; line-height: 1.6; color: ${palette.bodyText}; vertical-align: top;">
+          <div style="font-family: ${palette.font}; font-size: 11px; font-weight: bold; text-transform: uppercase; letter-spacing: 0.5px; color: ${palette.brandDarkText}; margin: 0 0 6px 0;">Day-Wise Overview</div>
+          <div>${renderSpreadsheetRichText(day.dayOverview, { fontSize: '13px', lineHeight: '1.6', color: palette.bodyText, strongColor: palette.headingText, borderColor: palette.borderOuter, linkColor: palette.brandDarkText, headerBgColor: palette.surfaceHeader })}</div>
+        </td>
+      </tr>
+    ` : '';
+
+    // Activities & Services rows for this day (15% | 65% | 20% on desktop; stacked full-width on mobile)
+    const dayServiceRowsHtml = nonHotelServices.length === 0
+      ? `
+        <tr>
+          <td width="15%" class="opt2-side-top" style="${tdSideCompact} width: 15%; background-color: ${palette.surfaceWhite}; border-left: 0; border-bottom: 0;">
+            <div class="opt2-inline-mobile" style="font-weight: bold; color: ${palette.headingText}; font-size: 11.5px; line-height: 1.35;">Leisure</div>
+            <div class="opt2-inline-mobile" style="font-size: 11px; color: ${palette.secondaryText}; margin-top: 3px; line-height: 1.35;">${cleanInlineFormattedText(day.hubName)}</div>
+          </td>
+          <td width="65%" class="opt2-main-cell" style="${tdMainDetails} width: 65%; background-color: ${palette.surfaceWhite}; border-bottom: 0;">
+            <div style="font-weight: bold; color: ${palette.headingText}; font-size: 13.5px; margin-bottom: 4px;">Day at Leisure in ${cleanInlineFormattedText(day.hubName)} (Self-Paced)</div>
+            <div style="font-size: 12.5px; color: ${palette.secondaryText}; line-height: 1.6;">Free time for personal exploration, neighborhood shopping, and local dining discoveries.</div>
+          </td>
+          <td width="20%" class="opt2-side-bottom" style="${tdScheduleCompact} width: 20%; background-color: ${palette.surfaceWhite}; border-right: 0; border-bottom: 0;">
+            <div class="opt2-inline-mobile" style="font-weight: bold; color: ${palette.headingText}; font-size: 11.5px;">Day ${day.dayNumber}</div>
+            <div class="opt2-inline-mobile" style="font-size: 11px; color: ${palette.secondaryText}; margin-top: 3px;">${cleanInlineFormattedText(day.formattedDate)}</div>
+          </td>
+        </tr>
+      `
+      : nonHotelServices.map((s, idx) => {
+          const rowBg = idx % 2 === 0 ? palette.surfaceWhite : palette.surfaceAlt;
+          const isLastRow = idx === nonHotelServices.length - 1;
+          const bottomBorderOverride = isLastRow ? ' border-bottom: 0;' : '';
+          const cityLabel = s.rawItem?.product?.city || day.hubName;
+          return `
+            <tr>
+              <td width="15%" class="opt2-side-top" style="${tdSideCompact} width: 15%; background-color: ${rowBg}; border-left: 0;${bottomBorderOverride}">
+                <div class="opt2-inline-mobile" style="font-weight: bold; color: ${palette.headingText}; font-size: 11.5px; line-height: 1.35;">${cleanInlineFormattedText(classifyServiceTypeLabel(s))}</div>
+                <div class="opt2-inline-mobile" style="font-size: 11px; color: ${palette.secondaryText}; margin-top: 3px; line-height: 1.35;">${cleanInlineFormattedText(cityLabel)}</div>
+              </td>
+              <td width="65%" class="opt2-main-cell" style="${tdMainDetails} width: 65%; background-color: ${rowBg};${bottomBorderOverride}">${buildOption2ServiceDetailsHtml(s, day.formattedDate, palette)}</td>
+              <td width="20%" class="opt2-side-bottom" style="${tdScheduleCompact} width: 20%; background-color: ${rowBg}; border-right: 0;${bottomBorderOverride}">
+                <div class="opt2-inline-mobile" style="font-weight: bold; color: ${palette.headingText}; font-size: 11.5px;">Day ${day.dayNumber}</div>
+                <div class="opt2-inline-mobile" style="font-size: 11px; color: ${palette.secondaryText}; margin-top: 3px;">${cleanInlineFormattedText(day.formattedDate)}</div>
+                ${s.serviceTime ? `<div class="opt2-inline-mobile" style="font-size: 11px; color: ${palette.brandDarkText}; font-weight: bold; margin-top: 3px;">${cleanInlineFormattedText(s.serviceTime)}</div>` : ''}
+                <div class="opt2-inline-mobile" style="font-size: 11px; color: ${palette.bodyText}; margin-top: 4px; font-weight: bold;">${cleanInlineFormattedText(resolveServiceUnitText(s))}</div>
+              </td>
+            </tr>
+          `;
+        }).join('');
+
+    // Day-level Special Instructions / Notes (if present)
+    const dayNotesRowHtml = day.dayNotes && day.dayNotes.trim() ? `
+      <tr>
+        <td style="padding: 10px 14px; background-color: ${palette.surfaceWhite}; border-top: 1px solid ${palette.borderInner}; vertical-align: top;">
+          ${renderOption2SpecialInstructionsBox(`Special Instructions — Day ${day.dayNumber}`, day.dayNotes, palette)}
+        </td>
+      </tr>
+    ` : '';
+
+    return `
+      <table role="presentation" width="100%" border="0" cellspacing="0" cellpadding="0" style="width: 100%; border-collapse: collapse; mso-table-lspace: 0pt; mso-table-rspace: 0pt; border: 1px solid ${palette.borderOuter}; margin-bottom: 16px; background-color: ${palette.surfaceWhite};">
+        <tr>
+          <td style="background-color: ${palette.surfaceHeader}; color: ${palette.headingText}; font-family: ${palette.font}; font-size: 14px; font-weight: bold; padding: 12px 15px; border-bottom: 1px solid ${palette.borderOuter}; border-left: 4px solid ${palette.brandAccent}; text-align: left; line-height: 1.35;">
+            <span style="color: ${palette.brandDarkText};">${formatPaddedDayLabel(day.dayNumber)}</span>
+            &nbsp;|&nbsp; ${cleanInlineFormattedText(dayDateLabel)}
+            &nbsp;|&nbsp; ${cleanInlineFormattedText(day.hubName)}${transitionTag}
+            ${themeLine}
+          </td>
+        </tr>
+        ${dayOverviewRowHtml}
+        <tr>
+          <td style="padding: 0; border: 0;">
+            <table role="presentation" class="opt2-stack-table" width="100%" border="0" cellspacing="0" cellpadding="0" style="width: 100%; border-collapse: collapse; mso-table-lspace: 0pt; mso-table-rspace: 0pt; table-layout: fixed; background-color: ${palette.surfaceWhite};">
+              ${itinerary3ColGroupHtml}
+              <thead>
+                <tr class="opt2-hide-mobile">
+                  <th width="15%" style="${thSideStyle} width: 15%; border-top: 0; border-left: 0;">Type &amp; City</th>
+                  <th width="65%" style="${thMainStyle} width: 65%; border-top: 0;">Activities, Services &amp; Complete Details</th>
+                  <th width="20%" style="${thSideStyle} width: 20%; border-top: 0; border-right: 0;">Schedule</th>
+                </tr>
+              </thead>
+              <tbody>
+                ${dayServiceRowsHtml}
+              </tbody>
+            </table>
+          </td>
+        </tr>
+        ${dayNotesRowHtml}
+      </table>
+    `;
+  }).join('');
+
+  // 3C. Additional Trip-Wide / Unscheduled Services (if present)
+  const additionalServicesHtml = model.additionalServices && model.additionalServices.length > 0 ? `
+    <table role="presentation" width="100%" border="0" cellspacing="0" cellpadding="0" style="width: 100%; border-collapse: collapse; mso-table-lspace: 0pt; mso-table-rspace: 0pt; border: 1px solid ${palette.borderOuter}; margin-bottom: 16px; background-color: ${palette.surfaceWhite};">
+      <tr>
+        <td style="background-color: ${palette.surfaceHeader}; color: ${palette.headingText}; font-family: ${palette.font}; font-size: 13px; font-weight: bold; padding: 10px 14px; border-bottom: 1px solid ${palette.borderOuter}; border-left: 4px solid ${palette.brandAccent}; text-align: left;">
+          TRIP-WIDE &nbsp;|&nbsp; Additional Included Services
+        </td>
+      </tr>
+      <tr>
+        <td style="padding: 0; border: 0;">
+          <table role="presentation" class="opt2-stack-table" width="100%" border="0" cellspacing="0" cellpadding="0" style="width: 100%; border-collapse: collapse; mso-table-lspace: 0pt; mso-table-rspace: 0pt; table-layout: fixed; background-color: ${palette.surfaceWhite};">
+            ${itinerary3ColGroupHtml}
+            <thead>
+              <tr class="opt2-hide-mobile">
+                <th width="15%" style="${thSideStyle} width: 15%; border-top: 0; border-left: 0;">Type &amp; City</th>
+                <th width="65%" style="${thMainStyle} width: 65%; border-top: 0;">Service Details, Description &amp; Inclusions</th>
+                <th width="20%" style="${thSideStyle} width: 20%; border-top: 0; border-right: 0;">Schedule</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${model.additionalServices.map((a, idx) => {
+                const rowBg = idx % 2 === 0 ? palette.surfaceWhite : palette.surfaceAlt;
+                const isLastRow = idx === model.additionalServices.length - 1;
+                const bottomBorderOverride = isLastRow ? ' border-bottom: 0;' : '';
+                const detailsParts: string[] = [
+                  `<div style="font-family: ${palette.font}; font-size: 14px; font-weight: bold; color: ${palette.headingText}; margin: 0 0 5px 0; line-height: 1.35;">${cleanInlineFormattedText(a.name)}</div>`
+                ];
+                if (a.summary) {
+                  detailsParts.push(`<div style="font-family: ${palette.font}; font-size: 12px; color: ${palette.secondaryText}; margin: 0 0 8px 0; line-height: 1.5;">${cleanInlineFormattedText(a.summary)}</div>`);
+                }
+                if (a.overview && a.overview.trim()) {
+                  const rendered = renderSpreadsheetRichText(a.overview, {
+                    fontSize: '13px',
+                    lineHeight: '1.6',
+                    color: palette.bodyText,
+                    strongColor: palette.headingText,
+                    borderColor: palette.borderOuter,
+                    linkColor: palette.brandDarkText,
+                    headerBgColor: palette.surfaceHeader
+                  });
+                  if (rendered) {
+                    detailsParts.push(`<div style="margin: 8px 0 10px 0; padding-top: 8px; border-top: 1px solid ${palette.borderInner};"><div style="font-family: ${palette.font}; font-size: 11px; font-weight: bold; text-transform: uppercase; letter-spacing: 0.5px; color: ${palette.brandDarkText}; margin: 0 0 4px 0;">Description</div><div>${rendered}</div></div>`);
+                  }
+                }
+                if (a.inclusions && a.inclusions.length > 0) {
+                  detailsParts.push(`<div style="margin: 10px 0 8px 0;"><div style="font-family: ${palette.font}; font-size: 11px; font-weight: bold; text-transform: uppercase; letter-spacing: 0.5px; color: ${palette.inclusionAccent}; margin: 0 0 4px 0;">Inclusions</div>${renderOption2BulletListHtml(a.inclusions, palette)}</div>`);
+                }
+                if (a.exclusions && a.exclusions.length > 0) {
+                  detailsParts.push(`<div style="margin: 10px 0 8px 0;"><div style="font-family: ${palette.font}; font-size: 11px; font-weight: bold; text-transform: uppercase; letter-spacing: 0.5px; color: ${palette.exclusionAccent}; margin: 0 0 4px 0;">Exclusions</div>${renderOption2BulletListHtml(a.exclusions, palette, { textColor: palette.secondaryText })}</div>`);
+                }
+                if (a.specialInstructions && a.specialInstructions.trim()) {
+                  detailsParts.push(renderOption2SpecialInstructionsBox('Special Instructions', a.specialInstructions, palette));
+                }
+                return `
+                  <tr>
+                    <td width="15%" class="opt2-side-top" style="${tdSideCompact} width: 15%; background-color: ${rowBg}; border-left: 0;${bottomBorderOverride}">
+                      <div class="opt2-inline-mobile" style="font-weight: bold; color: ${palette.headingText}; font-size: 11.5px; line-height: 1.35;">${cleanInlineFormattedText(a.category || 'Package Service')}</div>
+                      <div class="opt2-inline-mobile" style="font-size: 11px; color: ${palette.secondaryText}; margin-top: 3px; line-height: 1.35;">${cleanInlineFormattedText(model.destination)}</div>
+                    </td>
+                    <td width="65%" class="opt2-main-cell" style="${tdMainDetails} width: 65%; background-color: ${rowBg};${bottomBorderOverride}">${detailsParts.join('')}</td>
+                    <td width="20%" class="opt2-side-bottom" style="${tdScheduleCompact} width: 20%; background-color: ${rowBg}; border-right: 0;${bottomBorderOverride}">
+                      <div class="opt2-inline-mobile" style="font-weight: bold; color: ${palette.headingText}; font-size: 11.5px;">Trip-Wide</div>
+                      <div class="opt2-inline-mobile" style="font-size: 11px; color: ${palette.secondaryText}; margin-top: 3px;">${cleanInlineFormattedText(model.dateSpanText || 'Included')}</div>
+                      <div class="opt2-inline-mobile" style="font-size: 11px; color: ${palette.brandDarkText}; font-weight: bold; margin-top: 4px;">Included</div>
+                    </td>
+                  </tr>
+                `;
+              }).join('')}
+            </tbody>
+          </table>
+        </td>
+      </tr>
+    </table>
+  ` : '';
+
+  const itinerarySectionHtml = `
+    ${renderOption2SectionHeading('Day-Wise Itinerary', palette, 'Chronological schedule, day-wise overviews, activities, transfers and operational details')}
+    ${preTripVisaHtml}
+    ${dayBlocksHtml || `
+      <table role="presentation" width="100%" border="0" cellspacing="0" cellpadding="0" style="width: 100%; border-collapse: collapse; border: 1px solid ${palette.borderOuter}; margin-bottom: 16px;">
+        <tr>
+          <td style="${tdBase} background-color: ${palette.surfaceWhite}; color: ${palette.secondaryText}; text-align: center;">
+            No itinerary days configured for this quotation.
+          </td>
+        </tr>
+      </table>
+    `}
+    ${additionalServicesHtml}
+  `;
+
+  // --------------------------------------------------------------------------
+  // SECTION 4: ACCOMMODATION
+  // Desktop column proportions: 13% (City) | 63% (Hotel & Room Details) | 14% (Stay Dates) | 10% (Nights & Rooms)
+  // Mobile (<= 620px): City stacks top, Hotel Details full-width 100%, Stay Dates & Nights stack cleanly below.
   // --------------------------------------------------------------------------
   interface MergedHotelRow {
     typeLabel: string;
@@ -2758,61 +3316,65 @@ export function renderOption2CompleteFormattedHtmlEmail(
   });
 
   const hotelTableHtml = `
-    <div style="font-family: ${EXCEL_FONT}; font-size: 11.5px; font-weight: bold; color: ${EXCEL_NAVY}; text-transform: uppercase; margin: 10px 0 4px 0; page-break-after: avoid;">
-      1. Hotel Accommodation
-    </div>
-    <table role="presentation" width="100%" border="0" cellspacing="0" cellpadding="0" style="width: 100%; min-width: 580px; border-collapse: collapse; mso-table-lspace: 0pt; mso-table-rspace: 0pt; border: 1px solid ${EXCEL_BORDER}; table-layout: fixed; margin-bottom: 14px;">
+    ${renderOption2SectionHeading('Accommodation', palette, 'Confirmed hotel properties, room categories, meal plans, and stay dates')}
+    <table role="presentation" class="opt2-stack-table" width="100%" border="0" cellspacing="0" cellpadding="0" style="width: 100%; border-collapse: collapse; mso-table-lspace: 0pt; mso-table-rspace: 0pt; border: 1px solid ${palette.borderOuter}; table-layout: fixed; margin-bottom: 16px; background-color: ${palette.surfaceWhite};">
+      <colgroup>
+        <col width="13%" style="width: 13%;" />
+        <col width="63%" style="width: 63%;" />
+        <col width="14%" style="width: 14%;" />
+        <col width="10%" style="width: 10%;" />
+      </colgroup>
       <thead>
-        <tr>
-          <th style="${thStyle} width: 11%;">Type</th>
-          <th style="${thStyle} width: 16%;">Hotel City / Area</th>
-          <th style="${thStyle} width: 43%;">Details (Dynamic Hotel Price)</th>
-          <th style="${thCenterStyle} width: 8%;">Nights</th>
-          <th style="${thStyle} width: 15%;">Dates</th>
-          <th style="${thCenterStyle} width: 7%;">No.</th>
+        <tr class="opt2-hide-mobile">
+          <th width="13%" style="${thSideStyle} width: 13%;">City / Area</th>
+          <th width="63%" style="${thMainStyle} width: 63%;">Hotel &amp; Room Details</th>
+          <th width="14%" style="${thSideStyle} width: 14%;">Stay Dates</th>
+          <th width="10%" style="${thSideCenterStyle} width: 10%;">Nights</th>
         </tr>
       </thead>
       <tbody>
         ${hotelRows.length === 0 ? `
           <tr>
-            <td colspan="6" style="${tdBase} background-color: ${EXCEL_WHITE_ROW}; color: ${EXCEL_TEXT_SECONDARY}; text-align: center;">
+            <td colspan="4" style="${tdBase} background-color: ${palette.surfaceWhite}; color: ${palette.secondaryText}; text-align: center; padding: 14px;">
               Land-Only Quotation &mdash; No Hotel Accommodation Included
             </td>
           </tr>
         ` : hotelRows.map((row, idx) => {
-          const rowBg = idx % 2 === 0 ? EXCEL_BLUE_ROW : EXCEL_WHITE_ROW;
+          const rowBg = idx % 2 === 0 ? palette.surfaceWhite : palette.surfaceAlt;
           const detailsHtml = row.isNoAccommodation
             ? `
-              <div style="font-weight: bold; color: ${EXCEL_TEXT_PRIMARY};">${cleanInlineFormattedText(row.hotelName)}</div>
-              <div style="font-size: 10.5px; color: ${EXCEL_TEXT_SECONDARY}; margin-top: 2px;">${cleanInlineFormattedText(row.roomType)}</div>
+              <div style="font-weight: bold; font-size: 13.5px; color: ${palette.headingText}; margin-bottom: 4px;">${cleanInlineFormattedText(row.hotelName)}</div>
+              <div style="font-size: 12.5px; color: ${palette.secondaryText}; line-height: 1.5;">${cleanInlineFormattedText(row.roomType)}</div>
             `
             : `
-              <div style="font-weight: bold; font-size: 11.5px; color: ${EXCEL_TEXT_PRIMARY}; margin-bottom: 3px;">
-                ${cleanInlineFormattedText(row.hotelName)}${row.starRating ? ` <span style="font-weight: normal; color: ${EXCEL_TEXT_SECONDARY}; font-size: 10.5px;">(${cleanInlineFormattedText(row.starRating)})</span>` : ''}
+              <div style="font-weight: bold; font-size: 14px; color: ${palette.headingText}; margin-bottom: 5px; line-height: 1.35;">
+                ${cleanInlineFormattedText(row.hotelName)}${row.starRating ? ` <span style="font-weight: normal; color: ${palette.secondaryText}; font-size: 12px;">(${cleanInlineFormattedText(row.starRating)})</span>` : ''}
               </div>
-              <div style="font-size: 10.5px; color: ${EXCEL_TEXT_PRIMARY}; line-height: 1.45;">
-                <strong>Room Configuration:</strong> ${cleanInlineFormattedText(row.roomType)}<br/>
-                <strong>Meal Plan:</strong> ${cleanInlineFormattedText(row.mealPlan)}<br/>
-                <strong>Occupancy:</strong> ${cleanInlineFormattedText(row.occupancy)}
+              <div style="font-size: 12.5px; color: ${palette.bodyText}; line-height: 1.55; margin-bottom: 6px;">
+                <strong style="color: ${palette.headingText};">Room Category:</strong> ${cleanInlineFormattedText(row.roomType)}<br/>
+                <strong style="color: ${palette.headingText};">Meal Plan:</strong> ${cleanInlineFormattedText(row.mealPlan)}<br/>
+                <strong style="color: ${palette.headingText};">Occupancy:</strong> ${cleanInlineFormattedText(row.occupancy)}
               </div>
-              ${row.overview ? `<div style="margin-top: 4px;">${renderSpreadsheetRichText(row.overview, { fontSize: '10.5px' })}</div>` : ''}
-              ${row.inclusions.length > 0 ? `<div style="font-size: 10.5px; color: ${EXCEL_TEXT_PRIMARY}; margin-top: 3px;"><strong>Inclusions:</strong> ${row.inclusions.map(cleanInlineFormattedText).join(' &bull; ')}</div>` : ''}
-              ${row.exclusions.length > 0 ? `<div style="font-size: 10.5px; color: ${EXCEL_TEXT_SECONDARY}; margin-top: 2px;"><strong>Exclusions:</strong> ${row.exclusions.map(cleanInlineFormattedText).join(' &bull; ')}</div>` : ''}
-              ${row.notes ? `<div style="font-size: 10.5px; color: ${EXCEL_TEXT_SECONDARY}; margin-top: 3px;"><strong>Stay Notes:</strong> ${renderSpreadsheetRichText(row.notes, { fontSize: '10.5px', color: EXCEL_TEXT_SECONDARY })}</div>` : ''}
+              ${row.overview && row.overview.trim() ? `<div style="margin: 8px 0 8px 0; padding-top: 8px; border-top: 1px solid ${palette.borderInner};"><div style="font-family: ${palette.font}; font-size: 11px; font-weight: bold; text-transform: uppercase; letter-spacing: 0.5px; color: ${palette.brandDarkText}; margin: 0 0 4px 0;">Description</div><div>${renderSpreadsheetRichText(row.overview, { fontSize: '12.5px', lineHeight: '1.6', color: palette.bodyText, strongColor: palette.headingText, linkColor: palette.brandDarkText })}</div></div>` : ''}
+              ${row.inclusions.length > 0 ? `<div style="margin: 8px 0 6px 0;"><div style="font-family: ${palette.font}; font-size: 11px; font-weight: bold; text-transform: uppercase; letter-spacing: 0.5px; color: ${palette.inclusionAccent}; margin: 0 0 4px 0;">Inclusions</div>${renderOption2BulletListHtml(row.inclusions, palette, { fontSize: '12.5px', textColor: palette.bodyText })}</div>` : ''}
+              ${row.exclusions.length > 0 ? `<div style="margin: 8px 0 6px 0;"><div style="font-family: ${palette.font}; font-size: 11px; font-weight: bold; text-transform: uppercase; letter-spacing: 0.5px; color: ${palette.exclusionAccent}; margin: 0 0 4px 0;">Exclusions</div>${renderOption2BulletListHtml(row.exclusions, palette, { fontSize: '12.5px', textColor: palette.secondaryText })}</div>` : ''}
+              ${row.notes && row.notes.trim() ? renderOption2SpecialInstructionsBox('Special Instructions', row.notes, palette) : ''}
             `;
 
           return `
             <tr>
-              <td style="${tdBase} background-color: ${rowBg}; font-weight: bold;">${cleanInlineFormattedText(row.typeLabel)}</td>
-              <td style="${tdBase} background-color: ${rowBg}; font-weight: bold;">${cleanInlineFormattedText(row.cityArea)}</td>
-              <td style="${tdBase} background-color: ${rowBg};">${detailsHtml}</td>
-              <td style="${tdBase} background-color: ${rowBg}; text-align: center; font-weight: bold;">${row.nights}</td>
-              <td style="${tdBase} background-color: ${rowBg}; font-size: 10.5px;">
-                <strong>In:</strong> ${cleanInlineFormattedText(row.checkInDate)}<br/>
-                <strong>Out:</strong> ${cleanInlineFormattedText(row.checkOutDate)}
+              <td width="13%" class="opt2-side-top" style="${tdSideCompact} width: 13%; background-color: ${rowBg};">
+                <div class="opt2-inline-mobile" style="font-weight: bold; color: ${palette.headingText}; font-size: 12px;">${cleanInlineFormattedText(row.cityArea)}</div>
+                <div class="opt2-inline-mobile" style="font-size: 11px; color: ${palette.secondaryText}; margin-top: 3px;">${cleanInlineFormattedText(row.typeLabel)}</div>
               </td>
-              <td style="${tdBase} background-color: ${rowBg}; text-align: center; font-weight: bold;">
-                ${row.isNoAccommodation ? '&mdash;' : `${row.roomsCount} ${row.roomsCount === 1 ? 'Rm' : 'Rms'}`}
+              <td width="63%" class="opt2-main-cell" style="${tdMainDetails} width: 63%; background-color: ${rowBg};">${detailsHtml}</td>
+              <td width="14%" class="opt2-stack-cell" style="${tdSideCompact} width: 14%; background-color: ${rowBg}; font-size: 11.5px;">
+                <div class="opt2-inline-mobile"><strong style="color: ${palette.headingText};">In:</strong> ${cleanInlineFormattedText(row.checkInDate)}</div>
+                <div class="opt2-inline-mobile" style="margin-top: 4px;"><strong style="color: ${palette.headingText};">Out:</strong> ${cleanInlineFormattedText(row.checkOutDate)}</div>
+              </td>
+              <td width="10%" class="opt2-side-bottom" style="${tdSideCompact} width: 10%; background-color: ${rowBg}; text-align: center;">
+                <div class="opt2-inline-mobile" style="font-weight: bold; color: ${palette.headingText}; font-size: 12px;">${row.nights} ${row.nights === 1 ? 'Night' : 'Nights'}</div>
+                <div class="opt2-inline-mobile" style="font-size: 11px; color: ${palette.secondaryText}; margin-top: 3px;">${row.isNoAccommodation ? '&mdash;' : `${row.roomsCount} ${row.roomsCount === 1 ? 'Rm' : 'Rms'}`}</div>
               </td>
             </tr>
           `;
@@ -2822,293 +3384,156 @@ export function renderOption2CompleteFormattedHtmlEmail(
   `;
 
   // --------------------------------------------------------------------------
-  // C & D. SERVICES, TRANSFERS AND ACTIVITIES TABLE
-  // Columns: Type | Service / Hotel City / Area | Details | Day | Dates | Unit
-  // Preserves exact chronological Day 1..N order
-  // --------------------------------------------------------------------------
-  const serviceRowsHtml: string[] = [];
-  let serviceZebraIndex = 0;
-
-  // 1. Pre-Departure Visa & Ancillary Services (if configured)
-  if (model.visaServices && model.visaServices.length > 0) {
-    model.visaServices.forEach((v) => {
-      const bg = serviceZebraIndex % 2 === 0 ? EXCEL_BLUE_ROW : EXCEL_WHITE_ROW;
-      serviceZebraIndex++;
-      const visaDate = v.rawItem?.travelDate || model.travelStartDate || 'Pre-Departure';
-      serviceRowsHtml.push(`
-        <tr>
-          <td style="${tdBase} background-color: ${bg}; font-weight: bold;">${cleanInlineFormattedText(classifyServiceTypeLabel(v))}</td>
-          <td style="${tdBase} background-color: ${bg};">
-            <strong>${cleanInlineFormattedText(v.listingName)}</strong><br/>
-            <span style="font-size: 10.5px; color: ${EXCEL_TEXT_SECONDARY};">${cleanInlineFormattedText(model.destination)}</span>
-          </td>
-          <td style="${tdBase} background-color: ${bg};">${buildOption2ServiceDetailsHtml(v, visaDate)}</td>
-          <td style="${tdBase} background-color: ${bg}; text-align: center; font-weight: bold;">Pre-Trip</td>
-          <td style="${tdBase} background-color: ${bg}; font-size: 10.5px;">${cleanInlineFormattedText(visaDate)}</td>
-          <td style="${tdBase} background-color: ${bg}; text-align: center;">${cleanInlineFormattedText(resolveServiceUnitText(v))}</td>
-        </tr>
-      `);
-    });
-  }
-
-  // 2. Day 1..N Chronological Itinerary Services
-  model.days.forEach((day) => {
-    const nonHotelServices = day.services.filter((s) => !isHotelPresentationService(s));
-    const dayDateLabel = `${day.dayOfWeek}, ${day.formattedDate}`;
-
-    // Optional Day Transition / Theme / Overview banner row in crisp white
-    if (day.dayOverview || day.customTheme || day.isTransitionDay) {
-      const transitionTag = day.isTransitionDay && day.prevHubName
-        ? ` [Transfer: ${cleanInlineFormattedText(day.prevHubName)} &rarr; ${cleanInlineFormattedText(day.hubName)}]`
-        : '';
-      const themeTag = day.customTheme ? ` &mdash; ${cleanInlineFormattedText(day.customTheme)}` : '';
-      serviceRowsHtml.push(`
-        <tr>
-          <td colspan="6" style="${tdBase} background-color: ${EXCEL_WHITE_ROW};">
-            <strong style="color: ${EXCEL_NAVY};">Day ${day.dayNumber} (${cleanInlineFormattedText(dayDateLabel)}) &mdash; ${cleanInlineFormattedText(day.hubName)}</strong>${transitionTag}${themeTag}
-            ${day.dayOverview ? `<div style="margin-top: 3px;">${renderSpreadsheetRichText(day.dayOverview, { fontSize: '10.5px' })}</div>` : ''}
-          </td>
-        </tr>
-      `);
-    }
-
-    if (nonHotelServices.length === 0) {
-      serviceRowsHtml.push(`
-        <tr>
-          <td style="${tdBase} background-color: ${EXCEL_WHITE_ROW}; font-weight: bold;">Leisure</td>
-          <td style="${tdBase} background-color: ${EXCEL_WHITE_ROW};">
-            <strong>Day at Leisure</strong><br/>
-            <span style="font-size: 10.5px; color: ${EXCEL_TEXT_SECONDARY};">${cleanInlineFormattedText(day.hubName)}</span>
-          </td>
-          <td style="${tdBase} background-color: ${EXCEL_WHITE_ROW};">
-            <strong>Day at Leisure in ${cleanInlineFormattedText(day.hubName)} (Self-Paced)</strong><br/>
-            <span style="font-size: 10.5px; color: ${EXCEL_TEXT_SECONDARY};">Free time for personal exploration, neighborhood shopping, and local dining discoveries.</span>
-          </td>
-          <td style="${tdBase} background-color: ${EXCEL_WHITE_ROW}; text-align: center; font-weight: bold;">Day ${day.dayNumber}</td>
-          <td style="${tdBase} background-color: ${EXCEL_WHITE_ROW}; font-size: 10.5px;">${cleanInlineFormattedText(day.formattedDate)}</td>
-          <td style="${tdBase} background-color: ${EXCEL_WHITE_ROW}; text-align: center;">&mdash;</td>
-        </tr>
-      `);
-    } else {
-      nonHotelServices.forEach((s) => {
-        const bg = serviceZebraIndex % 2 === 0 ? EXCEL_BLUE_ROW : EXCEL_WHITE_ROW;
-        serviceZebraIndex++;
-        const cityLabel = s.rawItem?.product?.city || day.hubName;
-        serviceRowsHtml.push(`
-          <tr>
-            <td style="${tdBase} background-color: ${bg}; font-weight: bold;">${cleanInlineFormattedText(classifyServiceTypeLabel(s))}</td>
-            <td style="${tdBase} background-color: ${bg};">
-              <strong>${cleanInlineFormattedText(s.listingName)}</strong><br/>
-              <span style="font-size: 10.5px; color: ${EXCEL_TEXT_SECONDARY};">${cleanInlineFormattedText(cityLabel)}</span>
-            </td>
-            <td style="${tdBase} background-color: ${bg};">${buildOption2ServiceDetailsHtml(s, day.formattedDate)}</td>
-            <td style="${tdBase} background-color: ${bg}; text-align: center; font-weight: bold;">Day ${day.dayNumber}</td>
-            <td style="${tdBase} background-color: ${bg}; font-size: 10.5px;">
-              ${cleanInlineFormattedText(day.formattedDate)}
-              ${s.serviceTime ? `<br/><span style="color: ${EXCEL_TEXT_SECONDARY};">${cleanInlineFormattedText(s.serviceTime)}</span>` : ''}
-            </td>
-            <td style="${tdBase} background-color: ${bg}; text-align: center;">${cleanInlineFormattedText(resolveServiceUnitText(s))}</td>
-          </tr>
-        `);
-      });
-    }
-
-    if (day.dayNotes && day.dayNotes.trim()) {
-      serviceRowsHtml.push(`
-        <tr>
-          <td colspan="6" style="${tdBase} background-color: ${EXCEL_WHITE_ROW}; font-size: 10.5px; color: ${EXCEL_TEXT_SECONDARY};">
-            <strong style="color: ${EXCEL_TEXT_PRIMARY};">Day ${day.dayNumber} Operational Notes:</strong> ${renderSpreadsheetRichText(day.dayNotes, { fontSize: '10.5px', color: EXCEL_TEXT_SECONDARY })}
-          </td>
-        </tr>
-      `);
-    }
-  });
-
-  // 3. Additional unscheduled / trip-wide services (if any)
-  if (model.additionalServices && model.additionalServices.length > 0) {
-    model.additionalServices.forEach((a) => {
-      const bg = serviceZebraIndex % 2 === 0 ? EXCEL_BLUE_ROW : EXCEL_WHITE_ROW;
-      serviceZebraIndex++;
-      serviceRowsHtml.push(`
-        <tr>
-          <td style="${tdBase} background-color: ${bg}; font-weight: bold;">${cleanInlineFormattedText(a.category || 'Package Service')}</td>
-          <td style="${tdBase} background-color: ${bg};">
-            <strong>${cleanInlineFormattedText(a.name)}</strong><br/>
-            <span style="font-size: 10.5px; color: ${EXCEL_TEXT_SECONDARY};">${cleanInlineFormattedText(model.destination)}</span>
-          </td>
-          <td style="${tdBase} background-color: ${bg};">
-            <div style="font-weight: bold; margin-bottom: 3px;">${cleanInlineFormattedText(a.name)}</div>
-            ${a.summary ? `<div style="font-size: 10.5px; margin-bottom: 3px;">${cleanInlineFormattedText(a.summary)}</div>` : ''}
-            ${a.overview ? `<div>${renderSpreadsheetRichText(a.overview, { fontSize: '10.5px' })}</div>` : ''}
-            ${a.inclusions && a.inclusions.length > 0 ? `<div style="font-size: 10.5px; margin-top: 3px;"><strong>Inclusions:</strong> ${a.inclusions.map(cleanInlineFormattedText).join(' &bull; ')}</div>` : ''}
-            ${a.exclusions && a.exclusions.length > 0 ? `<div style="font-size: 10.5px; color: ${EXCEL_TEXT_SECONDARY}; margin-top: 2px;"><strong>Exclusions:</strong> ${a.exclusions.map(cleanInlineFormattedText).join(' &bull; ')}</div>` : ''}
-            ${a.specialInstructions ? `<div style="font-size: 10.5px; margin-top: 3px;"><strong>Notes:</strong> ${renderSpreadsheetRichText(a.specialInstructions, { fontSize: '10.5px' })}</div>` : ''}
-          </td>
-          <td style="${tdBase} background-color: ${bg}; text-align: center; font-weight: bold;">Trip-Wide</td>
-          <td style="${tdBase} background-color: ${bg}; font-size: 10.5px;">${cleanInlineFormattedText(model.dateSpanText || 'Included')}</td>
-          <td style="${tdBase} background-color: ${bg}; text-align: center;">Included</td>
-        </tr>
-      `);
-    });
-  }
-
-  const servicesTableHtml = `
-    <div style="font-family: ${EXCEL_FONT}; font-size: 11.5px; font-weight: bold; color: ${EXCEL_NAVY}; text-transform: uppercase; margin: 12px 0 4px 0; page-break-after: avoid;">
-      2. Services, Transfers &amp; Activities
-    </div>
-    <table role="presentation" width="100%" border="0" cellspacing="0" cellpadding="0" style="width: 100%; min-width: 600px; border-collapse: collapse; mso-table-lspace: 0pt; mso-table-rspace: 0pt; border: 1px solid ${EXCEL_BORDER}; table-layout: fixed; margin-bottom: 14px;">
-      <thead>
-        <tr>
-          <th style="${thStyle} width: 13%;">Type</th>
-          <th style="${thStyle} width: 17%;">Service / Hotel City / Area</th>
-          <th style="${thStyle} width: 44%;">Details</th>
-          <th style="${thCenterStyle} width: 8%;">Day</th>
-          <th style="${thStyle} width: 11%;">Dates</th>
-          <th style="${thCenterStyle} width: 7%;">Unit</th>
-        </tr>
-      </thead>
-      <tbody>
-        ${serviceRowsHtml.length > 0 ? serviceRowsHtml.join('') : `
-          <tr>
-            <td colspan="6" style="${tdBase} background-color: ${EXCEL_WHITE_ROW}; color: ${EXCEL_TEXT_SECONDARY}; text-align: center;">
-              No ground services configured for this quotation.
-            </td>
-          </tr>
-        `}
-      </tbody>
-    </table>
-  `;
-
-  // --------------------------------------------------------------------------
-  // E. SECTION 3: QUOTATION PRICING SUMMARY (STRICT TWO-ROW DISPLAY)
-  // Displays ONLY:
-  //   1. Land Part Total
-  //   2. Hotel Part Total
-  // Both values come exclusively from the authoritative committed quotation
-  // snapshot / central pricing engine in the quotation's commercial currency.
-  // Never fabricates a value or substitutes zero when unavailable.
+  // SECTION 5: PRICING SUMMARY (PRESERVES AUTHORITATIVE VALUES & 2-ROW INVARIANT)
+  // Displays authoritative Land Part Total & Hotel Part Total (plus Promotional
+  // Discount row ONLY when an authoritative promotion is applied).
+  // Zero recalculation, zero invented figures, zero leaked nett costs/margins.
   // --------------------------------------------------------------------------
   const pricingValidation = validateOption2PricingSummary(model);
   const pricingCurrencyLabel = model.currency ? cleanInlineFormattedText(model.currency) : 'UNAVAILABLE';
 
   const landPartCellValue = pricingValidation.landPartDisplay
     ? cleanInlineFormattedText(pricingValidation.landPartDisplay)
-    : `<span style="color: #b91c1c; font-weight: bold;">Unavailable (Missing Land Part Total)</span>`;
+    : `<span style="color: #B91C1C; font-weight: bold;">Unavailable (Missing Land Part Total)</span>`;
 
   const hotelPartCellValue = pricingValidation.hotelPartDisplay
     ? cleanInlineFormattedText(pricingValidation.hotelPartDisplay)
-    : `<span style="color: #b91c1c; font-weight: bold;">Unavailable (Missing Hotel Part Total)</span>`;
+    : `<span style="color: #B91C1C; font-weight: bold;">Unavailable (Missing Hotel Part Total)</span>`;
 
   const missingPricingWarningHtml = !pricingValidation.isValid
-    ? `<div style="font-family: ${EXCEL_FONT}; font-size: 11px; color: #991b1b; background-color: #fef2f2; border: 1px solid #dc2626; padding: 8px 10px; margin-bottom: 10px; font-weight: bold;">${cleanInlineFormattedText(pricingValidation.errorMessage || 'Authoritative quotation pricing totals are unavailable.')}</div>`
+    ? `<div style="font-family: ${palette.font}; font-size: 12px; color: #991B1B; background-color: #FEF2F2; border: 1px solid #FCA5A5; border-left: 3px solid #DC2626; padding: 10px 12px; margin-bottom: 10px; font-weight: bold;">${cleanInlineFormattedText(pricingValidation.errorMessage || 'Authoritative quotation pricing totals are unavailable.')}</div>`
     : '';
 
   const pricingSummaryHtml = `
-    <div style="font-family: ${EXCEL_FONT}; font-size: 11.5px; font-weight: bold; color: ${EXCEL_NAVY}; text-transform: uppercase; margin: 12px 0 4px 0; page-break-after: avoid;">
-      3. Quotation Pricing Summary
-    </div>
+    ${renderOption2SectionHeading('Pricing Summary', palette, `Authoritative quotation totals in ${pricingCurrencyLabel}`)}
     ${missingPricingWarningHtml}
-    <table role="presentation" width="100%" border="0" cellspacing="0" cellpadding="0" style="width: 100%; border-collapse: collapse; mso-table-lspace: 0pt; mso-table-rspace: 0pt; border: 1px solid ${EXCEL_BORDER}; table-layout: fixed; margin-bottom: 14px;">
+    <table role="presentation" width="100%" border="0" cellspacing="0" cellpadding="0" style="width: 100%; border-collapse: collapse; mso-table-lspace: 0pt; mso-table-rspace: 0pt; border: 1px solid ${palette.borderOuter}; table-layout: fixed; margin-bottom: 16px; background-color: ${palette.surfaceWhite};">
+      <colgroup>
+        <col width="68%" style="width: 68%;" />
+        <col width="32%" style="width: 32%;" />
+      </colgroup>
       <thead>
         <tr>
-          <th style="${thStyle} width: 68%;">Pricing Component</th>
-          <th style="${thStyle} width: 32%; text-align: right;">Amount (${pricingCurrencyLabel})</th>
+          <th width="68%" class="opt2-pricing-label" style="${thStyle} width: 68%;">Pricing Component</th>
+          <th width="32%" class="opt2-pricing-val" style="${thRightStyle} width: 32%;">Amount (${pricingCurrencyLabel})</th>
         </tr>
       </thead>
       <tbody>
         <tr>
-          <td style="${tdBase} width: 68%; background-color: ${EXCEL_WHITE_ROW}; font-size: 11.5px; font-weight: bold; color: ${EXCEL_NAVY};">Land Part Total</td>
-          <td style="${tdBase} width: 32%; background-color: ${EXCEL_WHITE_ROW}; text-align: right; font-size: 12px; font-weight: bold; color: ${EXCEL_NAVY};">${landPartCellValue}</td>
+          <td width="68%" class="opt2-pricing-label" style="${tdBase} width: 68%; background-color: ${palette.surfaceWhite}; font-size: 13px; font-weight: bold; color: ${palette.headingText}; padding: 12px 14px;">Land Part Total</td>
+          <td width="32%" class="opt2-pricing-val" style="${tdBase} width: 32%; background-color: ${palette.surfaceWhite}; text-align: right; font-size: 14px; font-weight: bold; color: ${palette.headingText}; padding: 12px 14px;">${landPartCellValue}</td>
         </tr>
         <tr>
-          <td style="${tdBase} width: 68%; background-color: ${EXCEL_BLUE_ROW}; font-size: 11.5px; font-weight: bold; color: ${EXCEL_NAVY};">Hotel Part Total</td>
-          <td style="${tdBase} width: 32%; background-color: ${EXCEL_BLUE_ROW}; text-align: right; font-size: 12px; font-weight: bold; color: ${EXCEL_NAVY};">${hotelPartCellValue}</td>
+          <td width="68%" class="opt2-pricing-label" style="${tdBase} width: 68%; background-color: ${palette.surfaceAlt}; font-size: 13px; font-weight: bold; color: ${palette.headingText}; padding: 12px 14px;">Hotel Part Total</td>
+          <td width="32%" class="opt2-pricing-val" style="${tdBase} width: 32%; background-color: ${palette.surfaceAlt}; text-align: right; font-size: 14px; font-weight: bold; color: ${palette.headingText}; padding: 12px 14px;">${hotelPartCellValue}</td>
         </tr>
         ${model.appliedPromotion ? `
         <tr>
-          <td style="${tdBase} width: 68%; background-color: #ecfdf5; font-size: 11px; font-weight: bold; color: #065f46;">Promotional Discount (${cleanInlineFormattedText(model.appliedPromotion.code)} — ${cleanInlineFormattedText(model.appliedPromotion.promotionName)})</td>
-          <td style="${tdBase} width: 32%; background-color: #ecfdf5; text-align: right; font-size: 11.5px; font-weight: bold; color: #065f46;">-${cleanInlineFormattedText(model.appliedPromotion.discountAmountFormatted)}</td>
+          <td width="68%" class="opt2-pricing-label" style="${tdBase} width: 68%; background-color: ${palette.brandSoftBg}; font-size: 12.5px; font-weight: bold; color: ${palette.brandDarkText}; padding: 11px 14px;">Promotional Discount (${cleanInlineFormattedText(model.appliedPromotion.code)} &mdash; ${cleanInlineFormattedText(model.appliedPromotion.promotionName)})</td>
+          <td width="32%" class="opt2-pricing-val" style="${tdBase} width: 32%; background-color: ${palette.brandSoftBg}; text-align: right; font-size: 13.5px; font-weight: bold; color: ${palette.brandDarkText}; padding: 11px 14px;">-${cleanInlineFormattedText(model.appliedPromotion.discountAmountFormatted)}</td>
         </tr>
         ` : ''}
       </tbody>
     </table>
   `;
 
-  // Package Inclusions / Exclusions / Policies table (when present)
-  const policyRows: string[] = [];
+  // --------------------------------------------------------------------------
+  // SECTION 6: QUOTATION-LEVEL INCLUSIONS & EXCLUSIONS (20% Label | 80% Details)
+  // --------------------------------------------------------------------------
+  const incExcRows: string[] = [];
   if (model.inclusions.length > 0) {
-    policyRows.push(`
+    incExcRows.push(`
       <tr>
-        <td style="${tdBase} width: 24%; background-color: ${EXCEL_BLUE_ROW}; font-weight: bold;">Package Inclusions</td>
-        <td style="${tdBase} width: 76%; background-color: ${EXCEL_WHITE_ROW};">
-          <ul style="margin: 0; padding-left: 16px; list-style-type: disc;">${model.inclusions.map(inc => `<li style="margin-bottom: 2px;">${cleanInlineFormattedText(inc)}</li>`).join('')}</ul>
+        <td width="20%" class="opt2-stack-cell" style="${tdLabelStyle} width: 20%; color: ${palette.inclusionAccent};">Inclusions</td>
+        <td width="80%" class="opt2-stack-cell" style="${tdMainDetails} width: 80%; background-color: ${palette.surfaceWhite};">
+          ${renderOption2BulletListHtml(model.inclusions, palette, { fontSize: '12.5px', textColor: palette.bodyText })}
         </td>
       </tr>
     `);
   }
   if (model.exclusions.length > 0) {
-    policyRows.push(`
+    incExcRows.push(`
       <tr>
-        <td style="${tdBase} width: 24%; background-color: ${EXCEL_BLUE_ROW}; font-weight: bold;">Package Exclusions</td>
-        <td style="${tdBase} width: 76%; background-color: ${EXCEL_WHITE_ROW};">
-          <ul style="margin: 0; padding-left: 16px; list-style-type: disc;">${model.exclusions.map(exc => `<li style="margin-bottom: 2px;">${cleanInlineFormattedText(exc)}</li>`).join('')}</ul>
-        </td>
-      </tr>
-    `);
-  }
-  if (model.importantInformation) {
-    policyRows.push(`
-      <tr>
-        <td style="${tdBase} width: 24%; background-color: ${EXCEL_BLUE_ROW}; font-weight: bold;">Important Information</td>
-        <td style="${tdBase} width: 76%; background-color: ${EXCEL_WHITE_ROW};">${renderSpreadsheetRichText(model.importantInformation, { fontSize: '11px' })}</td>
-      </tr>
-    `);
-  }
-  if (model.cancellationPolicy) {
-    policyRows.push(`
-      <tr>
-        <td style="${tdBase} width: 24%; background-color: ${EXCEL_BLUE_ROW}; font-weight: bold;">Cancellation Policy</td>
-        <td style="${tdBase} width: 76%; background-color: ${EXCEL_WHITE_ROW};">${renderSpreadsheetRichText(model.cancellationPolicy, { fontSize: '11px' })}</td>
-      </tr>
-    `);
-  }
-  if (model.childAndAttractionPolicies && model.childAndAttractionPolicies.length > 0) {
-    policyRows.push(`
-      <tr>
-        <td style="${tdBase} width: 24%; background-color: ${EXCEL_BLUE_ROW}; font-weight: bold;">Operational &amp; Child Policies</td>
-        <td style="${tdBase} width: 76%; background-color: ${EXCEL_WHITE_ROW};">
-          <ul style="margin: 0; padding-left: 16px; list-style-type: disc;">${model.childAndAttractionPolicies.map(p => `<li style="margin-bottom: 2px;">${cleanInlineFormattedText(p)}</li>`).join('')}</ul>
+        <td width="20%" class="opt2-stack-cell" style="${tdLabelStyle} width: 20%; color: ${palette.exclusionAccent};">Exclusions</td>
+        <td width="80%" class="opt2-stack-cell" style="${tdMainDetails} width: 80%; background-color: ${palette.surfaceAlt};">
+          ${renderOption2BulletListHtml(model.exclusions, palette, { fontSize: '12.5px', textColor: palette.secondaryText })}
         </td>
       </tr>
     `);
   }
 
-  const policiesSectionHtml = policyRows.length > 0 ? `
-    <div style="font-family: ${EXCEL_FONT}; font-size: 11.5px; font-weight: bold; color: ${EXCEL_NAVY}; text-transform: uppercase; margin: 12px 0 4px 0; page-break-after: avoid;">
-      4. Policies &amp; Operational Notes
-    </div>
-    <table role="presentation" width="100%" border="0" cellspacing="0" cellpadding="0" style="width: 100%; border-collapse: collapse; mso-table-lspace: 0pt; mso-table-rspace: 0pt; border: 1px solid ${EXCEL_BORDER}; table-layout: fixed; margin-bottom: 14px;">
+  const inclusionsExclusionsSectionHtml = incExcRows.length > 0 ? `
+    ${renderOption2SectionHeading('Inclusions &amp; Exclusions', palette, 'Quotation-level package inclusions and exclusions')}
+    <table role="presentation" class="opt2-stack-table" width="100%" border="0" cellspacing="0" cellpadding="0" style="width: 100%; border-collapse: collapse; mso-table-lspace: 0pt; mso-table-rspace: 0pt; border: 1px solid ${palette.borderOuter}; table-layout: fixed; margin-bottom: 16px; background-color: ${palette.surfaceWhite};">
+      <colgroup>
+        <col width="20%" style="width: 20%;" />
+        <col width="80%" style="width: 80%;" />
+      </colgroup>
       <tbody>
-        ${policyRows.join('')}
+        ${incExcRows.join('')}
       </tbody>
     </table>
   ` : '';
 
   // --------------------------------------------------------------------------
-  // F. COMPLETE DESTINATION-SPECIFIC COMMERCIAL QUOTATION TERMS
-  // Preserves original rich-text structure & formatting verbatim: headings,
-  // subheadings, bold, italic, underline, numbered clauses, bullets, tables,
-  // hyperlinks, indentation, text alignment, paragraph breaks, and multi-
-  // destination separation.
+  // SECTION 7: SPECIAL INSTRUCTIONS & IMPORTANT NOTES (QUOTATION-LEVEL)
+  // --------------------------------------------------------------------------
+  const specialNotesBlocks: string[] = [];
+  if (model.agentNotes && model.agentNotes.trim()) {
+    specialNotesBlocks.push(renderOption2SpecialInstructionsBox('Special Instructions', model.agentNotes, palette));
+  }
+  if (model.importantInformation && model.importantInformation.trim()) {
+    specialNotesBlocks.push(renderOption2SpecialInstructionsBox('Important Information', model.importantInformation, palette));
+  }
+
+  const policyTableRows: string[] = [];
+  if (model.cancellationPolicy && model.cancellationPolicy.trim()) {
+    policyTableRows.push(`
+      <tr>
+        <td width="20%" class="opt2-stack-cell" style="${tdLabelStyle} width: 20%;">Cancellation Policy</td>
+        <td width="80%" class="opt2-stack-cell" style="${tdMainDetails} width: 80%; background-color: ${palette.surfaceWhite};">${renderSpreadsheetRichText(model.cancellationPolicy, { fontSize: '12.5px', lineHeight: '1.6', color: palette.bodyText, strongColor: palette.headingText, linkColor: palette.brandDarkText })}</td>
+      </tr>
+    `);
+  }
+  if (model.childAndAttractionPolicies && model.childAndAttractionPolicies.length > 0) {
+    policyTableRows.push(`
+      <tr>
+        <td width="20%" class="opt2-stack-cell" style="${tdLabelStyle} width: 20%;">Operational &amp; Child Policies</td>
+        <td width="80%" class="opt2-stack-cell" style="${tdMainDetails} width: 80%; background-color: ${palette.surfaceAlt};">
+          ${renderOption2BulletListHtml(model.childAndAttractionPolicies, palette, { fontSize: '12.5px', textColor: palette.bodyText })}
+        </td>
+      </tr>
+    `);
+  }
+
+  const specialInstructionsSectionHtml = (specialNotesBlocks.length > 0 || policyTableRows.length > 0) ? `
+    ${renderOption2SectionHeading('Special Instructions &amp; Important Notes', palette, 'Key operational instructions, cancellation terms, and traveler guidelines')}
+    ${specialNotesBlocks.length > 0 ? `<div style="margin-bottom: 12px;">${specialNotesBlocks.join('')}</div>` : ''}
+    ${policyTableRows.length > 0 ? `
+      <table role="presentation" class="opt2-stack-table" width="100%" border="0" cellspacing="0" cellpadding="0" style="width: 100%; border-collapse: collapse; mso-table-lspace: 0pt; mso-table-rspace: 0pt; border: 1px solid ${palette.borderOuter}; table-layout: fixed; margin-bottom: 16px; background-color: ${palette.surfaceWhite};">
+        <colgroup>
+          <col width="20%" style="width: 20%;" />
+          <col width="80%" style="width: 80%;" />
+        </colgroup>
+        <tbody>
+          ${policyTableRows.join('')}
+        </tbody>
+      </table>
+    ` : ''}
+  ` : '';
+
+  // --------------------------------------------------------------------------
+  // SECTION 8: TERMS & CONDITIONS (COMPLETE COMMERCIAL QUOTATION TERMS)
   // --------------------------------------------------------------------------
   const termsRenderOpts = {
-    fontFamily: EXCEL_FONT,
-    fontSize: '11px',
-    lineHeight: '1.5',
-    color: EXCEL_TEXT_PRIMARY,
-    headingColor: EXCEL_NAVY,
-    borderColor: EXCEL_BORDER,
-    linkColor: EXCEL_NAVY
+    fontFamily: palette.font,
+    fontSize: '12.5px',
+    lineHeight: '1.6',
+    color: palette.bodyText,
+    headingColor: palette.headingText,
+    borderColor: palette.borderOuter,
+    linkColor: palette.brandDarkText,
+    headerBgColor: palette.surfaceHeader
   };
 
   let renderedTermsInnerHtml = '';
@@ -3125,12 +3550,12 @@ export function renderOption2CompleteFormattedHtmlEmail(
           entryBodyHtml = activeSecs
             .map((sec) => {
               const secHeading = sec.heading && sec.heading.trim()
-                ? `<h3 style="margin: 8px 0 4px 0; font-family: ${EXCEL_FONT}; font-size: 12px; font-weight: bold; line-height: 1.4; color: ${EXCEL_NAVY};">${cleanInlineFormattedText(sec.heading)}</h3>`
+                ? `<h3 style="margin: 10px 0 5px 0; font-family: ${palette.font}; font-size: 13px; font-weight: bold; line-height: 1.4; color: ${palette.headingText};">${cleanInlineFormattedText(sec.heading)}</h3>`
                 : '';
               const secBody = sec.htmlContent && sec.htmlContent.trim()
                 ? renderCommercialTermsRichHtmlForEmail(sec.htmlContent, termsRenderOpts)
                 : '';
-              return `<div style="margin: 0 0 8px 0;">${secHeading}${secBody}</div>`;
+              return `<div style="margin: 0 0 10px 0;">${secHeading}${secBody}</div>`;
             })
             .join('');
         } else if ((entry as any).htmlText && String((entry as any).htmlText).trim()) {
@@ -3142,7 +3567,7 @@ export function renderOption2CompleteFormattedHtmlEmail(
         if (!entryBodyHtml) return '';
 
         const entryTitle = termsEntries.length > 1 || entry.targetName
-          ? `<div style="font-family: ${EXCEL_FONT}; font-size: 12px; font-weight: bold; color: ${EXCEL_NAVY}; border-bottom: 1px solid ${EXCEL_BORDER}; padding-bottom: 4px; margin: 0 0 8px 0; text-transform: uppercase;">${cleanInlineFormattedText(entry.targetName)} &mdash; Commercial Terms</div>`
+          ? `<div style="font-family: ${palette.font}; font-size: 13px; font-weight: bold; color: ${palette.brandDarkText}; border-bottom: 1px solid ${palette.borderOuter}; padding-bottom: 5px; margin: 0 0 10px 0; text-transform: uppercase; letter-spacing: 0.3px;">${cleanInlineFormattedText(entry.targetName)} &mdash; Commercial Terms</div>`
           : '';
 
         return `${entryTitle}${entryBodyHtml}`;
@@ -3153,7 +3578,7 @@ export function renderOption2CompleteFormattedHtmlEmail(
       .map((blockHtml, idx) =>
         idx === 0
           ? `<div style="margin: 0;">${blockHtml}</div>`
-          : `<div style="margin: 14px 0 0 0; padding-top: 12px; border-top: 2px solid ${EXCEL_NAVY};">${blockHtml}</div>`
+          : `<div style="margin: 16px 0 0 0; padding-top: 14px; border-top: 2px solid ${palette.borderOuter};">${blockHtml}</div>`
       )
       .join('');
   }
@@ -3169,12 +3594,12 @@ export function renderOption2CompleteFormattedHtmlEmail(
       renderedTermsInnerHtml = model.commercialTermsItems
         .map((it) => {
           const itemHeading = it.heading && it.heading.trim()
-            ? `<h3 style="margin: 8px 0 4px 0; font-family: ${EXCEL_FONT}; font-size: 12px; font-weight: bold; line-height: 1.4; color: ${EXCEL_NAVY};">${cleanInlineFormattedText(it.heading)}</h3>`
+            ? `<h3 style="margin: 10px 0 5px 0; font-family: ${palette.font}; font-size: 13px; font-weight: bold; line-height: 1.4; color: ${palette.headingText};">${cleanInlineFormattedText(it.heading)}</h3>`
             : '';
           const itemBody = it.body && it.body.trim()
             ? renderCommercialTermsRichHtmlForEmail(it.body, termsRenderOpts)
             : '';
-          return `<div style="margin: 0 0 8px 0;">${itemHeading}${itemBody}</div>`;
+          return `<div style="margin: 0 0 10px 0;">${itemHeading}${itemBody}</div>`;
         })
         .join('');
     } else if (model.commercialTerms && model.commercialTerms.trim()) {
@@ -3182,34 +3607,33 @@ export function renderOption2CompleteFormattedHtmlEmail(
     }
   }
 
-  const termsSectionHtml = `
-    <div style="font-family: ${EXCEL_FONT}; font-size: 11.5px; font-weight: bold; color: ${EXCEL_NAVY}; text-transform: uppercase; margin: 12px 0 4px 0; page-break-after: avoid;">
-      5. ${cleanInlineFormattedText(model.commercialTermsHeading || 'Commercial Quotation Terms')}
-    </div>
-    <table role="presentation" width="100%" border="0" cellspacing="0" cellpadding="0" style="width: 100%; border-collapse: collapse; mso-table-lspace: 0pt; mso-table-rspace: 0pt; border: 1px solid ${EXCEL_BORDER}; table-layout: fixed; margin-bottom: 12px;">
+  const termsHeadingTitle = cleanInlineFormattedText(model.commercialTermsHeading || 'Commercial Quotation Terms & Conditions');
+  const termsSectionHtml = renderedTermsInnerHtml ? `
+    ${renderOption2SectionHeading('Terms &amp; Conditions', palette, termsHeadingTitle)}
+    <table role="presentation" width="100%" border="0" cellspacing="0" cellpadding="0" style="width: 100%; border-collapse: collapse; mso-table-lspace: 0pt; mso-table-rspace: 0pt; border: 1px solid ${palette.borderOuter}; table-layout: fixed; margin-bottom: 16px; background-color: ${palette.surfaceWhite};">
       <thead>
         <tr>
-          <th style="${thStyle}">${cleanInlineFormattedText(model.commercialTermsHeading || 'Commercial Quotation Terms & Conditions')}</th>
+          <th style="${thStyle}">${termsHeadingTitle}</th>
         </tr>
       </thead>
       <tbody>
         <tr>
-          <td style="${tdBase} background-color: ${EXCEL_WHITE_ROW}; padding: 10px 12px;">${renderedTermsInnerHtml}</td>
+          <td style="${tdBase} background-color: ${palette.surfaceWhite}; padding: 14px 16px;">${renderedTermsInnerHtml}</td>
         </tr>
       </tbody>
     </table>
-  `;
+  ` : '';
 
   // --------------------------------------------------------------------------
-  // G. FOOTER ROW
+  // FOOTER
   // --------------------------------------------------------------------------
   const footerHtml = `
-    <table role="presentation" width="100%" border="0" cellspacing="0" cellpadding="0" style="width: 100%; border-collapse: collapse; border: 1px solid ${EXCEL_BORDER}; background-color: ${EXCEL_WHITE_ROW};">
+    <table role="presentation" class="opt2-stack-table" width="100%" border="0" cellspacing="0" cellpadding="0" style="width: 100%; border-collapse: collapse; mso-table-lspace: 0pt; mso-table-rspace: 0pt; border: 1px solid ${palette.borderOuter}; background-color: ${palette.surfaceHeader};">
       <tr>
-        <td style="${tdBase} width: 75%; font-size: 10px; color: ${EXCEL_TEXT_SECONDARY};">
+        <td class="opt2-footer-cell" style="padding: 10px 14px; width: 74%; font-family: ${palette.font}; font-size: 11px; color: ${palette.secondaryText}; line-height: 1.5; vertical-align: middle;">
           ${cleanInlineFormattedText(model.footerContactLine)}
         </td>
-        <td style="${tdBase} width: 25%; text-align: right; font-size: 10px; font-weight: bold; color: ${EXCEL_NAVY};">
+        <td class="opt2-footer-cell" style="padding: 10px 14px; width: 26%; text-align: right; font-family: ${palette.font}; font-size: 11px; font-weight: bold; color: ${palette.headingText}; line-height: 1.4; vertical-align: middle;">
           ${cleanInlineFormattedText(model.footerRightTitle)}
         </td>
       </tr>
@@ -3217,18 +3641,28 @@ export function renderOption2CompleteFormattedHtmlEmail(
   `;
 
   return `
-    <div style="width: 100%; background-color: ${EXCEL_WHITE_ROW}; margin: 0; padding: 12px 0; font-family: ${EXCEL_FONT}; color: ${EXCEL_TEXT_PRIMARY};">
-      <div style="max-width: 780px; width: 100%; margin: 0 auto; overflow-x: auto; -webkit-overflow-scrolling: touch;">
-        ${headingSectionHtml}
-        ${customNoteHtml}
-        ${tripOverviewHtml}
-        ${hotelTableHtml}
-        ${servicesTableHtml}
-        ${pricingSummaryHtml}
-        ${policiesSectionHtml}
-        ${termsSectionHtml}
-        ${footerHtml}
-      </div>
-    </div>
+    ${responsiveStyleHtml}
+    <table role="presentation" width="100%" border="0" cellspacing="0" cellpadding="0" style="width: 100%; border-collapse: collapse; mso-table-lspace: 0pt; mso-table-rspace: 0pt; background-color: ${palette.outerBg}; margin: 0; padding: 0; font-family: ${palette.font}; color: ${palette.bodyText};">
+      <tr>
+        <td class="opt2-outer-td" align="center" style="padding: 14px 8px;">
+          <table role="presentation" width="100%" border="0" cellspacing="0" cellpadding="0" style="max-width: 820px; width: 100%; border-collapse: collapse; mso-table-lspace: 0pt; mso-table-rspace: 0pt; background-color: ${palette.surfaceWhite};">
+            <tr>
+              <td class="opt2-inner-td" style="padding: 16px;">
+                ${headingSectionHtml}
+                ${customNoteHtml}
+                ${tripOverviewHtml}
+                ${itinerarySectionHtml}
+                ${hotelTableHtml}
+                ${pricingSummaryHtml}
+                ${inclusionsExclusionsSectionHtml}
+                ${specialInstructionsSectionHtml}
+                ${termsSectionHtml}
+                ${footerHtml}
+              </td>
+            </tr>
+          </table>
+        </td>
+      </tr>
+    </table>
   `.trim();
 }

@@ -178,6 +178,7 @@ const complexMultiHubQuote: Quotation = ({
         'International return airfare & excess baggage',
         'Personal expenses, minibar & gratuities'
       ],
+      itineraryOverview: '<p>An iconic <strong>Tokyo, Kyoto &amp; Seoul</strong> luxury journey combining private chauffeurs, Nozomi Green Car rail, and flagship five-star stays.</p><ul><li>Private airport &amp; full-day charter logistics</li><li>Handpicked culinary &amp; architectural highlights</li></ul>',
       importantInformation: '<p><strong>Passport Mandate:</strong></br>Carry original passports at all times during Shinkansen travel and duty-free shopping.</p>',
       cancellationPolicy: '<p>Cancellations within 14 days attract 100% supplier retention. **No partial refunds** for unused sightseeing coupons.</p>',
       dayPlan: [
@@ -574,54 +575,128 @@ export function runOption2ExcelSpreadsheetEmailAudit() {
   // --------------------------------------------------------------------------
   // 2. VISUAL STYLING & ANTI-MARKETING CONSTRAINTS
   // --------------------------------------------------------------------------
-  console.log('\n[2] Checking Excel-Style Palette, Inline CSS Tables & Anti-Marketing Rules...');
-  assert(html.includes('#17365D'), 'Uses dark navy #17365D table headers');
-  assert(html.includes('#FFFFFF'), 'Uses crisp white #FFFFFF background/header text');
-  assert(html.includes('#D9E2F3'), 'Uses pale blue #D9E2F3 service/detail rows');
-  assert(html.includes('1px solid #404040'), 'Uses explicit dark grey cell borders #404040');
-  assert(html.includes('border-collapse: collapse'), 'Uses border-collapse: collapse on Excel tables');
+  console.log('\n[2] Checking TheUnbound Teal Brand Palette, Clean Neutral Tables & Anti-Marketing Rules...');
+  assert(html.includes('#00C6A6'), 'Uses TheUnbound primary teal #00C6A6 accent in Standard mode');
+  assert(html.includes('#FFFFFF'), 'Uses crisp white #FFFFFF background surface');
+  assert(html.includes('#F8FAFC') && html.includes('#F1F5F9'), 'Uses clean neutral light backgrounds for table headers and alternating sections');
+  assert(html.includes('1px solid #CBD5E1') && html.includes('1px solid #E2E8F0'), 'Uses restrained neutral spreadsheet borders');
+  assert(html.includes('border-collapse: collapse'), 'Uses border-collapse: collapse on spreadsheet tables');
   assert(html.includes('table-layout: fixed'), 'Uses table-layout: fixed for aligned columns');
   assert(html.includes('THEUNBOUND &mdash; COMPLETE TRAVEL QUOTATION'), 'Shows Standard THEUNBOUND quotation header');
   assert(!html.includes('Curated Journey Overview'), 'Does NOT contain Option 1 marketing hero banner');
   assert(!html.includes('display: flex') && !html.includes('display: grid'), 'Contains zero Flexbox/Grid layout rules');
-  assert(!html.includes('<script') && !html.includes('<style'), 'Contains zero <script> or external <style> blocks');
+  assert(!html.includes('<script') && !html.includes('<link'), 'Contains zero <script> or external <link> stylesheets');
   assert(!html.includes('border-radius: 999'), 'Contains zero rounded pill badge styling');
+  assert(!html.includes('min-width: 600px'), 'Avoids rigid 600px min-width overflow lock on email tables');
+
+  // Column width redistribution & mobile responsiveness checks (overall container width stays 820px)
+  assert(
+    html.includes('max-width: 820px; width: 100%;'),
+    'Preserves 820px max-width container without widening the overall quotation'
+  );
+  assert(
+    /<colgroup>\s*<col width="15%" style="width: 15%;" \/>\s*<col width="65%" style="width: 65%;" \/>\s*<col width="20%" style="width: 20%;" \/>\s*<\/colgroup>/i.test(
+      html
+    ) &&
+      /<th width="15%"[^>]*width:\s*15%[^>]*>Type &amp; City<\/th>[\s\S]*?<th width="65%"[^>]*width:\s*65%[^>]*>Activities, Services &amp; Complete Details<\/th>[\s\S]*?<th width="20%"[^>]*width:\s*20%[^>]*>Schedule<\/th>/i.test(
+        html
+      ) &&
+      /<td width="15%" class="opt2-side-top"[^>]*width:\s*15%[^>]*>[\s\S]*?<td width="65%" class="opt2-main-cell"[^>]*width:\s*65%[^>]*>[\s\S]*?<td width="20%" class="opt2-side-bottom"[^>]*width:\s*20%[^>]*>/i.test(
+        html
+      ) &&
+      !/<th colspan="3"[^>]*>[\s\S]*?Type &amp; City/i.test(html),
+    'Enforces 15% (Type & City) / 65% (Activities, Services & Complete Details) / 20% (Schedule) via dedicated 3-column table, <colgroup>, HTML width attributes, and inline CSS (zero colspan=3 fixed-layout equal-column bug)'
+  );
+  assert(
+    /<th width="13%"[^>]*width:\s*13%[^>]*>City \/ Area<\/th>[\s\S]*?<th width="63%"[^>]*width:\s*63%[^>]*>Hotel &amp; Room Details<\/th>[\s\S]*?<th width="14%"[^>]*width:\s*14%[^>]*>Stay Dates<\/th>[\s\S]*?<th width="10%"[^>]*width:\s*10%[^>]*>Nights<\/th>/i.test(
+      html
+    ),
+    'Allocates 63% width to Hotel & Room Details with compact 13% / 14% / 10% side columns and HTML width attributes'
+  );
+  assert(
+    html.includes('width: 15%') && html.includes('width: 35%') && html.includes('width: 20%') && html.includes('width: 80%'),
+    'Uses compact label columns (15%/20%) and spacious detail columns (35%/80%) across summary, inclusions, and policies'
+  );
+  assert(
+    html.includes('<style type="text/css">') &&
+      html.includes('@media only screen and (max-width: 620px)') &&
+      html.includes('.opt2-stack-table') &&
+      html.includes('.opt2-stack-table colgroup, .opt2-stack-table col') &&
+      html.includes('.opt2-hide-mobile') &&
+      html.includes('.opt2-side-top') &&
+      html.includes('.opt2-main-cell') &&
+      html.includes('.opt2-side-bottom') &&
+      html.includes('width: 100% !important;'),
+    'Includes scoped <=620px mobile responsive stacking rules (including colgroup reset) so central details expand to full screen width on mobile'
+  );
 
   // --------------------------------------------------------------------------
-  // 3. SECTIONS A–F CONTENT & ORDER COMPLETENESS
+  // 3. COMPLETE 8-SECTION CONTENT, DAY-WISE OVERVIEW & FORMATTING CHECKS
   // --------------------------------------------------------------------------
-  console.log('\n[3] Verifying Sections A–F, Repeated Hubs, No Accommodation, Leisure Day & Transfers...');
-  // Section A
-  assert(html.includes('Vikram &amp; Ananya Kapoor') && html.includes('UBQ-2026-OPT2-889 (v3)'), 'Section A renders client & quote reference v3');
+  console.log('\n[3] Verifying All 8 Sections, Day-Wise Overviews, Repeated Hubs, Leisure Day, Bullets & Callouts...');
+  // Section 1: Header & Summary
+  assert(html.includes('Vikram &amp; Ananya Kapoor') && html.includes('UBQ-2026-OPT2-889 (v3)'), 'Section 1 renders client & quote reference v3');
   assert(html.includes(customNote), 'Renders optional Specialist Note');
-  // Section B Hotels + Repeated Hubs + No Accommodation
-  assert(html.includes('1. Hotel Accommodation'), 'Includes Section 1. Hotel Accommodation heading');
-  assert(html.includes('Details (Dynamic Hotel Price)'), 'Includes 6-col hotel header row');
-  assert(html.includes('Aman Tokyo Otemachi') && html.includes('The Ritz-Carlton Kyoto') && html.includes('Palace Hotel Tokyo'), 'Includes all 3 hotels across repeated Tokyo -> Kyoto -> Tokyo hubs');
-  assert(html.includes('No Accommodation') && html.includes('Seoul'), 'Includes No Accommodation row for Seoul hub');
-  // Section C & D Services
-  assert(html.includes('2. Services, Transfers &amp; Activities'), 'Includes Section 2. Services, Transfers & Activities heading');
+
+  // Section 2: Trip Overview (Journey Overview distinct from Day-Wise Overviews)
+  assert(html.includes('Trip Overview') && html.includes('Journey Overview'), 'Section 2 displays clearly labelled Trip Overview & Journey Overview');
+
+  // Section 3: Day-Wise Itinerary & Day-Wise Overviews
+  assert(html.includes('Day-Wise Itinerary'), 'Includes Section 3 Day-Wise Itinerary heading');
+  assert(html.includes('DAY 01') && html.includes('DAY 02') && html.includes('DAY 03') && html.includes('DAY 04'), 'Renders prominent chronological day headings (DAY 01..DAY 04)');
+  assert(html.includes('Day-Wise Overview'), 'Displays clearly labelled Day-Wise Overview beneath corresponding day heading');
+  const day1Pos = html.indexOf('DAY 01');
+  const day2Pos = html.indexOf('DAY 02');
+  const day3Pos = html.indexOf('DAY 03');
+  const day4Pos = html.indexOf('DAY 04');
+  assert(day1Pos > -1 && day2Pos > day1Pos && day3Pos > day2Pos && day4Pos > day3Pos, 'Days appear in strict chronological order');
+  const day1Chunk = html.slice(day1Pos, day2Pos);
+  const day2Chunk = html.slice(day2Pos, day3Pos);
+  const day4Chunk = html.slice(day4Pos, html.indexOf('Accommodation', day4Pos));
+  // Verify Journey Overview is distinct from Day-Wise Overviews, Day 1 & Day 2 overviews appear once directly under their day headings, and Day 4 omits Day-Wise Overview
+  const journeyOverviewSnippet = 'Tokyo, Kyoto &amp; Seoul';
+  const day1OverviewText = 'Touchdown at';
+  const day2OverviewText = 'Scenic full-day private charter through Lake Kawaguchi and Oshino Hakkai.';
+  assert(day1Chunk.includes('Day-Wise Overview') && day1Chunk.includes(day1OverviewText), 'Day 1 displays its own saved Day-Wise Overview directly under Day 1 heading');
+  assert(day1Chunk.indexOf(day1OverviewText) === day1Chunk.lastIndexOf(day1OverviewText), 'Day 1 Day-Wise Overview is NEVER repeated under individual activities');
+  assert(!day1Chunk.includes(journeyOverviewSnippet) && !day1Chunk.includes(day2OverviewText), 'Day 1 NEVER mixes Journey Overview or Day 2 Overview');
+  assert(day2Chunk.includes('Day-Wise Overview') && day2Chunk.includes(day2OverviewText), 'Day 2 displays its own saved Day-Wise Overview directly under Day 2 heading');
+  assert(!day4Chunk.includes('Day-Wise Overview') && !day4Chunk.includes(day1OverviewText) && !day4Chunk.includes(journeyOverviewSnippet), 'Day 4 with no saved overview leaves Day-Wise Overview omitted and NEVER substitutes Journey or Day 1 overview');
+
+  // Pre-Trip Visa, Transfers, Charters, Rail, Tickets & Leisure Day
   assert(html.includes('Pre-Trip') && html.includes('Japan Priority Sticker Visa Processing'), 'Includes Pre-Trip Visa service row');
   assert(html.includes('Toyota Alphard Executive Lounge') && html.includes('6 Standard Suitcases') && html.includes('Narita International Airport Terminal 2'), 'Renders transfer vehicle model, luggage allowance, and pickup/dropoff');
   assert(html.includes('Mercedes-Benz V-Class Grand Edition') && html.includes('Tokyo -&gt; Chureito Pagoda -&gt; Lake Kawaguchi') && html.includes('10 Hours'), 'Renders private charter duration, vehicle, and route sequence');
   assert(html.includes('JR-EX-994012') && html.includes('Tokyo Station') && html.includes('Kyoto Station'), 'Renders Shinkansen Bullet Train stations, class, and PNR');
   assert(html.includes('Priority Timed Entry Pass (14:00 JST)'), 'Renders Activity ticket tier & rules');
   assert(html.includes('Day at Leisure') && html.includes('Day 4'), 'Renders Day at Leisure row for empty Day 4');
+  assert(html.includes('Special Instructions'), 'Renders clearly labelled Special Instructions callouts');
+  assert(html.includes('background-color: #FFFBEB') && html.includes('border-left: 3px solid #D97706'), 'Special Instructions uses visually distinct subtle tint and border accent');
+
+  // Section 4: Accommodation + Repeated Hubs + No Accommodation + Bulleted Inclusions
+  assert(html.includes('Accommodation') && html.includes('Hotel &amp; Room Details'), 'Includes Section 4 Accommodation table');
+  assert(html.includes('Aman Tokyo Otemachi') && html.includes('The Ritz-Carlton Kyoto') && html.includes('Palace Hotel Tokyo'), 'Includes all 3 hotels across repeated Tokyo -> Kyoto -> Tokyo hubs');
+  assert(html.includes('No Accommodation') && html.includes('Seoul'), 'Includes No Accommodation row for Seoul hub');
+  const hotelSecStart = html.indexOf('Hotel &amp; Room Details');
+  const pricingSecStart = html.indexOf('Pricing Summary');
+  const hotelSecHtml = html.slice(hotelSecStart, pricingSecStart);
+  assert(hotelSecHtml.includes('<ul ') && hotelSecHtml.includes('<li '), 'Hotel inclusions/exclusions render as clean separate bullet points (<ul><li>) instead of inline chains');
+
   // Literal HTML/Markdown tag cleanup
   assert(!html.includes('</br>') && !html.includes('**No partial refunds**') && !html.includes('**body-immersive'), 'Zero uncleaned </br> or raw **Markdown** markers');
 
   // --------------------------------------------------------------------------
-  // 4. SECTION 3: STRICT TWO-TOTAL PRICING SUMMARY & COST CONFIDENTIALITY
+  // 4. SECTION 5: STRICT TWO-TOTAL PRICING SUMMARY & COST CONFIDENTIALITY
   // --------------------------------------------------------------------------
-  console.log('\n[4] Verifying Strict 2-Row Section 3 Pricing Summary, Currency, Missing-Value Guard & Confidentiality...');
-  const sec3Start = html.indexOf('3. Quotation Pricing Summary');
-  const sec4Start = html.indexOf('4. Policies &amp; Operational Notes');
-  assert(sec3Start > -1 && sec4Start > sec3Start, 'Section 3. Quotation Pricing Summary block exists in expected position');
-  const sec3Html = html.slice(sec3Start, sec4Start);
+  console.log('\n[4] Verifying Strict 2-Row Pricing Summary, Currency, Missing-Value Guard & Confidentiality...');
+  const secPricingStart = html.indexOf('Pricing Summary');
+  const secIncExcStart = html.indexOf('Inclusions &amp; Exclusions');
+  assert(secPricingStart > -1 && secIncExcStart > secPricingStart, 'Pricing Summary block exists before Inclusions & Exclusions');
+  const sec3Html = html.slice(secPricingStart, secIncExcStart);
   const sec3TbodyMatch = sec3Html.match(/<tbody>([\s\S]*?)<\/tbody>/i);
   const sec3Rows = sec3TbodyMatch ? (sec3TbodyMatch[1].match(/<tr>[\s\S]*?<\/tr>/gi) || []) : [];
 
-  assert(sec3Rows.length === 2, `Section 3 renders EXACTLY 2 monetary rows (found ${sec3Rows.length})`);
+  assert(sec3Rows.length === 2, `Pricing Summary renders EXACTLY 2 monetary rows (found ${sec3Rows.length})`);
   assert(
     sec3Rows[0]?.includes('Land Part Total') && (sec3Rows[0]?.includes('540,000') || sec3Rows[0]?.includes('5,40,000')),
     'Row 1 displays authoritative Land Part Total (540,000 INR)'
@@ -639,7 +714,7 @@ export function runOption2ExcelSpreadsheetEmailAudit() {
       !sec3Html.includes('Per-Person Rate') &&
       !sec3Html.includes('Currency &amp; Quotation Validity') &&
       !sec3Html.includes('Hotel Accommodation Total'),
-    'Section 3 removes ALL unnecessary breakdown rows (surcharges, taxes, fees, discounts, final total, per-person, validity)'
+    'Pricing Summary preserves strict authoritative rows without extra unrequested breakdown rows'
   );
 
   // Genuine-zero LAND_ONLY quote validation
@@ -688,7 +763,7 @@ export function runOption2ExcelSpreadsheetEmailAudit() {
   );
   assert(
     missingHtml.includes('Unavailable (Missing Hotel Part Total)') &&
-      !missingHtml.includes('Hotel Part Total</td>\n          <td style="font-family: Arial, Helvetica, sans-serif; font-size: 11px; color: #111111; padding: 7px 8px; border: 1px solid #404040; vertical-align: top; word-wrap: break-word; overflow-wrap: break-word; word-break: break-word; line-height: 1.45; width: 32%; background-color: #D9E2F3; text-align: right; font-size: 12px; font-weight: bold; color: #17365D;">₹0'),
+      !/Hotel Part Total<\/td>\s*<td[^>]*>₹0<\/td>/i.test(missingHtml),
     'Missing Hotel Part Total displays explicit unavailable error and NEVER substitutes zero'
   );
 
@@ -711,7 +786,7 @@ export function runOption2ExcelSpreadsheetEmailAudit() {
   // 5. DESTINATION-SPECIFIC COMMERCIAL QUOTATION TERMS — FULL FORMATTING FIDELITY
   // --------------------------------------------------------------------------
   console.log('\n[5] Verifying Commercial Quotation Terms Original Formatting, Structure & Security...');
-  const sec5Start = html.indexOf('5. ');
+  const sec5Start = html.indexOf('Terms &amp; Conditions');
   const sec5Html = sec5Start > -1 ? html.slice(sec5Start) : '';
 
   assert(
@@ -720,7 +795,7 @@ export function runOption2ExcelSpreadsheetEmailAudit() {
   );
   assert(
     sec5Html.indexOf('Japan &mdash; Commercial Terms') < sec5Html.indexOf('South Korea &mdash; Commercial Terms') &&
-      sec5Html.includes('border-top: 2px solid #17365D'),
+      sec5Html.includes('border-top: 2px solid #CBD5E1'),
     'Preserves destination order and visual separation between multiple destinations'
   );
   assert(

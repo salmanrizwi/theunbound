@@ -386,9 +386,8 @@ export const TaskModal: React.FC<TaskModalProps> = ({
   return createPortal(
     <div
       id="theunbound-task-modal-portal"
-      className="fixed inset-0 z-[9999] flex items-center justify-center p-3 sm:p-4 bg-slate-900/25 backdrop-blur-xs animate-in fade-in duration-150"
+      className="fixed inset-0 z-[9999] flex items-center justify-center p-3 sm:p-4 bg-slate-900/25 backdrop-blur-2xs animate-in fade-in duration-150"
       onClick={(e) => {
-        // Outside click on backdrop closes modal cleanly
         if (e.target === e.currentTarget) {
           onClose();
         }
@@ -398,43 +397,46 @@ export const TaskModal: React.FC<TaskModalProps> = ({
     >
       <div
         ref={modalContentRef}
-        className="w-full max-w-2xl bg-white rounded-3xl shadow-2xl border border-slate-200/90 overflow-hidden max-h-[90vh] flex flex-col my-auto"
+        className="w-full max-w-2xl bg-white rounded-2xl shadow-2xl border border-slate-200/90 overflow-hidden max-h-[90vh] flex flex-col my-auto"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Header */}
-        <div className="p-4 sm:p-5 bg-slate-50 border-b border-slate-100 flex items-center justify-between shrink-0">
-          <div className="flex items-center space-x-3 min-w-0 pr-2">
-            <div className="w-10 h-10 rounded-2xl bg-[#00C6A6]/15 text-[#008f77] flex items-center justify-center font-bold shrink-0 shadow-xs">
-              <CheckSquare className="w-5 h-5 text-[#00C6A6]" />
-            </div>
-            <div className="min-w-0">
-              <div className="flex items-center space-x-2 flex-wrap">
-                <h3 className="text-base sm:text-lg font-extrabold text-slate-900 truncate">
-                  {taskToEdit ? 'Edit Task' : 'Add New Task'}
-                </h3>
-                {taskToEdit && (
-                  <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold uppercase tracking-wider ${
+        <div className="px-6 py-4 bg-white border-b border-slate-200 flex items-center justify-between shrink-0">
+          <div className="min-w-0 pr-3">
+            <div className="flex items-center gap-2.5 flex-wrap">
+              <h3 className="text-base font-semibold text-slate-900 truncate">
+                {taskToEdit ? 'Task Details' : 'Add New Task'}
+              </h3>
+              {taskToEdit && (
+                <span className={`inline-flex items-center gap-1.5 text-xs font-medium ${
+                  taskToEdit.status === 'COMPLETED'
+                    ? 'text-emerald-700'
+                    : taskToEdit.status === 'OVERDUE' || (taskToEdit.dueAt && new Date(taskToEdit.dueAt).getTime() < Date.now())
+                      ? 'text-rose-600'
+                      : 'text-[#008f77]'
+                }`}>
+                  <span className={`w-1.5 h-1.5 rounded-full ${
                     taskToEdit.status === 'COMPLETED'
-                      ? 'bg-emerald-100 text-emerald-800'
+                      ? 'bg-emerald-500'
                       : taskToEdit.status === 'OVERDUE' || (taskToEdit.dueAt && new Date(taskToEdit.dueAt).getTime() < Date.now())
-                      ? 'bg-rose-100 text-rose-800'
-                      : 'bg-teal-50 text-teal-800 border border-teal-200'
-                  }`}>
-                    {taskToEdit.status || 'Active'}
-                  </span>
-                )}
-              </div>
-              <p className="text-xs text-slate-500 truncate">
-                {selectedRecordSummary
-                  ? `Linked: ${relatedType} • ${selectedRecordSummary}`
-                  : 'Follow-up manager for bookings, leads, quotes, and suppliers'}
-              </p>
+                        ? 'bg-rose-500'
+                        : 'bg-[#00C6A6]'
+                  }`} />
+                  <span className="capitalize">{(taskToEdit.status || 'Active').replace(/_/g, ' ').toLowerCase()}</span>
+                </span>
+              )}
             </div>
+            <p className="text-xs text-slate-500 truncate mt-0.5">
+              {selectedRecordSummary
+                ? `Linked to ${relatedType.toLowerCase()} · ${selectedRecordSummary}`
+                : 'Schedule and track follow-ups across leads, quotes, bookings, and suppliers'}
+            </p>
           </div>
 
           <button
+            type="button"
             onClick={onClose}
-            className="w-8 h-8 rounded-xl text-slate-400 hover:text-slate-700 hover:bg-slate-200/60 flex items-center justify-center transition-colors cursor-pointer shrink-0"
+            className="w-8 h-8 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-100 flex items-center justify-center transition-colors cursor-pointer shrink-0"
             title="Close modal (Esc)"
           >
             <X className="w-4 h-4" />
@@ -442,23 +444,23 @@ export const TaskModal: React.FC<TaskModalProps> = ({
         </div>
 
         {/* Scrollable Form Body */}
-        <form onSubmit={handleSubmit} className="p-5 sm:p-6 space-y-5 overflow-y-auto flex-1">
+        <form onSubmit={handleSubmit} className="p-6 space-y-6 overflow-y-auto flex-1">
           {/* Quick Suggested Templates (Creation mode) */}
           {!taskToEdit && (
-            <div className="space-y-1.5 pb-3 border-b border-slate-100">
-              <div className="flex items-center space-x-1.5 text-xs font-bold text-slate-700">
+            <div className="space-y-2 pb-5 border-b border-slate-100">
+              <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-700">
                 <Sparkles className="w-3.5 h-3.5 text-[#00C6A6]" />
-                <span>Quick Sales & Operations Templates:</span>
+                <span>Quick templates</span>
               </div>
-              <div className="flex flex-wrap gap-1.5 pt-1">
+              <div className="flex flex-wrap gap-1.5">
                 {SALES_TEMPLATES.slice(0, 6).map(tmpl => (
                   <button
                     key={tmpl.id}
                     type="button"
                     onClick={() => handleApplyTemplate(tmpl)}
-                    className="px-2.5 py-1 text-[11px] font-medium bg-slate-100 hover:bg-[#00C6A6]/10 hover:text-[#008f77] text-slate-700 rounded-lg border border-slate-200 transition-colors cursor-pointer text-left flex items-center space-x-1"
+                    className="px-2.5 py-1.5 text-xs font-medium bg-slate-50 hover:bg-[#00C6A6]/10 hover:text-[#008f77] hover:border-[#00C6A6]/40 text-slate-700 rounded-lg border border-slate-200/80 transition-colors cursor-pointer text-left"
                   >
-                    <span>+ {tmpl.name}</span>
+                    + {tmpl.name}
                   </button>
                 ))}
               </div>
@@ -467,45 +469,45 @@ export const TaskModal: React.FC<TaskModalProps> = ({
 
           {/* 1. Task Name */}
           <div className="space-y-1.5">
-            <label className="block text-xs font-bold text-slate-800 uppercase tracking-wider">
-              Task Name <span className="text-rose-500">*</span>
+            <label className="block text-xs font-semibold text-slate-700">
+              Task Title <span className="text-rose-500">*</span>
             </label>
             <input
               type="text"
               required
               value={taskName}
               onChange={(e) => setTaskName(e.target.value)}
-              placeholder="e.g. Confirm hotel room allocation, Follow up with traveler..."
-              className="w-full px-4 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-sm text-slate-900 focus:bg-white focus:ring-2 focus:ring-[#00C6A6] focus:border-[#00C6A6] focus:outline-hidden transition-colors"
+              placeholder="e.g. Confirm hotel room allocation, Follow up with traveller..."
+              className="w-full px-3.5 py-2.5 bg-white border border-slate-200 rounded-xl text-sm text-slate-900 placeholder:text-slate-400 focus:ring-2 focus:ring-[#00C6A6]/20 focus:border-[#00C6A6] focus:outline-hidden transition-colors"
             />
           </div>
 
           {/* 2. Assignee Selector */}
-          <div className="space-y-2">
-            <label className="block text-xs font-bold text-slate-800 uppercase tracking-wider">
-              Who should do this?
+          <div className="space-y-2.5">
+            <label className="block text-xs font-semibold text-slate-700">
+              Assigned To
             </label>
             <div className="grid grid-cols-3 gap-2">
               <button
                 type="button"
                 onClick={() => setAssigneeMode('ME')}
-                className={`py-2 px-3 rounded-xl text-xs font-bold flex items-center justify-center space-x-1.5 border transition-all cursor-pointer ${
+                className={`py-2 px-3 rounded-xl text-xs font-medium flex items-center justify-center gap-1.5 border transition-colors cursor-pointer ${
                   assigneeMode === 'ME'
-                    ? 'bg-[#00C6A6] text-white border-[#00C6A6] shadow-xs'
-                    : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
+                    ? 'bg-[#00C6A6]/12 text-[#007a66] border-[#00C6A6]/50 font-semibold'
+                    : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-50'
                 }`}
               >
                 <UserIcon className="w-3.5 h-3.5" />
-                <span>Myself ({currentUser?.name?.split(' ')[0] || 'Me'})</span>
+                <span className="truncate">Myself ({currentUser?.name?.split(' ')[0] || 'Me'})</span>
               </button>
 
               <button
                 type="button"
                 onClick={() => setAssigneeMode('USER')}
-                className={`py-2 px-3 rounded-xl text-xs font-bold flex items-center justify-center space-x-1.5 border transition-all cursor-pointer ${
+                className={`py-2 px-3 rounded-xl text-xs font-medium flex items-center justify-center gap-1.5 border transition-colors cursor-pointer ${
                   assigneeMode === 'USER'
-                    ? 'bg-[#00C6A6] text-white border-[#00C6A6] shadow-xs'
-                    : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
+                    ? 'bg-[#00C6A6]/12 text-[#007a66] border-[#00C6A6]/50 font-semibold'
+                    : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-50'
                 }`}
               >
                 <Users className="w-3.5 h-3.5" />
@@ -515,10 +517,10 @@ export const TaskModal: React.FC<TaskModalProps> = ({
               <button
                 type="button"
                 onClick={() => setAssigneeMode('TEAM')}
-                className={`py-2 px-3 rounded-xl text-xs font-bold flex items-center justify-center space-x-1.5 border transition-all cursor-pointer ${
+                className={`py-2 px-3 rounded-xl text-xs font-medium flex items-center justify-center gap-1.5 border transition-colors cursor-pointer ${
                   assigneeMode === 'TEAM'
-                    ? 'bg-[#00C6A6] text-white border-[#00C6A6] shadow-xs'
-                    : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
+                    ? 'bg-[#00C6A6]/12 text-[#007a66] border-[#00C6A6]/50 font-semibold'
+                    : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-50'
                 }`}
               >
                 <span>Entire Team</span>
@@ -530,7 +532,7 @@ export const TaskModal: React.FC<TaskModalProps> = ({
                 <select
                   value={selectedUserEmail}
                   onChange={(e) => setSelectedUserEmail(e.target.value)}
-                  className="w-full px-3.5 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs text-slate-900 focus:bg-white focus:outline-hidden"
+                  className="w-full px-3.5 py-2 bg-white border border-slate-200 rounded-xl text-xs text-slate-900 focus:border-[#00C6A6] focus:outline-hidden"
                 >
                   {allUsers.length === 0 ? (
                     <option value="" disabled>No active team members available</option>
@@ -550,25 +552,25 @@ export const TaskModal: React.FC<TaskModalProps> = ({
                 <select
                   value={selectedDepartment}
                   onChange={(e) => setSelectedDepartment(e.target.value as any)}
-                  className="w-full px-3.5 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs text-slate-900 focus:bg-white focus:outline-hidden"
+                  className="w-full px-3.5 py-2 bg-white border border-slate-200 rounded-xl text-xs text-slate-900 focus:border-[#00C6A6] focus:outline-hidden"
                 >
-                  <option value="SALES">Sales Team (Funnel & Enquiries)</option>
-                  <option value="OPERATIONS">Operations Team (Hotels & Vouchers)</option>
-                  <option value="GROUND_OPS">Ground Ops Team (Drivers & Guides)</option>
-                  <option value="FINANCE">Finance Team (Invoicing & Payments)</option>
+                  <option value="SALES">Sales Team (Funnel &amp; Enquiries)</option>
+                  <option value="OPERATIONS">Operations Team (Hotels &amp; Vouchers)</option>
+                  <option value="GROUND_OPS">Ground Ops Team (Drivers &amp; Guides)</option>
+                  <option value="FINANCE">Finance Team (Invoicing &amp; Payments)</option>
                 </select>
               </div>
             )}
           </div>
 
           {/* 3. Related Business Record Selector */}
-          <div className="space-y-2.5 p-4 bg-slate-50/80 rounded-2xl border border-slate-200">
-            <div className="flex items-center justify-between">
-              <label className="text-xs font-bold text-slate-800 uppercase tracking-wider flex items-center space-x-1.5">
+          <div className="space-y-3 p-4 bg-slate-50/70 rounded-xl border border-slate-200/80">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <label className="text-xs font-semibold text-slate-700 flex items-center gap-1.5">
                 <LinkIcon className="w-3.5 h-3.5 text-[#00C6A6]" />
-                <span>Link to Record</span>
+                <span>Related Record</span>
               </label>
-              <div className="flex space-x-1">
+              <div className="flex flex-wrap gap-1">
                 {(['LEAD', 'QUOTE', 'BOOKING', 'SUPPLIER'] as ActionCenterEntityType[]).map((type) => (
                   <button
                     key={type}
@@ -580,10 +582,10 @@ export const TaskModal: React.FC<TaskModalProps> = ({
                       setSelectedBookingItemId('');
                       setSelectedBookingItemName('');
                     }}
-                    className={`px-2.5 py-1 text-[11px] font-bold rounded-lg transition-colors cursor-pointer ${
-                      relatedType === type 
-                        ? 'bg-[#00C6A6] text-white shadow-2xs' 
-                        : 'bg-white text-slate-600 border border-slate-200 hover:bg-slate-100'
+                    className={`px-2.5 py-1 text-xs font-medium rounded-lg border transition-colors cursor-pointer ${
+                      relatedType === type
+                        ? 'bg-white text-[#007a66] border-[#00C6A6]/60 font-semibold shadow-2xs'
+                        : 'bg-transparent text-slate-600 border-transparent hover:bg-white/70'
                     }`}
                   >
                     {type === 'LEAD' ? 'Lead' : type === 'QUOTE' ? 'Quote' : type === 'BOOKING' ? 'Booking' : 'Supplier'}
@@ -593,23 +595,23 @@ export const TaskModal: React.FC<TaskModalProps> = ({
             </div>
 
             {/* Record Search & Selection */}
-            <div className="space-y-2 pt-1">
+            <div className="space-y-2">
               <div className="relative">
-                <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-2.5" />
+                <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
                 <input
                   type="text"
                   value={recordSearch}
                   onChange={(e) => setRecordSearch(e.target.value)}
                   placeholder={`Search ${relatedType.toLowerCase()}s by client name or reference...`}
-                  className="w-full pl-8 pr-3 py-1.5 bg-white border border-slate-200 rounded-xl text-xs text-slate-800 focus:outline-hidden"
+                  className="w-full pl-8 pr-3 py-2 bg-white border border-slate-200 rounded-lg text-xs text-slate-800 placeholder:text-slate-400 focus:border-[#00C6A6] focus:outline-hidden"
                 />
               </div>
 
               {selectedRecordSummary && (
-                <div className="flex items-center justify-between p-2.5 bg-emerald-50 border border-emerald-200 rounded-xl text-xs text-emerald-900">
-                  <div className="flex items-center space-x-2 truncate">
-                    <CheckSquare className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
-                    <span className="truncate">Selected: <strong>{selectedRecordSummary}</strong></span>
+                <div className="flex items-center justify-between px-3 py-2 bg-[#00C6A6]/10 border border-[#00C6A6]/30 rounded-lg text-xs text-slate-800">
+                  <div className="flex items-center gap-2 truncate">
+                    <CheckSquare className="w-3.5 h-3.5 text-[#008f77] shrink-0" />
+                    <span className="truncate">Selected: <strong className="font-semibold">{selectedRecordSummary}</strong></span>
                   </div>
                   <button
                     type="button"
@@ -619,7 +621,7 @@ export const TaskModal: React.FC<TaskModalProps> = ({
                       setSelectedBookingItemId('');
                       setSelectedBookingItemName('');
                     }}
-                    className="text-emerald-700 hover:text-emerald-900 text-xs font-bold underline shrink-0 cursor-pointer ml-2"
+                    className="text-[#008f77] hover:underline text-xs font-semibold shrink-0 cursor-pointer ml-2"
                   >
                     Change
                   </button>
@@ -627,9 +629,9 @@ export const TaskModal: React.FC<TaskModalProps> = ({
               )}
 
               {!selectedRecordSummary && (
-                <div className="max-h-32 overflow-y-auto space-y-1 divide-y divide-slate-100 bg-white rounded-xl border border-slate-200 p-1">
+                <div className="max-h-32 overflow-y-auto divide-y divide-slate-100 bg-white rounded-lg border border-slate-200">
                   {filteredRecords.length === 0 ? (
-                    <div className="p-2 text-[11px] text-slate-400 text-center">
+                    <div className="p-3 text-xs text-slate-400 text-center">
                       No matching {relatedType.toLowerCase()} records found.
                     </div>
                   ) : (
@@ -641,10 +643,10 @@ export const TaskModal: React.FC<TaskModalProps> = ({
                           setSelectedRecordId(rec.id);
                           setSelectedRecordSummary(rec.label);
                         }}
-                        className="w-full text-left p-2 hover:bg-[#00C6A6]/10 rounded-lg text-xs transition-colors cursor-pointer flex flex-col"
+                        className="w-full text-left px-3 py-2 hover:bg-[#00C6A6]/8 text-xs transition-colors cursor-pointer flex flex-col"
                       >
-                        <span className="font-bold text-slate-800">{rec.label}</span>
-                        <span className="text-[10px] text-slate-500">{rec.subtext}</span>
+                        <span className="font-medium text-slate-800">{rec.label}</span>
+                        <span className="text-[11px] text-slate-500">{rec.subtext}</span>
                       </button>
                     ))
                   )}
@@ -654,9 +656,9 @@ export const TaskModal: React.FC<TaskModalProps> = ({
 
             {/* If Booking is selected, allow linking to a specific Service Item */}
             {relatedType === 'BOOKING' && selectedRecordId && linkedBooking && linkedBooking.serviceItems && linkedBooking.serviceItems.length > 0 && (
-              <div className="pt-2 border-t border-slate-200/80 mt-2 space-y-1">
-                <label className="text-[11px] font-bold text-slate-700 flex items-center space-x-1">
-                  <Briefcase className="w-3 h-3 text-[#00C6A6]" />
+              <div className="pt-2.5 border-t border-slate-200/70 space-y-1.5">
+                <label className="text-xs font-medium text-slate-700 flex items-center gap-1.5">
+                  <Briefcase className="w-3.5 h-3.5 text-[#00C6A6]" />
                   <span>Linked Service Item (Optional)</span>
                 </label>
                 <select
@@ -667,12 +669,12 @@ export const TaskModal: React.FC<TaskModalProps> = ({
                     const matchedItem = linkedBooking.serviceItems?.find(s => s.id === itemId);
                     setSelectedBookingItemName(matchedItem ? `${matchedItem.category}: ${matchedItem.serviceName}` : '');
                   }}
-                  className="w-full px-3 py-1.5 bg-white border border-slate-200 rounded-xl text-xs text-slate-800 focus:outline-hidden"
+                  className="w-full px-3 py-2 bg-white border border-slate-200 rounded-lg text-xs text-slate-800 focus:border-[#00C6A6] focus:outline-hidden"
                 >
                   <option value="">Whole Booking / General Follow-up</option>
                   {linkedBooking.serviceItems.map(item => (
                     <option key={item.id} value={item.id}>
-                      [{item.category}] {item.serviceName} • {item.supplierName || 'Unallocated'}
+                      [{item.category}] {item.serviceName} · {item.supplierName || 'Unallocated'}
                     </option>
                   ))}
                 </select>
@@ -682,36 +684,36 @@ export const TaskModal: React.FC<TaskModalProps> = ({
 
           {/* 4. Due Date & Scheduled Time */}
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-            <div className="space-y-1.5">
-              <label className="block text-xs font-bold text-slate-800 uppercase tracking-wider">
+            <div className="space-y-2">
+              <label className="block text-xs font-semibold text-slate-700">
                 Due Date <span className="text-rose-500">*</span>
               </label>
-              <div className="flex items-center space-x-1 mb-1.5">
+              <div className="flex flex-wrap items-center gap-1">
                 <button
                   type="button"
                   onClick={() => handleSetQuickDate(0)}
-                  className="px-2 py-0.5 text-[10px] font-bold bg-slate-100 hover:bg-[#00C6A6]/15 hover:text-[#008f77] text-slate-700 rounded-md border border-slate-200 transition-colors"
+                  className="px-2 py-1 text-[11px] font-medium bg-slate-50 hover:bg-[#00C6A6]/10 hover:text-[#008f77] text-slate-600 rounded-md border border-slate-200/80 transition-colors cursor-pointer"
                 >
                   Today
                 </button>
                 <button
                   type="button"
                   onClick={() => handleSetQuickDate(1)}
-                  className="px-2 py-0.5 text-[10px] font-bold bg-slate-100 hover:bg-[#00C6A6]/15 hover:text-[#008f77] text-slate-700 rounded-md border border-slate-200 transition-colors"
+                  className="px-2 py-1 text-[11px] font-medium bg-slate-50 hover:bg-[#00C6A6]/10 hover:text-[#008f77] text-slate-600 rounded-md border border-slate-200/80 transition-colors cursor-pointer"
                 >
                   Tomorrow
                 </button>
                 <button
                   type="button"
                   onClick={() => handleSetQuickDate(2)}
-                  className="px-2 py-0.5 text-[10px] font-bold bg-slate-100 hover:bg-[#00C6A6]/15 hover:text-[#008f77] text-slate-700 rounded-md border border-slate-200 transition-colors"
+                  className="px-2 py-1 text-[11px] font-medium bg-slate-50 hover:bg-[#00C6A6]/10 hover:text-[#008f77] text-slate-600 rounded-md border border-slate-200/80 transition-colors cursor-pointer"
                 >
                   In 2 Days
                 </button>
                 <button
                   type="button"
                   onClick={() => handleSetQuickDate(7)}
-                  className="px-2 py-0.5 text-[10px] font-bold bg-slate-100 hover:bg-[#00C6A6]/15 hover:text-[#008f77] text-slate-700 rounded-md border border-slate-200 transition-colors"
+                  className="px-2 py-1 text-[11px] font-medium bg-slate-50 hover:bg-[#00C6A6]/10 hover:text-[#008f77] text-slate-600 rounded-md border border-slate-200/80 transition-colors cursor-pointer"
                 >
                   In 1 Week
                 </button>
@@ -721,15 +723,15 @@ export const TaskModal: React.FC<TaskModalProps> = ({
                 required
                 value={dueDate}
                 onChange={(e) => setDueDate(e.target.value)}
-                className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs text-slate-900 focus:bg-white focus:outline-hidden"
+                className="w-full px-3 py-2 bg-white border border-slate-200 rounded-xl text-xs text-slate-900 tabular-nums focus:border-[#00C6A6] focus:outline-hidden"
               />
             </div>
 
-            <div className="space-y-1.5">
-              <label className="block text-xs font-bold text-slate-800 uppercase tracking-wider">
+            <div className="space-y-2">
+              <label className="block text-xs font-semibold text-slate-700">
                 Scheduled Time
               </label>
-              <div className="grid grid-cols-4 gap-1 mb-1">
+              <div className="grid grid-cols-4 gap-1">
                 {[
                   { id: 'NONE', label: 'Anytime' },
                   { id: 'MORNING', label: '09:00' },
@@ -740,10 +742,10 @@ export const TaskModal: React.FC<TaskModalProps> = ({
                     key={t.id}
                     type="button"
                     onClick={() => setTimePreset(t.id as any)}
-                    className={`py-1 text-[10px] font-bold rounded-lg border transition-colors cursor-pointer ${
-                      timePreset === t.id 
-                        ? 'bg-slate-900 text-white border-slate-900' 
-                        : 'bg-slate-50 text-slate-600 border-slate-200 hover:bg-slate-100'
+                    className={`py-1.5 text-[11px] font-medium rounded-lg border transition-colors cursor-pointer tabular-nums ${
+                      timePreset === t.id
+                        ? 'bg-[#00C6A6]/12 text-[#007a66] border-[#00C6A6]/50 font-semibold'
+                        : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-50'
                     }`}
                   >
                     {t.label}
@@ -755,41 +757,41 @@ export const TaskModal: React.FC<TaskModalProps> = ({
                   type="time"
                   value={customTime}
                   onChange={(e) => setCustomTime(e.target.value)}
-                  className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs text-slate-900 focus:bg-white focus:outline-hidden"
+                  className="w-full px-3 py-2 bg-white border border-slate-200 rounded-xl text-xs text-slate-900 tabular-nums focus:border-[#00C6A6] focus:outline-hidden"
                 />
               ) : (
                 <button
                   type="button"
                   onClick={() => setTimePreset('CUSTOM')}
-                  className="text-[11px] text-[#008f77] font-semibold hover:underline block pt-1 cursor-pointer"
+                  className="text-xs text-[#008f77] font-medium hover:underline block pt-1 cursor-pointer"
                 >
-                  Or set custom time...
+                  Set custom time
                 </button>
               )}
             </div>
           </div>
 
-          {/* 5. Importance & Progress */}
+          {/* 5. Priority & Status */}
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-            <div className="space-y-1.5">
-              <label className="block text-xs font-bold text-slate-800 uppercase tracking-wider">
+            <div className="space-y-2">
+              <label className="block text-xs font-semibold text-slate-700">
                 Priority Level
               </label>
               <div className="grid grid-cols-4 gap-1.5">
                 {[
-                  { id: 'LOW', label: 'Low', color: 'bg-slate-100 text-slate-700' },
-                  { id: 'NORMAL', label: 'Normal', color: 'bg-teal-50 text-teal-800 border-teal-200' },
-                  { id: 'IMPORTANT', label: 'Important', color: 'bg-amber-50 text-amber-800 border-amber-200' },
-                  { id: 'URGENT', label: 'Urgent', color: 'bg-rose-50 text-rose-800 border-rose-200' }
+                  { id: 'LOW', label: 'Low', active: 'bg-slate-100 text-slate-800 border-slate-400' },
+                  { id: 'NORMAL', label: 'Normal', active: 'bg-[#00C6A6]/12 text-[#007a66] border-[#00C6A6]' },
+                  { id: 'IMPORTANT', label: 'Important', active: 'bg-amber-50 text-amber-800 border-amber-400' },
+                  { id: 'URGENT', label: 'Urgent', active: 'bg-rose-50 text-rose-700 border-rose-400' }
                 ].map(item => (
                   <button
                     key={item.id}
                     type="button"
                     onClick={() => setImportance(item.id as TaskImportance)}
-                    className={`py-1.5 text-xs font-bold rounded-xl border transition-all cursor-pointer text-center ${
+                    className={`py-2 text-xs rounded-xl border transition-colors cursor-pointer text-center ${
                       importance === item.id
-                        ? 'ring-2 ring-slate-900 border-slate-900 ' + item.color
-                        : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50'
+                        ? `font-semibold ${item.active}`
+                        : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50 font-medium'
                     }`}
                   >
                     {item.label}
@@ -798,14 +800,14 @@ export const TaskModal: React.FC<TaskModalProps> = ({
               </div>
             </div>
 
-            <div className="space-y-1.5">
-              <label className="block text-xs font-bold text-slate-800 uppercase tracking-wider">
+            <div className="space-y-2">
+              <label className="block text-xs font-semibold text-slate-700">
                 Status
               </label>
               <select
                 value={progress}
                 onChange={(e) => setProgress(e.target.value as TaskStatus)}
-                className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs text-slate-900 focus:bg-white focus:outline-hidden"
+                className="w-full px-3 py-2 bg-white border border-slate-200 rounded-xl text-xs text-slate-900 focus:border-[#00C6A6] focus:outline-hidden"
               >
                 <option value="TO_DO">To Do</option>
                 <option value="IN_PROGRESS">In Progress</option>
@@ -820,14 +822,14 @@ export const TaskModal: React.FC<TaskModalProps> = ({
           {/* 6. Reminders & Repeat */}
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
             <div className="space-y-1.5">
-              <label className="block text-xs font-bold text-slate-800 uppercase tracking-wider flex items-center space-x-1">
-                <Bell className="w-3.5 h-3.5 text-slate-500" />
+              <label className="text-xs font-semibold text-slate-700 flex items-center gap-1.5">
+                <Bell className="w-3.5 h-3.5 text-slate-400" />
                 <span>Reminder Alert</span>
               </label>
               <select
                 value={reminderPreset}
                 onChange={(e) => setReminderPreset(e.target.value as any)}
-                className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs text-slate-900 focus:bg-white focus:outline-hidden"
+                className="w-full px-3 py-2 bg-white border border-slate-200 rounded-xl text-xs text-slate-900 focus:border-[#00C6A6] focus:outline-hidden"
               >
                 <option value="NONE">No reminder</option>
                 <option value="ON_DUE_DATE">On the due date (Morning)</option>
@@ -837,14 +839,14 @@ export const TaskModal: React.FC<TaskModalProps> = ({
             </div>
 
             <div className="space-y-1.5">
-              <label className="block text-xs font-bold text-slate-800 uppercase tracking-wider flex items-center space-x-1">
-                <Repeat className="w-3.5 h-3.5 text-slate-500" />
+              <label className="text-xs font-semibold text-slate-700 flex items-center gap-1.5">
+                <Repeat className="w-3.5 h-3.5 text-slate-400" />
                 <span>Recurrence</span>
               </label>
               <select
                 value={repeat}
                 onChange={(e) => setRepeat(e.target.value as any)}
-                className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs text-slate-900 focus:bg-white focus:outline-hidden"
+                className="w-full px-3 py-2 bg-white border border-slate-200 rounded-xl text-xs text-slate-900 focus:border-[#00C6A6] focus:outline-hidden"
               >
                 <option value="NONE">Does not repeat</option>
                 <option value="DAILY">Every day</option>
@@ -856,24 +858,24 @@ export const TaskModal: React.FC<TaskModalProps> = ({
 
           {/* 7. Notes & Remarks */}
           <div className="space-y-1.5">
-            <label className="block text-xs font-bold text-slate-800 uppercase tracking-wider">
-              Notes & Instructions
+            <label className="block text-xs font-semibold text-slate-700">
+              Notes &amp; Instructions
             </label>
             <textarea
               rows={3}
               value={notes}
               onChange={(e) => setNotes(e.target.value)}
-              placeholder="Add key context, supplier instructions, hotel cutoff deadlines, traveler preferences..."
-              className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-xs text-slate-900 focus:bg-white focus:ring-2 focus:ring-[#00C6A6] focus:border-[#00C6A6] focus:outline-hidden transition-colors"
+              placeholder="Add key context, supplier instructions, hotel cutoff deadlines, or traveller preferences..."
+              className="w-full px-3.5 py-2.5 bg-white border border-slate-200 rounded-xl text-xs text-slate-900 placeholder:text-slate-400 focus:ring-2 focus:ring-[#00C6A6]/20 focus:border-[#00C6A6] focus:outline-hidden transition-colors leading-relaxed"
             />
           </div>
 
           {/* 8. Google Calendar Sync Section */}
-          <div className="p-3.5 bg-slate-50/80 rounded-2xl border border-slate-200 space-y-2.5">
+          <div className="p-4 bg-slate-50/70 rounded-xl border border-slate-200/80 space-y-2.5">
             <div className="flex items-center justify-between">
-              <div className="flex items-center space-x-2">
+              <div className="flex items-center gap-2">
                 <Calendar className="w-4 h-4 text-[#00C6A6]" />
-                <span className="text-xs font-bold text-slate-800">Google Calendar Sync</span>
+                <span className="text-xs font-semibold text-slate-800">Google Calendar Sync</span>
               </div>
               <label className="relative inline-flex items-center cursor-pointer">
                 <input
@@ -887,19 +889,19 @@ export const TaskModal: React.FC<TaskModalProps> = ({
             </div>
 
             {syncWithGoogleCalendar && (
-              <div className="pt-1.5 border-t border-slate-200/60 flex items-center justify-between text-xs text-slate-600">
-                <span className="flex items-center space-x-1.5">
+              <div className="pt-2 border-t border-slate-200/70 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600">
+                <span className="flex items-center gap-1.5">
                   <span className={`w-2 h-2 rounded-full ${localSyncStatus === 'SYNCED' ? 'bg-emerald-500' : localSyncStatus === 'SYNC_FAILED' ? 'bg-rose-500' : 'bg-amber-500'}`} />
                   <span>Status: {localSyncStatus === 'SYNCED' ? 'Synchronized' : localSyncStatus === 'SYNC_FAILED' ? 'Sync Failed' : 'Ready to Sync'}</span>
                 </span>
 
                 {taskToEdit?.id && (
-                  <div className="flex items-center space-x-2">
+                  <div className="flex items-center gap-2">
                     <button
                       type="button"
                       onClick={handleImmediateSyncNow}
                       disabled={isSyncingNow}
-                      className="px-2 py-1 text-[11px] font-bold text-slate-700 bg-white hover:bg-slate-100 border border-slate-200 rounded-lg flex items-center space-x-1 cursor-pointer"
+                      className="px-2.5 py-1 text-xs font-medium text-slate-700 bg-white hover:bg-slate-50 border border-slate-200 rounded-lg flex items-center gap-1 cursor-pointer"
                     >
                       <RefreshCw className={`w-3 h-3 ${isSyncingNow ? 'animate-spin' : ''}`} />
                       <span>Re-sync</span>
@@ -908,7 +910,7 @@ export const TaskModal: React.FC<TaskModalProps> = ({
                       type="button"
                       onClick={handleImmediateRemoveSync}
                       disabled={isSyncingNow}
-                      className="px-2 py-1 text-[11px] font-bold text-rose-700 bg-white hover:bg-rose-50 border border-rose-200 rounded-lg flex items-center space-x-1 cursor-pointer"
+                      className="px-2.5 py-1 text-xs font-medium text-rose-600 bg-white hover:bg-rose-50 border border-rose-200 rounded-lg flex items-center gap-1 cursor-pointer"
                     >
                       <Trash2 className="w-3 h-3" />
                       <span>Remove</span>
@@ -921,36 +923,36 @@ export const TaskModal: React.FC<TaskModalProps> = ({
         </form>
 
         {/* Pinned Visible Footer */}
-        <div className="p-4 sm:p-5 bg-slate-50 border-t border-slate-100 flex items-center justify-between shrink-0">
+        <div className="px-6 py-4 bg-slate-50/70 border-t border-slate-200 flex items-center justify-between gap-3 shrink-0">
           <div>
             {taskToEdit?.id && (
               <button
                 type="button"
                 onClick={handleToggleCompleted}
-                className={`px-3.5 py-2 text-xs font-bold rounded-xl border transition-colors cursor-pointer flex items-center space-x-1.5 ${
+                className={`px-3.5 py-2 text-xs font-semibold rounded-xl border transition-colors cursor-pointer inline-flex items-center gap-1.5 ${
                   progress === 'COMPLETED'
-                    ? 'bg-amber-50 text-amber-800 border-amber-200 hover:bg-amber-100'
-                    : 'bg-emerald-50 text-emerald-800 border-emerald-200 hover:bg-emerald-100'
+                    ? 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+                    : 'bg-[#00C6A6]/12 text-[#007a66] border-[#00C6A6]/35 hover:bg-[#00C6A6]/20'
                 }`}
               >
-                <CheckCircle2 className="w-4 h-4 text-emerald-600" />
+                <CheckCircle2 className="w-4 h-4 text-[#00C6A6]" />
                 <span>{progress === 'COMPLETED' ? 'Reopen Task' : 'Mark Complete'}</span>
               </button>
             )}
           </div>
 
-          <div className="flex items-center space-x-2.5">
+          <div className="flex items-center gap-2.5">
             <button
               type="button"
               onClick={onClose}
-              className="px-4 py-2 text-xs font-bold text-slate-600 hover:text-slate-800 bg-slate-100 hover:bg-slate-200 rounded-xl cursor-pointer transition-colors"
+              className="px-4 py-2 text-xs font-medium text-slate-600 hover:text-slate-900 bg-white hover:bg-slate-50 border border-slate-200 rounded-xl cursor-pointer transition-colors"
             >
               Cancel
             </button>
             <button
               type="button"
               onClick={handleSubmit}
-              className="px-6 py-2.5 text-xs font-bold text-white bg-[#00C6A6] hover:bg-[#00a88d] rounded-xl shadow-xs cursor-pointer flex items-center space-x-2 transition-colors"
+              className="px-5 py-2 text-xs font-semibold text-white bg-[#00C6A6] hover:bg-[#00a88d] rounded-xl shadow-2xs cursor-pointer inline-flex items-center gap-1.5 transition-colors"
             >
               <CheckSquare className="w-4 h-4" />
               <span>{taskToEdit ? 'Save Changes' : 'Create Task'}</span>

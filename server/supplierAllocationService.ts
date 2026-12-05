@@ -141,17 +141,39 @@ async function listFirestoreCollection<T>(
   idToken: string,
   pageSize = 300
 ): Promise<T[]> {
-  const res = await fetch(
-    `${getFirestoreBaseUrl()}/${encodeURIComponent(collection)}?pageSize=${pageSize}`,
-    {
-      headers: { Authorization: `Bearer ${idToken}` },
-      signal: AbortSignal.timeout(10000)
+  const res = await fetch(`${getFirestoreBaseUrl()}:runQuery`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${idToken}`,
+      'Content-Type': 'application/json'
+    },
+    body: JSON.stringify({
+      structuredQuery: {
+        from: [{ collectionId: collection }],
+        limit: pageSize
+      }
+    }),
+    signal: AbortSignal.timeout(10000)
+  });
+  if (!res.ok) {
+    const errText = await res.text().catch(() => '');
+    console.error('[SUPPLIER-ALLOCATION] Firestore runQuery failed:', {
+      collection,
+      status: res.status,
+      detail: errText.slice(0, 200)
+    });
+    return [];
+  }
+  const rows = (await res.json()) as Array<{ document?: any }>;
+  const docs: T[] = [];
+  if (Array.isArray(rows)) {
+    for (const row of rows) {
+      if (!row?.document) continue;
+      const parsed = fromFirestoreDocument(row.document);
+      if (parsed) docs.push(parsed as T);
     }
-  );
-  if (!res.ok) return [];
-  const data = (await res.json()) as any;
-  const docs = Array.isArray(data.documents) ? data.documents : [];
-  return docs.map((d: any) => fromFirestoreDocument(d) as T);
+  }
+  return docs;
 }
 
 async function writeFirestoreDoc(

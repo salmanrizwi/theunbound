@@ -1,4 +1,8 @@
 import { 
+  ApprovedLeadStatusId,
+  LeadStatusChangeSource,
+  LeadStatusConfig,
+  LeadStatusHistoryEntry,
   LeadStageConfig, 
   LeadPipelineStageId, 
   LeadStatus,
@@ -19,255 +23,595 @@ import {
 } from './bookingManualDiscountEngine';
 
 /**
- * Canonical display labels for LeadStatus identifiers.
- * Note: Canonical identifier 'QUALIFIED' is preserved for backward compatibility
- * with existing Firestore records, saved queries, and audit references, while its
- * authoritative user-facing label is 'Customisation Required'.
+ * SINGLE AUTHORITATIVE LEAD STATUS CONFIGURATION
+ * Exactly eight approved Lead Statuses used identically across List View, Kanban View,
+ * Cards View, Saved Views, Lead Details, Lead Edit, Dashboard Metrics, Notifications,
+ * Activity Timeline, Reports/Analytics, and B2B Portal.
+ *
+ * Exact labels (spelling, spacing & capitalisation preserved):
+ * 1. New Lead
+ * 2. Quote Shared
+ * 3. Quote Downloaded
+ * 4. Customisation required
+ * 5. Following Up
+ * 6. Cancelled
+ * 7. Booked Outside
+ * 8. Converted
  */
-export const LEAD_STATUS_LABELS: Record<LeadStatus, string> = {
-  NEW: 'New',
-  CONTACTED: 'Contacted',
-  QUALIFIED: 'Customisation Required',
-  QUOTE_CREATED: 'Quote Created',
-  PROPOSAL_SAVED: 'Proposal Saved',
-  QUOTED: 'Quoted',
-  QUOTE_DOWNLOADED: 'Quote Downloaded',
-  FOLLOW_UP: 'Follow-Up',
-  BOOKING_SUBMITTED: 'Booking Submitted',
-  BOOKED: 'Booked',
-  CONFIRMED: 'Confirmed',
-  COMPLETED: 'Completed',
-  WON: 'Won (Converted)',
-  LOST: 'Lost',
-  ARCHIVED: 'Archived'
+export const APPROVED_LEAD_STATUSES: ReadonlyArray<LeadStatusConfig> = Object.freeze([
+  {
+    id: 'NEW_LEAD',
+    label: 'New Lead',
+    description: 'Fresh enquiries awaiting initial review and outreach.',
+    color: '#2563EB',
+    badgeClass: 'bg-blue-50 text-blue-800 border-blue-200',
+    dotClass: 'bg-blue-600',
+    order: 1,
+    isActive: true,
+    isOpen: true,
+    probability: 10,
+    slaDurationHours: 4,
+    autoTaskOnEnter: 'Contact new enquiry',
+    autoTaskHours: 2
+  },
+  {
+    id: 'QUOTE_SHARED',
+    label: 'Quote Shared',
+    description: 'Quotation or proposal has been created and shared with the client or agent.',
+    color: '#7C3AED',
+    badgeClass: 'bg-violet-50 text-violet-800 border-violet-200',
+    dotClass: 'bg-violet-600',
+    order: 2,
+    isActive: true,
+    isOpen: true,
+    probability: 35,
+    slaDurationHours: 24
+  },
+  {
+    id: 'QUOTE_DOWNLOADED',
+    label: 'Quote Downloaded',
+    description: 'Client or agent has downloaded the proposal PDF.',
+    color: '#D97706',
+    badgeClass: 'bg-amber-50 text-amber-800 border-amber-200',
+    dotClass: 'bg-amber-500',
+    order: 3,
+    isActive: true,
+    isOpen: true,
+    probability: 50,
+    slaDurationHours: 24
+  },
+  {
+    id: 'CUSTOMISATION_REQUIRED',
+    label: 'Customisation required',
+    description: 'Client requested tailored itinerary adjustments, dates, hotels, or bespoke pricing.',
+    color: '#0891B2',
+    badgeClass: 'bg-cyan-50 text-cyan-800 border-cyan-200',
+    dotClass: 'bg-cyan-600',
+    order: 4,
+    isActive: true,
+    isOpen: true,
+    probability: 60,
+    slaDurationHours: 24,
+    autoTaskOnEnter: 'Prepare customised itinerary options',
+    autoTaskHours: 4
+  },
+  {
+    id: 'FOLLOWING_UP',
+    label: 'Following Up',
+    description: 'Active follow-up and negotiation in progress with client or agency.',
+    color: '#EA580C',
+    badgeClass: 'bg-orange-50 text-orange-800 border-orange-200',
+    dotClass: 'bg-orange-600',
+    order: 5,
+    isActive: true,
+    isOpen: true,
+    probability: 70,
+    slaDurationHours: 48,
+    autoTaskOnEnter: 'Follow up on quotation',
+    autoTaskHours: 24
+  },
+  {
+    id: 'CANCELLED',
+    label: 'Cancelled',
+    description: 'Enquiry cancelled, declined, postponed indefinitely, or closed without booking.',
+    color: '#64748B',
+    badgeClass: 'bg-slate-100 text-slate-700 border-slate-300',
+    dotClass: 'bg-slate-500',
+    order: 6,
+    isActive: true,
+    isOpen: false,
+    isLost: true,
+    probability: 0,
+    slaDurationHours: 0
+  },
+  {
+    id: 'BOOKED_OUTSIDE',
+    label: 'Booked Outside',
+    description: 'Client confirmed their travel arrangements through an external provider.',
+    color: '#E11D48',
+    badgeClass: 'bg-rose-50 text-rose-800 border-rose-200',
+    dotClass: 'bg-rose-600',
+    order: 7,
+    isActive: true,
+    isOpen: false,
+    isLost: true,
+    probability: 0,
+    slaDurationHours: 0
+  },
+  {
+    id: 'CONVERTED',
+    label: 'Converted',
+    description: 'Booking confirmed and converted into an active operational booking.',
+    color: '#059669',
+    badgeClass: 'bg-emerald-50 text-emerald-800 border-emerald-200',
+    dotClass: 'bg-emerald-600',
+    order: 8,
+    isActive: true,
+    isOpen: false,
+    isWon: true,
+    probability: 100,
+    slaDurationHours: 12,
+    autoTaskOnEnter: 'Complete booking handover',
+    autoTaskHours: 12
+  }
+]);
+
+export const LEAD_STATUS_CONFIG_MAP: Record<ApprovedLeadStatusId, LeadStatusConfig> =
+  APPROVED_LEAD_STATUSES.reduce((acc, cfg) => {
+    acc[cfg.id] = cfg;
+    return acc;
+  }, {} as Record<ApprovedLeadStatusId, LeadStatusConfig>);
+
+export const LEAD_STATUS_LABELS: Record<ApprovedLeadStatusId, string> =
+  APPROVED_LEAD_STATUSES.reduce((acc, cfg) => {
+    acc[cfg.id] = cfg.label;
+    return acc;
+  }, {} as Record<ApprovedLeadStatusId, string>);
+
+export const LEAD_STATUS_OPTIONS: Array<{
+  value: ApprovedLeadStatusId;
+  label: string;
+  color: string;
+  order: number;
+}> = APPROVED_LEAD_STATUSES.filter((s) => s.isActive).map((s) => ({
+  value: s.id,
+  label: s.label,
+  color: s.color,
+  order: s.order
+}));
+
+const APPROVED_LEAD_STATUS_SET = new Set<string>(APPROVED_LEAD_STATUSES.map((s) => s.id));
+
+/**
+ * Unambiguous legacy status & stage ID mappings to the eight approved Lead Status IDs.
+ * Any value outside this map is treated as ambiguous and flagged for Admin review
+ * without silently guessing or deleting data.
+ */
+const LEGACY_LEAD_STATUS_MAP: Record<string, ApprovedLeadStatusId> = {
+  // 1. New Lead
+  NEW_LEAD: 'NEW_LEAD',
+  NEW: 'NEW_LEAD',
+  NEW_ENQUIRY: 'NEW_LEAD',
+  NEW_INQUIRY: 'NEW_LEAD',
+  OPEN: 'NEW_LEAD',
+
+  // 2. Quote Shared
+  QUOTE_SHARED: 'QUOTE_SHARED',
+  QUOTED: 'QUOTE_SHARED',
+  PROPOSAL_SAVED: 'QUOTE_SHARED',
+  QUOTE_CREATED: 'QUOTE_SHARED',
+  QUOTE_SENT: 'QUOTE_SHARED',
+  QUOTE_DRAFTED: 'QUOTE_SHARED',
+  PLANNING_IN_PROGRESS: 'QUOTE_SHARED',
+
+  // 3. Quote Downloaded
+  QUOTE_DOWNLOADED: 'QUOTE_DOWNLOADED',
+  PROPOSAL_DOWNLOADED: 'QUOTE_DOWNLOADED',
+
+  // 4. Customisation required
+  CUSTOMISATION_REQUIRED: 'CUSTOMISATION_REQUIRED',
+  CUSTOMIZATION_REQUIRED: 'CUSTOMISATION_REQUIRED',
+  QUALIFIED: 'CUSTOMISATION_REQUIRED',
+  QUALIFICATION_REQUIRED: 'CUSTOMISATION_REQUIRED',
+  REQUIREMENTS_COLLECTED: 'CUSTOMISATION_REQUIRED',
+
+  // 5. Following Up
+  FOLLOWING_UP: 'FOLLOWING_UP',
+  FOLLOW_UP: 'FOLLOWING_UP',
+  FOLLOW_UP_REQUIRED: 'FOLLOWING_UP',
+  CONTACTED: 'FOLLOWING_UP',
+  NEGOTIATION: 'FOLLOWING_UP',
+  IN_PROGRESS: 'FOLLOWING_UP',
+
+  // 6. Cancelled
+  CANCELLED: 'CANCELLED',
+  CANCELED: 'CANCELLED',
+  LOST: 'CANCELLED',
+  ARCHIVED: 'CANCELLED',
+  CLOSED: 'CANCELLED',
+  INVALID_OR_DUPLICATE: 'CANCELLED',
+
+  // 7. Booked Outside
+  BOOKED_OUTSIDE: 'BOOKED_OUTSIDE',
+
+  // 8. Converted
+  CONVERTED: 'CONVERTED',
+  WON: 'CONVERTED',
+  WON_CONVERTED: 'CONVERTED',
+  BOOKED: 'CONVERTED',
+  CONFIRMED: 'CONVERTED',
+  COMPLETED: 'CONVERTED',
+  BOOKING_SUBMITTED: 'CONVERTED',
+  BOOKING_SUBMISSION: 'CONVERTED',
+  BOOKING_EXPECTED: 'CONVERTED',
+  BOOKING_CONFIRMED: 'CONVERTED'
 };
 
-/**
- * Standard selectable status options for Lead Management forms, dropdowns, and filters.
- * No duplicate or extra stages; 'QUALIFIED' maps cleanly to 'Customisation Required'.
- */
-export const LEAD_STATUS_OPTIONS: Array<{ value: LeadStatus; label: string }> = [
-  { value: 'NEW', label: 'New' },
-  { value: 'CONTACTED', label: 'Contacted' },
-  { value: 'PROPOSAL_SAVED', label: 'Proposal Saved' },
-  { value: 'QUOTE_DOWNLOADED', label: 'Quote Downloaded' },
-  { value: 'QUALIFIED', label: 'Customisation Required' },
-  { value: 'QUOTED', label: 'Quoted' },
-  { value: 'BOOKING_SUBMITTED', label: 'Booking Submitted' },
-  { value: 'WON', label: 'Won (Converted)' },
-  { value: 'LOST', label: 'Lost' }
-];
-
-const VALID_LEAD_STATUS_SET = new Set<string>(Object.keys(LEAD_STATUS_LABELS));
-
-/**
- * Normalizes any raw, legacy, or user-facing lead status value to its canonical LeadStatus identifier.
- * Backward compatible with legacy 'Qualified', 'CUSTOMISATION_REQUIRED', 'Customisation Required',
- * and 'BOOKING_SUBMISSION' values.
- */
-export function normalizeLeadStatus(status?: string | null): LeadStatus {
-  if (!status || typeof status !== 'string') return 'NEW';
-  const trimmed = status.trim();
-  if (!trimmed) return 'NEW';
-
-  const upperKey = trimmed.toUpperCase().replace(/[\s-]+/g, '_');
-  if (
-    upperKey === 'QUALIFIED' ||
-    upperKey === 'CUSTOMISATION_REQUIRED' ||
-    upperKey === 'CUSTOMIZATION_REQUIRED'
-  ) {
-    return 'QUALIFIED';
-  }
-  if (upperKey === 'BOOKING_SUBMISSION') {
-    return 'BOOKING_SUBMITTED';
-  }
-  if (VALID_LEAD_STATUS_SET.has(upperKey)) {
-    return upperKey as LeadStatus;
-  }
-  return trimmed as LeadStatus;
+export function isApprovedLeadStatus(value?: string | null): value is ApprovedLeadStatusId {
+  return typeof value === 'string' && APPROVED_LEAD_STATUS_SET.has(value);
 }
 
 /**
- * Returns the authoritative user-facing display label for any LeadStatus.
- * Guarantees 'QUALIFIED' / 'Qualified' / 'CUSTOMISATION_REQUIRED' always display as 'Customisation Required'.
+ * Deterministically maps any approved or known legacy Lead Status/Stage string.
+ * Returns isAmbiguous=true and status=null for unknown/custom values so callers
+ * can flag records for Admin review instead of silently guessing.
+ */
+export function mapLegacyLeadStatus(raw?: string | null): {
+  status: ApprovedLeadStatusId | null;
+  mappedFromLegacy: boolean;
+  isAmbiguous: boolean;
+  rawValue: string;
+} {
+  if (raw === undefined || raw === null) {
+    return { status: 'NEW_LEAD', mappedFromLegacy: false, isAmbiguous: false, rawValue: '' };
+  }
+  const trimmed = String(raw).trim();
+  if (!trimmed) {
+    return { status: 'NEW_LEAD', mappedFromLegacy: false, isAmbiguous: false, rawValue: '' };
+  }
+
+  if (APPROVED_LEAD_STATUS_SET.has(trimmed)) {
+    return {
+      status: trimmed as ApprovedLeadStatusId,
+      mappedFromLegacy: false,
+      isAmbiguous: false,
+      rawValue: trimmed
+    };
+  }
+
+  const key = trimmed
+    .toUpperCase()
+    .replace(/[()]/g, '')
+    .replace(/[\s/-]+/g, '_')
+    .replace(/_+/g, '_')
+    .replace(/^_|_$/g, '');
+
+  if (key in LEGACY_LEAD_STATUS_MAP) {
+    const mapped = LEGACY_LEAD_STATUS_MAP[key];
+    return {
+      status: mapped,
+      mappedFromLegacy: mapped !== trimmed,
+      isAmbiguous: false,
+      rawValue: trimmed
+    };
+  }
+
+  // Also check exact case-insensitive display label match
+  const lower = trimmed.toLowerCase();
+  const byLabel = APPROVED_LEAD_STATUSES.find((s) => s.label.toLowerCase() === lower);
+  if (byLabel) {
+    return {
+      status: byLabel.id,
+      mappedFromLegacy: byLabel.id !== trimmed,
+      isAmbiguous: false,
+      rawValue: trimmed
+    };
+  }
+
+  return {
+    status: null,
+    mappedFromLegacy: false,
+    isAmbiguous: true,
+    rawValue: trimmed
+  };
+}
+
+/**
+ * Strictly parses an approved Lead Status ID or exact display label.
+ * Rejects unknown/invalid strings by returning null.
+ */
+export function parseApprovedLeadStatusOrNull(raw?: string | null): ApprovedLeadStatusId | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (APPROVED_LEAD_STATUS_SET.has(trimmed)) {
+    return trimmed as ApprovedLeadStatusId;
+  }
+  const lower = trimmed.toLowerCase();
+  const byLabel = APPROVED_LEAD_STATUSES.find((s) => s.label.toLowerCase() === lower);
+  if (byLabel) return byLabel.id;
+  const mapped = mapLegacyLeadStatus(trimmed);
+  return mapped.isAmbiguous ? null : mapped.status;
+}
+
+/**
+ * Normalizes any status value to one of the 8 approved Lead Status IDs.
+ * Unambiguous legacy values map cleanly; empty defaults to NEW_LEAD.
+ */
+export function normalizeLeadStatus(status?: string | null): ApprovedLeadStatusId {
+  const mapped = mapLegacyLeadStatus(status);
+  return mapped.status || 'NEW_LEAD';
+}
+
+/**
+ * Resolves the single authoritative Lead Status for a TravelLead record or status string,
+ * while surfacing ambiguous/unrecognised legacy values explicitly for Admin review.
+ */
+export function resolveAuthoritativeLeadStatus(
+  leadOrStatus?: Partial<TravelLead> | string | null
+): {
+  status: ApprovedLeadStatusId | null;
+  label: string;
+  config: LeadStatusConfig | null;
+  isAmbiguous: boolean;
+  rawValue: string;
+  mappedFromLegacy: boolean;
+} {
+  if (typeof leadOrStatus === 'string' || leadOrStatus === null || leadOrStatus === undefined) {
+    const mapped = mapLegacyLeadStatus(typeof leadOrStatus === 'string' ? leadOrStatus : undefined);
+    if (mapped.isAmbiguous || !mapped.status) {
+      return {
+        status: null,
+        label: mapped.rawValue || 'Review Required',
+        config: null,
+        isAmbiguous: true,
+        rawValue: mapped.rawValue,
+        mappedFromLegacy: false
+      };
+    }
+    const cfg = LEAD_STATUS_CONFIG_MAP[mapped.status];
+    return {
+      status: cfg.id,
+      label: cfg.label,
+      config: cfg,
+      isAmbiguous: false,
+      rawValue: mapped.rawValue,
+      mappedFromLegacy: mapped.mappedFromLegacy
+    };
+  }
+
+  if (leadOrStatus.statusReviewRequired && leadOrStatus.legacyStatusRaw && !isApprovedLeadStatus(leadOrStatus.status)) {
+    return {
+      status: null,
+      label: leadOrStatus.legacyStatusRaw,
+      config: null,
+      isAmbiguous: true,
+      rawValue: leadOrStatus.legacyStatusRaw,
+      mappedFromLegacy: false
+    };
+  }
+
+  const mapped = mapLegacyLeadStatus(leadOrStatus.status);
+  if (mapped.isAmbiguous || !mapped.status) {
+    return {
+      status: null,
+      label: mapped.rawValue || 'Review Required',
+      config: null,
+      isAmbiguous: true,
+      rawValue: mapped.rawValue,
+      mappedFromLegacy: false
+    };
+  }
+  const cfg = LEAD_STATUS_CONFIG_MAP[mapped.status];
+  return {
+    status: cfg.id,
+    label: cfg.label,
+    config: cfg,
+    isAmbiguous: false,
+    rawValue: mapped.rawValue,
+    mappedFromLegacy: mapped.mappedFromLegacy
+  };
+}
+
+export function getLeadStatusConfig(status?: string | null): LeadStatusConfig {
+  const normalized = normalizeLeadStatus(status);
+  return LEAD_STATUS_CONFIG_MAP[normalized];
+}
+
+export function getLeadStatusBadgeClasses(status?: string | null): string {
+  const resolved = resolveAuthoritativeLeadStatus(status);
+  if (resolved.isAmbiguous || !resolved.config) {
+    return 'bg-amber-50 text-amber-800 border-amber-300';
+  }
+  return resolved.config.badgeClass;
+}
+
+/**
+ * Returns the exact authoritative user-facing display label for any LeadStatus.
  */
 export function getLeadStatusLabel(status?: string | null): string {
-  const normalized = normalizeLeadStatus(status);
-  if (normalized in LEAD_STATUS_LABELS) {
-    return LEAD_STATUS_LABELS[normalized];
+  const resolved = resolveAuthoritativeLeadStatus(status);
+  if (resolved.isAmbiguous) {
+    return resolved.rawValue || 'Review Required';
   }
-  const fallback = String(status || 'NEW').replace(/_/g, ' ').trim();
-  if (/^qualified$/i.test(fallback)) {
-    return 'Customisation Required';
-  }
-  return fallback || 'New';
+  return resolved.label;
 }
 
 /**
- * Ensures saved/historical Kanban stage names never surface the retired 'Qualified' label.
+ * Ensures stage display names always reflect the exact authoritative 8-status labels.
  */
 export function formatLeadStageDisplayName(stageName?: string | null): string {
   if (!stageName || typeof stageName !== 'string') return '';
   const trimmed = stageName.trim();
-  if (/^qualified$/i.test(trimmed) || /^qualified\s*&\s*in\s*progress$/i.test(trimmed)) {
-    return 'Customisation Required';
+  if (!trimmed) return '';
+  const mapped = mapLegacyLeadStatus(trimmed);
+  if (!mapped.isAmbiguous && mapped.status) {
+    return LEAD_STATUS_CONFIG_MAP[mapped.status].label;
   }
-  return trimmed.replace(/\bQualified\b/gi, 'Customisation Required');
+  if (/^qualified(\s*&\s*in\s*progress)?$/i.test(trimmed)) {
+    return LEAD_STATUS_CONFIG_MAP.CUSTOMISATION_REQUIRED.label;
+  }
+  return trimmed.replace(/\bQualified\b/gi, LEAD_STATUS_CONFIG_MAP.CUSTOMISATION_REQUIRED.label);
 }
 
 /**
- * Safely replaces legacy 'QUALIFIED' / 'Qualified' status tokens in historical timeline/activity strings
- * for clean display without mutating immutable historical records.
+ * Safely replaces legacy 'QUALIFIED' / 'Qualified' / 'Customisation Required' status tokens in
+ * historical activity strings for consistent display without mutating immutable records.
  */
 export function replaceLegacyQualifiedStatusText(text?: string | null): string {
   if (!text || typeof text !== 'string') return '';
-  return text.replace(/\bQUALIFIED\b/g, 'Customisation Required').replace(/\bQualified\b/g, 'Customisation Required');
+  return text
+    .replace(/\bQUALIFIED\b/g, 'Customisation required')
+    .replace(/\bQualified\b/g, 'Customisation required')
+    .replace(/\bCustomisation Required\b/g, 'Customisation required');
 }
 
 /**
- * 15 Odoo-Style CRM Pipeline Stages with SLA hours, win probabilities, and default statuses
+ * Builds a structured chronological statusHistory entry for every status change.
  */
-export const DEFAULT_LEAD_STAGES: LeadStageConfig[] = [
-  {
-    id: 'NEW_ENQUIRY',
-    name: 'New Enquiry',
-    description: 'Fresh inquiries from travelers, website forms, and partner inquiries',
-    order: 1,
-    color: '#6366F1', // Indigo
-    probability: 10,
-    slaDurationHours: 4,
-    isActive: true,
-    isOpen: true,
-    defaultLeadStatus: 'NEW'
-  },
-  {
-    id: 'CONTACTED',
-    name: 'Contact Required',
-    description: 'Initial contact and traveler consultation needed',
-    order: 2,
-    color: '#3B82F6', // Blue
-    probability: 25,
-    slaDurationHours: 12,
-    isActive: true,
-    isOpen: true,
-    autoTaskOnEnter: 'Contact new enquiry',
-    autoTaskHours: 2,
-    defaultLeadStatus: 'CONTACTED'
-  },
-  {
-    id: 'REQUIREMENTS_COLLECTED',
-    name: 'Customisation Required',
-    description: 'Tailored itinerary customisation, passenger preferences, and travel dates required',
-    order: 3,
-    color: '#8B5CF6', // Purple
-    probability: 35,
-    slaDurationHours: 24,
-    isActive: true,
-    isOpen: true,
-    autoTaskOnEnter: 'Request missing travel requirements',
-    autoTaskHours: 4,
-    defaultLeadStatus: 'QUALIFIED'
-  },
-  {
-    id: 'PLANNING_IN_PROGRESS',
-    name: 'Quote in Preparation',
-    description: 'Custom itinerary planning, accommodation sourcing, and quote drafting',
-    order: 4,
-    color: '#06B6D4', // Cyan
-    probability: 50,
-    slaDurationHours: 24,
-    isActive: true,
-    isOpen: true,
-    autoTaskOnEnter: 'Prepare quotation proposal',
-    autoTaskHours: 6,
-    defaultLeadStatus: 'QUOTE_CREATED'
-  },
-  {
-    id: 'QUOTE_SENT',
-    name: 'Quote Sent',
-    description: 'Quotation published and delivered to buyer/agent for review',
-    order: 5,
-    color: '#0EA5E9', // Sky
-    probability: 65,
-    slaDurationHours: 48,
-    isActive: true,
-    isOpen: true,
-    defaultLeadStatus: 'QUOTED'
-  },
-  {
-    id: 'FOLLOW_UP_REQUIRED',
-    name: 'Follow-Up Required',
-    description: 'Scheduled follow-up on sent proposal or downloaded quote',
-    order: 6,
-    color: '#F59E0B', // Amber
-    probability: 70,
-    slaDurationHours: 48,
-    isActive: true,
-    isOpen: true,
-    autoTaskOnEnter: 'Follow up on quotation',
-    autoTaskHours: 24,
-    defaultLeadStatus: 'FOLLOW_UP'
-  },
-  {
-    id: 'NEGOTIATION',
-    name: 'Negotiation / Revision',
-    description: 'Itinerary adjustments, dates/hotel changes, or pricing revisions',
-    order: 7,
-    color: '#D97706', // Warm Amber
-    probability: 80,
-    slaDurationHours: 72,
-    isActive: true,
-    isOpen: true,
-    defaultLeadStatus: 'FOLLOW_UP'
-  },
-  {
-    id: 'BOOKING_EXPECTED',
-    name: 'Booking Pending',
-    description: 'Quote accepted; finalizing passenger details and booking deposit',
-    order: 8,
-    color: '#10B981', // Emerald
-    probability: 90,
-    slaDurationHours: 48,
-    isActive: true,
-    isOpen: true,
-    defaultLeadStatus: 'BOOKING_SUBMITTED'
-  },
-  {
-    id: 'WON',
-    name: 'Converted',
-    description: 'Booking confirmed and transferred to ground operations roster',
-    order: 9,
-    color: '#059669', // Deep Emerald
-    probability: 100,
-    isActive: true,
-    isWon: true,
-    autoTaskOnEnter: 'Complete booking handover',
-    autoTaskHours: 12,
-    defaultLeadStatus: 'WON'
-  },
-  {
-    id: 'LOST',
-    name: 'Lost',
-    description: 'Lead declined, trip postponed indefinitely, or unresponsive',
-    order: 10,
-    color: '#EF4444', // Red
-    probability: 0,
-    isActive: true,
-    isLost: true,
-    defaultLeadStatus: 'LOST'
-  },
-  {
-    id: 'ON_HOLD',
-    name: 'On Hold',
-    description: 'Awaiting delayed decision, visa clearance, or flexible dates',
-    order: 11,
-    color: '#64748B', // Slate
-    probability: 20,
-    isActive: true,
-    isOnHold: true,
-    defaultLeadStatus: 'FOLLOW_UP'
+export function buildLeadStatusHistoryEntry(params: {
+  leadId: string;
+  previousStatus: string;
+  newStatus: ApprovedLeadStatusId;
+  changedByUid: string;
+  changedByName: string;
+  changedByRole?: string;
+  timestamp?: string;
+  source: LeadStatusChangeSource;
+  note?: string;
+}): LeadStatusHistoryEntry {
+  const timestamp = params.timestamp || new Date().toISOString();
+  const prevResolved = resolveAuthoritativeLeadStatus(params.previousStatus);
+  const nextConfig = LEAD_STATUS_CONFIG_MAP[params.newStatus];
+
+  return {
+    id: `lsh_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+    leadId: params.leadId,
+    previousStatus: prevResolved.isAmbiguous ? prevResolved.rawValue : (prevResolved.status || params.previousStatus),
+    previousStatusLabel: prevResolved.isAmbiguous ? prevResolved.rawValue : prevResolved.label,
+    newStatus: nextConfig.id,
+    newStatusLabel: nextConfig.label,
+    changedByUid: params.changedByUid || 'system',
+    changedByName: params.changedByName || 'System',
+    changedByRole: params.changedByRole,
+    timestamp,
+    source: params.source,
+    note: params.note
+  };
+}
+
+/**
+ * Non-destructive, idempotent migration helper for an existing TravelLead record.
+ * - Maps unambiguous legacy statuses to the exact 8 approved statuses.
+ * - Synchronises stageId and stageName with the authoritative status.
+ * - Preserves all existing timeline/statusHistory entries and timestamps.
+ * - Flags unrecognised/ambiguous legacy statuses for Admin review without deleting or guessing.
+ */
+export function migrateLeadRecordStatus(
+  lead: TravelLead,
+  actor?: { uid?: string; name?: string; role?: string } | null
+): {
+  lead: TravelLead;
+  changed: boolean;
+  action: 'UNCHANGED' | 'MIGRATED' | 'FLAGGED_FOR_REVIEW';
+} {
+  const rawStatus = lead.status;
+  const mapped = mapLegacyLeadStatus(rawStatus);
+
+  // Ambiguous / unrecognised legacy status -> preserve raw value & flag for Admin review
+  if (mapped.isAmbiguous || !mapped.status) {
+    const alreadyFlagged =
+      lead.statusReviewRequired === true &&
+      lead.legacyStatusRaw === mapped.rawValue;
+    if (alreadyFlagged) {
+      return { lead, changed: false, action: 'UNCHANGED' };
+    }
+    return {
+      lead: {
+        ...lead,
+        legacyStatusRaw: mapped.rawValue,
+        statusReviewRequired: true,
+        statusReviewReason: `Unrecognised legacy lead status "${mapped.rawValue}" requires Admin assignment to one of the eight approved statuses.`,
+        statusHistory: Array.isArray(lead.statusHistory) ? lead.statusHistory : []
+      },
+      changed: true,
+      action: 'FLAGGED_FOR_REVIEW'
+    };
   }
-];
+
+  const targetCfg = LEAD_STATUS_CONFIG_MAP[mapped.status];
+  const targetConversionStatus: TravelLead['conversionStatus'] = targetCfg.isWon
+    ? 'CONVERTED'
+    : targetCfg.isLost
+      ? 'LOST'
+      : 'IN_PROGRESS';
+
+  const needsStatusUpdate = lead.status !== targetCfg.id;
+  const needsStageSync = lead.stageId !== targetCfg.id || lead.stageName !== targetCfg.label;
+  const needsReviewClear = lead.statusReviewRequired === true;
+
+  if (!needsStatusUpdate && !needsStageSync && !needsReviewClear) {
+    return { lead, changed: false, action: 'UNCHANGED' };
+  }
+
+  const now = new Date().toISOString();
+  const existingHistory = Array.isArray(lead.statusHistory) ? [...lead.statusHistory] : [];
+
+  if (needsStatusUpdate) {
+    existingHistory.push(
+      buildLeadStatusHistoryEntry({
+        leadId: lead.id,
+        previousStatus: String(rawStatus || 'NEW'),
+        newStatus: targetCfg.id,
+        changedByUid: actor?.uid || 'system-migration',
+        changedByName: actor?.name || 'Lead Status Migration',
+        changedByRole: actor?.role || 'SYSTEM',
+        timestamp: now,
+        source: 'MIGRATION',
+        note: `Mapped legacy status "${String(rawStatus)}" to "${targetCfg.label}"`
+      })
+    );
+  }
+
+  return {
+    lead: {
+      ...lead,
+      status: targetCfg.id,
+      stageId: targetCfg.id,
+      stageName: targetCfg.label,
+      conversionStatus: targetConversionStatus,
+      legacyStatusBeforeMigration: needsStatusUpdate
+        ? lead.legacyStatusBeforeMigration || String(rawStatus || '')
+        : lead.legacyStatusBeforeMigration,
+      statusReviewRequired: false,
+      statusReviewReason: undefined,
+      statusHistory: existingHistory
+    },
+    changed: true,
+    action: 'MIGRATED'
+  };
+}
+
+/**
+ * Authoritative Pipeline Stages derived 1-to-1 from APPROVED_LEAD_STATUSES.
+ * Kanban columns and Lead Status values are permanently synchronised.
+ */
+export const DEFAULT_LEAD_STAGES: LeadStageConfig[] = APPROVED_LEAD_STATUSES.map((cfg) => ({
+  id: cfg.id,
+  name: cfg.label,
+  description: cfg.description,
+  order: cfg.order,
+  color: cfg.color,
+  probability: cfg.probability,
+  slaDurationHours: cfg.slaDurationHours || undefined,
+  isActive: cfg.isActive,
+  isOpen: cfg.isOpen,
+  isWon: cfg.isWon,
+  isLost: cfg.isLost,
+  autoTaskOnEnter: cfg.autoTaskOnEnter,
+  autoTaskHours: cfg.autoTaskHours,
+  defaultLeadStatus: cfg.id
+}));
 
 /**
  * 15 Customer-Facing Booking Progress Stages

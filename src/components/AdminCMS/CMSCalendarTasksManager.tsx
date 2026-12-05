@@ -26,9 +26,12 @@ import {
   getTaskProgressLabel,
   SalesTemplate
 } from './tasks/taskConstants';
+import type { DashboardNavigationFilter } from '../../services/dashboardMetricsService';
 
 interface CMSCalendarTasksManagerProps {
   currentUser: User | null;
+  initialFilterPreset?: DashboardNavigationFilter | null;
+  onConsumeFilterPreset?: () => void;
   onNavigateToBooking?: (bookingId: string) => void;
   onNavigateToLead?: (leadId: string) => void;
   onNavigateToQuote?: (quoteId: string) => void;
@@ -37,6 +40,8 @@ interface CMSCalendarTasksManagerProps {
 
 export const CMSCalendarTasksManager: React.FC<CMSCalendarTasksManagerProps> = ({
   currentUser,
+  initialFilterPreset,
+  onConsumeFilterPreset,
   onNavigateToBooking,
   onNavigateToLead,
   onNavigateToQuote,
@@ -85,6 +90,31 @@ export const CMSCalendarTasksManager: React.FC<CMSCalendarTasksManagerProps> = (
     });
     return () => unsub();
   }, []);
+
+  // Apply additive dashboard drilldown filter preset (e.g., Team Workload member tasks or Overdue tasks)
+  useEffect(() => {
+    if (!initialFilterPreset) return;
+    const { taskAssigneeName, taskAssigneeEmail, taskQuickFilter } = initialFilterPreset;
+    if (!taskAssigneeName && !taskAssigneeEmail && !taskQuickFilter) return;
+
+    setActiveTab('TEAM_TASKS');
+    if (taskQuickFilter === 'OVERDUE') {
+      setQuickFilter('OVERDUE');
+    } else if (taskQuickFilter === 'TODAY') {
+      setQuickFilter('DUE_TODAY');
+    } else {
+      setQuickFilter('ALL');
+    }
+
+    if (taskAssigneeName) {
+      setSearchTerm(taskAssigneeName);
+    } else if (taskAssigneeEmail) {
+      setSearchTerm(taskAssigneeEmail);
+    } else {
+      setSearchTerm('');
+    }
+    onConsumeFilterPreset?.();
+  }, [initialFilterPreset, onConsumeFilterPreset]);
 
   // Flash toast notice helper via global toast
   const showToast = (msg: string) => {
@@ -455,40 +485,50 @@ export const CMSCalendarTasksManager: React.FC<CMSCalendarTasksManagerProps> = (
     refreshData();
   };
 
+  const hasActiveFilters =
+    searchTerm.trim() !== '' ||
+    departmentFilter !== 'ALL' ||
+    importanceFilter !== 'ALL' ||
+    statusFilter !== 'ALL' ||
+    quickFilter !== 'ALL';
+
   return (
     <div className="space-y-6">
-      {/* Main Header */}
-      <div className="bg-white rounded-3xl border border-slate-200 p-5 sm:p-6 shadow-xs flex flex-col md:flex-row md:items-center justify-between gap-4">
+      {/* Page Header */}
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pb-1">
         <div>
-          <div className="flex items-center space-x-2 text-[#008f77] text-xs font-bold uppercase tracking-wider mb-1">
-            <CheckSquare className="w-4 h-4 text-[#00C6A6]" />
-            <span>Work Planner & Operations Dispatch</span>
-          </div>
-          <h2 className="text-xl sm:text-2xl font-extrabold text-slate-900">
-            Tasks & Follow-Ups
+          <h2 className="text-2xl font-bold tracking-tight text-slate-900">
+            Tasks &amp; Follow-Ups
           </h2>
-          <p className="text-xs text-slate-500 mt-1 max-w-2xl">
-            Manage your work, follow up with leads, coordinate booking activities, and keep every trip moving forward.
+          <p className="text-sm text-slate-500 mt-1">
+            Manage assigned tasks, track pending actions and stay on top of important follow-ups.
           </p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2.5 self-start md:self-auto">
+        <div className="flex items-center gap-2.5 shrink-0 self-start sm:self-auto">
           <button
+            type="button"
             onClick={() => setShowTemplatesBar(prev => !prev)}
-            className="px-3.5 py-2.5 text-xs font-bold text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-xl transition-colors cursor-pointer flex items-center space-x-1.5"
+            className={`px-3.5 py-2 text-xs font-semibold rounded-xl border transition-colors cursor-pointer inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 ${
+              showTemplatesBar
+                ? 'bg-slate-100 border-slate-300 text-slate-800 hover:bg-slate-200/70'
+                : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50 hover:border-slate-300'
+            }`}
           >
-            <Sparkles className="w-4 h-4 text-[#00C6A6]" />
+            <Sparkles className="w-3.5 h-3.5 text-[#00C6A6]" />
             <span>{showTemplatesBar ? 'Hide Templates' : 'Templates'}</span>
           </button>
 
           <button
+            type="button"
             onClick={() => {
               setTaskToEdit(null);
               setInitialTaskDate(todayStr);
               setShowTaskModal(true);
             }}
-            className="px-5 py-2.5 text-xs font-bold text-white bg-[#00C6A6] hover:bg-[#00a88d] rounded-xl shadow-xs transition-all cursor-pointer flex items-center"
+            className="px-4 py-2 text-xs font-semibold text-white bg-[#00C6A6] hover:bg-[#00a88d] rounded-xl shadow-2xs transition-colors cursor-pointer inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
           >
+            <Plus className="w-4 h-4" />
             <span>Add Task</span>
           </button>
         </div>
@@ -499,109 +539,121 @@ export const CMSCalendarTasksManager: React.FC<CMSCalendarTasksManagerProps> = (
         <TaskTemplatesBar onSelectTemplate={handleSelectTemplate} />
       )}
 
-      {/* Summary Metric Cards */}
+      {/* Compact Summary Strip (existing metrics only) */}
       <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
-        <div 
+        <button
+          type="button"
           onClick={() => {
             setActiveTab('MY_TASKS');
             setQuickFilter('ALL');
           }}
-          className={`p-4 rounded-2xl border transition-all cursor-pointer ${
+          className={`text-left px-4 py-3.5 rounded-xl border transition-all cursor-pointer ${
             activeTab === 'MY_TASKS' && quickFilter === 'ALL'
-              ? 'bg-[#008972]/10 border-[#008972]'
-              : 'bg-white border-slate-200 hover:border-slate-300 shadow-2xs'
+              ? 'bg-[#00C6A6]/[0.05] border-[#00C6A6] ring-1 ring-[#00C6A6]/25'
+              : 'bg-white border-slate-200/90 hover:border-slate-300'
           }`}
         >
-          <div className="text-[11px] font-bold text-slate-500 uppercase tracking-wider">My Tasks</div>
-          <div className="text-2xl font-black text-slate-900 mt-1">{metrics.myTasksCount}</div>
-          <div className="text-[10px] text-slate-400 mt-0.5">Assigned to you</div>
-        </div>
+          <div className="text-xs font-medium text-slate-500">My Tasks</div>
+          <div className="text-2xl font-bold text-slate-900 tabular-nums mt-1">{metrics.myTasksCount}</div>
+          <div className="text-[11px] text-slate-400 mt-0.5">Assigned to you</div>
+        </button>
 
-        <div 
+        <button
+          type="button"
           onClick={() => {
             setActiveTab('TEAM_TASKS');
             setQuickFilter('DUE_TODAY');
           }}
-          className={`p-4 rounded-2xl border transition-all cursor-pointer ${
+          className={`text-left px-4 py-3.5 rounded-xl border transition-all cursor-pointer ${
             quickFilter === 'DUE_TODAY'
-              ? 'bg-blue-50 border-blue-400'
-              : 'bg-white border-slate-200 hover:border-slate-300 shadow-2xs'
+              ? 'bg-[#00C6A6]/[0.05] border-[#00C6A6] ring-1 ring-[#00C6A6]/25'
+              : 'bg-white border-slate-200/90 hover:border-slate-300'
           }`}
         >
-          <div className="text-[11px] font-bold text-blue-600 uppercase tracking-wider">Due Today</div>
-          <div className="text-2xl font-black text-slate-900 mt-1">{metrics.dueTodayCount}</div>
-          <div className="text-[10px] text-slate-400 mt-0.5">Scheduled today</div>
-        </div>
+          <div className="text-xs font-medium text-slate-500">Due Today</div>
+          <div className="text-2xl font-bold text-slate-900 tabular-nums mt-1">{metrics.dueTodayCount}</div>
+          <div className="text-[11px] text-slate-400 mt-0.5">Scheduled today</div>
+        </button>
 
-        <div 
+        <button
+          type="button"
           onClick={() => {
             setActiveTab('TEAM_TASKS');
             setQuickFilter('THIS_WEEK');
           }}
-          className={`p-4 rounded-2xl border transition-all cursor-pointer ${
+          className={`text-left px-4 py-3.5 rounded-xl border transition-all cursor-pointer ${
             quickFilter === 'THIS_WEEK'
-              ? 'bg-indigo-50 border-indigo-400'
-              : 'bg-white border-slate-200 hover:border-slate-300 shadow-2xs'
+              ? 'bg-[#00C6A6]/[0.05] border-[#00C6A6] ring-1 ring-[#00C6A6]/25'
+              : 'bg-white border-slate-200/90 hover:border-slate-300'
           }`}
         >
-          <div className="text-[11px] font-bold text-indigo-600 uppercase tracking-wider">Due This Week</div>
-          <div className="text-2xl font-black text-slate-900 mt-1">{metrics.dueThisWeekCount}</div>
-          <div className="text-[10px] text-slate-400 mt-0.5">Next 7 days</div>
-        </div>
+          <div className="text-xs font-medium text-slate-500">Due This Week</div>
+          <div className="text-2xl font-bold text-slate-900 tabular-nums mt-1">{metrics.dueThisWeekCount}</div>
+          <div className="text-[11px] text-slate-400 mt-0.5">Next 7 days</div>
+        </button>
 
-        {/* OVERDUE / NEEDS ATTENTION CARD */}
-        <div 
+        <button
+          type="button"
           onClick={() => {
             setActiveTab('TEAM_TASKS');
             setQuickFilter('OVERDUE');
           }}
-          className={`p-4 rounded-2xl border transition-all cursor-pointer ${
-            metrics.overdueCount > 0 
-              ? 'bg-rose-50 border-rose-300 hover:border-rose-400 ring-1 ring-rose-300/40' 
-              : 'bg-white border-slate-200 hover:border-slate-300'
+          className={`text-left px-4 py-3.5 rounded-xl border transition-all cursor-pointer ${
+            quickFilter === 'OVERDUE'
+              ? 'bg-rose-50/70 border-rose-400 ring-1 ring-rose-300/40'
+              : metrics.overdueCount > 0
+                ? 'bg-white border-rose-200 hover:border-rose-300'
+                : 'bg-white border-slate-200/90 hover:border-slate-300'
           }`}
         >
-          <div className="text-[11px] font-bold text-rose-600 uppercase tracking-wider flex items-center space-x-1">
-            <AlertTriangle className="w-3.5 h-3.5 text-rose-600" />
+          <div className={`text-xs font-medium flex items-center gap-1 ${metrics.overdueCount > 0 ? 'text-rose-600' : 'text-slate-500'}`}>
+            {metrics.overdueCount > 0 && <AlertTriangle className="w-3.5 h-3.5 shrink-0" />}
             <span>Overdue</span>
           </div>
-          <div className="text-2xl font-black text-rose-700 mt-1">{metrics.overdueCount}</div>
-          <div className="text-[10px] text-rose-600/80 mt-0.5">Needs attention</div>
-        </div>
+          <div className={`text-2xl font-bold tabular-nums mt-1 ${metrics.overdueCount > 0 ? 'text-rose-600' : 'text-slate-900'}`}>
+            {metrics.overdueCount}
+          </div>
+          <div className={`text-[11px] mt-0.5 ${metrics.overdueCount > 0 ? 'text-rose-500' : 'text-slate-400'}`}>
+            Needs attention
+          </div>
+        </button>
 
-        <div 
+        <button
+          type="button"
           onClick={() => {
             setActiveTab('TEAM_TASKS');
             setQuickFilter('COMPLETED');
           }}
-          className={`p-4 rounded-2xl border transition-all cursor-pointer ${
+          className={`text-left px-4 py-3.5 rounded-xl border transition-all cursor-pointer ${
             quickFilter === 'COMPLETED'
-              ? 'bg-emerald-50 border-emerald-400'
-              : 'bg-white border-slate-200 hover:border-slate-300 shadow-2xs'
+              ? 'bg-[#00C6A6]/[0.05] border-[#00C6A6] ring-1 ring-[#00C6A6]/25'
+              : 'bg-white border-slate-200/90 hover:border-slate-300'
           }`}
         >
-          <div className="text-[11px] font-bold text-emerald-600 uppercase tracking-wider">Completed</div>
-          <div className="text-2xl font-black text-slate-900 mt-1">{metrics.completedCount}</div>
-          <div className="text-[10px] text-slate-400 mt-0.5">Finished tasks</div>
-        </div>
+          <div className="text-xs font-medium text-slate-500">Completed</div>
+          <div className="text-2xl font-bold text-slate-900 tabular-nums mt-1">{metrics.completedCount}</div>
+          <div className="text-[11px] text-slate-400 mt-0.5">Finished tasks</div>
+        </button>
 
-        <div 
+        <button
+          type="button"
           onClick={() => {
             setActiveTab('TEAM_TASKS');
             setDepartmentFilter('ALL');
             setQuickFilter('ALL');
           }}
-          className="p-4 rounded-2xl border border-slate-200 bg-white hover:border-slate-300 shadow-2xs transition-all cursor-pointer"
+          className="text-left px-4 py-3.5 rounded-xl border border-slate-200/90 bg-white hover:border-slate-300 transition-all cursor-pointer"
         >
-          <div className="text-[11px] font-bold text-slate-500 uppercase tracking-wider">Unassigned</div>
-          <div className="text-2xl font-black text-slate-900 mt-1">{metrics.unassignedCount}</div>
-          <div className="text-[10px] text-slate-400 mt-0.5">Needs allocation</div>
-        </div>
+          <div className="text-xs font-medium text-slate-500">Unassigned</div>
+          <div className="text-2xl font-bold text-slate-900 tabular-nums mt-1">{metrics.unassignedCount}</div>
+          <div className="text-[11px] text-slate-400 mt-0.5">Needs allocation</div>
+        </button>
       </div>
 
-      {/* Main Navigation Tabs */}
-      <div className="bg-white rounded-3xl border border-slate-200 p-2 shadow-xs">
-        <div className="flex flex-wrap items-center gap-1 border-b border-slate-100 pb-2 mb-4 px-2">
+      {/* Main Workspace Surface */}
+      <div className="bg-white rounded-2xl border border-slate-200/90 overflow-hidden">
+        {/* Clean Navigation Tab Bar */}
+        <div className="flex items-center gap-1 border-b border-slate-200 px-3 sm:px-5 overflow-x-auto">
           {[
             { id: 'MY_TASKS', label: 'My Tasks', icon: UserIcon },
             { id: 'TEAM_TASKS', label: 'Team Tasks', icon: Users },
@@ -615,14 +667,15 @@ export const CMSCalendarTasksManager: React.FC<CMSCalendarTasksManagerProps> = (
             return (
               <button
                 key={tab.id}
+                type="button"
                 onClick={() => setActiveTab(tab.id as any)}
-                className={`px-4 py-2 rounded-xl text-xs font-extrabold flex items-center space-x-2 transition-all cursor-pointer ${
+                className={`px-3.5 py-3.5 text-xs font-semibold flex items-center gap-2 border-b-2 -mb-px transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
                   isActive
-                    ? 'bg-slate-900 text-white shadow-xs'
-                    : 'text-slate-600 hover:text-slate-900 hover:bg-slate-100'
+                    ? 'border-[#00C6A6] text-slate-900'
+                    : 'border-transparent text-slate-500 hover:text-slate-800 hover:border-slate-200'
                 }`}
               >
-                <Icon className={`w-3.5 h-3.5 ${isActive ? 'text-[#00E5C0]' : 'text-slate-400'}`} />
+                <Icon className={`w-3.5 h-3.5 ${isActive ? 'text-[#00C6A6]' : 'text-slate-400'}`} />
                 <span>{tab.label}</span>
               </button>
             );
@@ -631,9 +684,9 @@ export const CMSCalendarTasksManager: React.FC<CMSCalendarTasksManagerProps> = (
 
         {/* SUB-VIEW 1 & 2: MY TASKS & TEAM TASKS LIST */}
         {(activeTab === 'MY_TASKS' || activeTab === 'TEAM_TASKS') && (
-          <div className="space-y-4 px-2 pb-2">
-            {/* Quick Filter Badges */}
-            <div className="flex flex-wrap items-center gap-1.5 pb-3 border-b border-slate-100">
+          <div>
+            {/* Quick Filters Bar */}
+            <div className="px-4 sm:px-6 py-3 border-b border-slate-100 flex flex-wrap items-center gap-1.5">
               {[
                 { id: 'ALL', label: 'All Tasks' },
                 { id: 'DUE_TODAY', label: 'Due Today' },
@@ -643,94 +696,138 @@ export const CMSCalendarTasksManager: React.FC<CMSCalendarTasksManagerProps> = (
                 { id: 'WAITING', label: 'Waiting for Reply' },
                 { id: 'COMPLETED', label: 'Completed' },
                 { id: 'ARCHIVED', label: 'Archived' }
-              ].map(f => (
-                <button
-                  key={f.id}
-                  onClick={() => setQuickFilter(f.id as any)}
-                  className={`px-3 py-1.5 rounded-xl text-xs font-bold transition-all cursor-pointer ${
-                    quickFilter === f.id
-                      ? f.id === 'OVERDUE'
-                        ? 'bg-rose-600 text-white shadow-xs'
-                        : 'bg-[#008972] text-white shadow-xs'
-                      : f.id === 'OVERDUE'
-                      ? 'bg-rose-50 text-rose-700 hover:bg-rose-100 border border-rose-200'
-                      : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
-                  }`}
-                >
-                  {f.label}
-                </button>
-              ))}
+              ].map(f => {
+                const isSelected = quickFilter === f.id;
+                const isOverdueFilter = f.id === 'OVERDUE';
+                return (
+                  <button
+                    key={f.id}
+                    type="button"
+                    onClick={() => setQuickFilter(f.id as any)}
+                    className={`px-3 py-1.5 rounded-lg text-xs transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+                      isSelected
+                        ? isOverdueFilter
+                          ? 'bg-rose-50 text-rose-700 font-semibold border border-rose-200'
+                          : 'bg-[#00C6A6]/12 text-[#007a66] font-semibold border border-[#00C6A6]/35'
+                        : isOverdueFilter
+                          ? 'text-rose-600/90 hover:bg-rose-50/70 font-medium border border-transparent'
+                          : 'text-slate-600 hover:text-slate-900 hover:bg-slate-100/80 font-medium border border-transparent'
+                    }`}
+                  >
+                    {f.label}
+                  </button>
+                );
+              })}
             </div>
 
-            {/* Search & Filters Row */}
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
-              <div className="relative">
-                <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-3" />
+            {/* Search & Filters Toolbar */}
+            <div className="px-4 sm:px-6 py-3.5 border-b border-slate-100 bg-slate-50/40 flex flex-col lg:flex-row lg:items-center gap-2.5">
+              <div className="relative flex-1 min-w-0">
+                <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
                 <input
                   type="text"
                   value={searchTerm}
                   onChange={(e) => setSearchTerm(e.target.value)}
                   placeholder="Search by title, client, or reference..."
-                  className="w-full pl-8 pr-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs text-slate-900 focus:bg-white focus:outline-hidden"
+                  className="w-full pl-9 pr-3 py-2 bg-white border border-slate-200 rounded-xl text-xs text-slate-900 placeholder:text-slate-400 focus:border-[#00C6A6] focus:ring-2 focus:ring-[#00C6A6]/15 focus:outline-hidden transition-colors"
                 />
               </div>
 
-              {activeTab === 'TEAM_TASKS' && (
-                <div>
+              <div className="flex flex-wrap items-center gap-2">
+                {activeTab === 'TEAM_TASKS' && (
                   <select
                     value={departmentFilter}
                     onChange={(e) => setDepartmentFilter(e.target.value)}
-                    className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs text-slate-900 focus:outline-hidden"
+                    className={`px-3 py-2 bg-white border rounded-xl text-xs focus:border-[#00C6A6] focus:outline-hidden cursor-pointer ${
+                      departmentFilter !== 'ALL'
+                        ? 'border-[#00C6A6] text-slate-900 font-medium'
+                        : 'border-slate-200 text-slate-700'
+                    }`}
                   >
                     <option value="ALL">All Departments</option>
                     <option value="SALES">Sales Funnel</option>
-                    <option value="OPERATIONS">Operations & Hotels</option>
-                    <option value="GROUND_OPS">Ground Ops & Chauffeurs</option>
-                    <option value="FINANCE">Finance & Invoicing</option>
+                    <option value="OPERATIONS">Operations &amp; Hotels</option>
+                    <option value="GROUND_OPS">Ground Ops &amp; Chauffeurs</option>
+                    <option value="FINANCE">Finance &amp; Invoicing</option>
                   </select>
-                </div>
-              )}
+                )}
 
-              <div>
                 <select
                   value={importanceFilter}
                   onChange={(e) => setImportanceFilter(e.target.value)}
-                  className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs text-slate-900 focus:outline-hidden"
+                  className={`px-3 py-2 bg-white border rounded-xl text-xs focus:border-[#00C6A6] focus:outline-hidden cursor-pointer ${
+                    importanceFilter !== 'ALL'
+                      ? 'border-[#00C6A6] text-slate-900 font-medium'
+                      : 'border-slate-200 text-slate-700'
+                  }`}
                 >
-                  <option value="ALL">All Importance</option>
+                  <option value="ALL">All Priority</option>
                   <option value="URGENT">Urgent</option>
                   <option value="IMPORTANT">Important</option>
                   <option value="NORMAL">Normal</option>
                   <option value="LOW">Low</option>
                 </select>
-              </div>
 
-              <div>
                 <select
                   value={statusFilter}
                   onChange={(e) => setStatusFilter(e.target.value)}
-                  className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs text-slate-900 focus:outline-hidden"
+                  className={`px-3 py-2 bg-white border rounded-xl text-xs focus:border-[#00C6A6] focus:outline-hidden cursor-pointer ${
+                    statusFilter !== 'ALL'
+                      ? 'border-[#00C6A6] text-slate-900 font-medium'
+                      : 'border-slate-200 text-slate-700'
+                  }`}
                 >
-                  <option value="ALL">All Progress</option>
+                  <option value="ALL">All Statuses</option>
                   <option value="TO_DO">To Do</option>
                   <option value="IN_PROGRESS">In Progress</option>
                   <option value="WAITING_FOR_REPLY">Waiting for Reply</option>
                   <option value="COMPLETED">Completed</option>
                   <option value="SNOOZED">Snoozed</option>
                 </select>
+
+                {hasActiveFilters && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSearchTerm('');
+                      setDepartmentFilter('ALL');
+                      setImportanceFilter('ALL');
+                      setStatusFilter('ALL');
+                      setQuickFilter('ALL');
+                    }}
+                    className="px-2.5 py-2 text-xs font-medium text-slate-500 hover:text-slate-900 transition-colors cursor-pointer whitespace-nowrap"
+                  >
+                    Reset
+                  </button>
+                )}
               </div>
             </div>
 
+            {/* Desktop Column Header */}
+            {filteredTasks.length > 0 && (
+              <div className="hidden lg:grid lg:grid-cols-[minmax(0,2.3fr)_minmax(0,1.25fr)_minmax(0,1.15fr)_minmax(0,0.75fr)_minmax(0,1.05fr)_minmax(0,0.95fr)_auto] lg:items-center lg:gap-4 px-6 py-2.5 bg-slate-50/70 border-b border-slate-200/70 text-[11px] font-semibold text-slate-500 uppercase tracking-wider">
+                <div>Task</div>
+                <div>Related Record</div>
+                <div>Assigned To</div>
+                <div>Priority</div>
+                <div>Due Date</div>
+                <div>Status</div>
+                <div className="text-right pr-1">Actions</div>
+              </div>
+            )}
+
             {/* Task Rows List */}
-            <div className="space-y-2.5 pt-2">
+            <div className="divide-y divide-slate-100">
               {filteredTasks.length === 0 ? (
-                <div className="py-16 text-center text-slate-400 space-y-2 bg-slate-50/50 rounded-2xl border border-slate-100">
-                  <Inbox className="w-10 h-10 mx-auto text-slate-300" />
-                  <p className="text-sm font-semibold text-slate-600">No tasks found</p>
-                  <p className="text-xs text-slate-400">
-                    {activeTab === 'MY_TASKS' 
-                      ? 'You are all caught up! Click "Add Task" to schedule a new follow-up.'
-                      : 'Try adjusting your search or quick filters to see other tasks.'}
+                <div className="py-16 px-4 text-center space-y-2">
+                  <div className="w-11 h-11 rounded-2xl bg-slate-100 text-slate-400 flex items-center justify-center mx-auto">
+                    <Inbox className="w-5 h-5" />
+                  </div>
+                  <p className="text-sm font-semibold text-slate-800">No tasks found</p>
+                  <p className="text-xs text-slate-500 max-w-sm mx-auto">
+                    {activeTab === 'MY_TASKS'
+                      ? 'You are all caught up. Click "Add Task" to schedule a new follow-up.'
+                      : 'Try adjusting your search or filters to see other tasks.'}
                   </p>
                 </div>
               ) : (
@@ -755,7 +852,7 @@ export const CMSCalendarTasksManager: React.FC<CMSCalendarTasksManagerProps> = (
 
         {/* SUB-VIEW 3: INTERACTIVE CALENDAR */}
         {activeTab === 'CALENDAR' && (
-          <div className="p-2">
+          <div className="p-4 sm:p-5">
             <TaskCalendarView
               tasks={tasks}
               onSelectTask={(t) => {
@@ -777,7 +874,7 @@ export const CMSCalendarTasksManager: React.FC<CMSCalendarTasksManagerProps> = (
 
         {/* SUB-VIEW 4: KANBAN BOARD */}
         {activeTab === 'KANBAN' && (
-          <div className="p-2">
+          <div className="p-4 sm:p-5">
             <TaskKanbanView
               tasks={tasks}
               onSelectTask={(t) => {
@@ -790,24 +887,26 @@ export const CMSCalendarTasksManager: React.FC<CMSCalendarTasksManagerProps> = (
           </div>
         )}
 
-        {/* SUB-VIEW 5: AUTOMATIC FOLLOW-UPS (REPLACING SLA RULES) */}
+        {/* SUB-VIEW 5: AUTOMATIC FOLLOW-UPS */}
         {activeTab === 'AUTOMATIC_RULES' && (
-          <div className="p-4 space-y-4">
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-3 border-b border-slate-100">
+          <div className="p-5 sm:p-6 space-y-5">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-4 border-b border-slate-100">
               <div>
-                <h3 className="text-base font-extrabold text-slate-900">Automatic Follow-Up Processes</h3>
+                <h3 className="text-base font-semibold text-slate-900">Automatic Follow-Up Processes</h3>
                 <p className="text-xs text-slate-500 mt-0.5">
-                  Pre-configured follow-up actions triggered automatically when bookings, inquiries, or quotes occur.
+                  Pre-configured follow-up actions triggered automatically when bookings, enquiries, or quotes occur.
                 </p>
               </div>
 
               <button
+                type="button"
                 onClick={() => {
                   setRuleToEdit(null);
                   setShowAutoRuleModal(true);
                 }}
-                className="px-4 py-2 text-xs font-bold text-white bg-slate-900 hover:bg-slate-800 rounded-xl transition-colors cursor-pointer flex items-center self-start sm:self-auto"
+                className="px-4 py-2 text-xs font-semibold text-white bg-[#00C6A6] hover:bg-[#00a88d] rounded-xl transition-colors cursor-pointer inline-flex items-center gap-1.5 self-start sm:self-auto whitespace-nowrap shrink-0"
               >
+                <Plus className="w-3.5 h-3.5" />
                 <span>New Automatic Process</span>
               </button>
             </div>
@@ -816,55 +915,55 @@ export const CMSCalendarTasksManager: React.FC<CMSCalendarTasksManagerProps> = (
               {rules.map(rule => (
                 <div
                   key={rule.id}
-                  className={`p-5 rounded-2xl border transition-all space-y-3 ${
+                  className={`p-5 rounded-xl border transition-all space-y-3.5 ${
                     rule.isEnabled
-                      ? 'bg-white border-slate-200 hover:border-slate-300 shadow-2xs'
-                      : 'bg-slate-50 border-slate-200 opacity-60'
+                      ? 'bg-white border-slate-200/90 hover:border-slate-300'
+                      : 'bg-slate-50/70 border-slate-200/70 opacity-75'
                   }`}
                 >
-                  <div className="flex items-center justify-between">
-                    <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-slate-100 text-slate-700">
-                      When: {(rule.triggerEvent || 'TRIGGER').replace(/_/g, ' ')}
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[11px] font-medium text-slate-500 capitalize">
+                      When: {(rule.triggerEvent || 'TRIGGER').replace(/_/g, ' ').toLowerCase()}
                     </span>
 
-                    {/* Enable / Disable toggle */}
                     <button
                       type="button"
                       onClick={() => handleToggleRule(rule)}
-                      className={`px-2 py-0.5 rounded-full text-[10px] font-bold cursor-pointer transition-colors ${
-                        rule.isEnabled 
-                          ? 'bg-emerald-100 text-emerald-800' 
-                          : 'bg-slate-200 text-slate-600'
+                      className={`inline-flex items-center gap-1.5 text-xs font-medium cursor-pointer transition-colors px-2 py-0.5 rounded-md ${
+                        rule.isEnabled
+                          ? 'text-emerald-700 bg-emerald-50 hover:bg-emerald-100'
+                          : 'text-slate-500 bg-slate-200/70 hover:bg-slate-200'
                       }`}
                     >
-                      {rule.isEnabled ? 'Active' : 'Paused'}
+                      <span className={`w-1.5 h-1.5 rounded-full ${rule.isEnabled ? 'bg-emerald-500' : 'bg-slate-400'}`} />
+                      <span>{rule.isEnabled ? 'Active' : 'Paused'}</span>
                     </button>
                   </div>
 
                   <div>
-                    <h4 className="text-sm font-extrabold text-slate-900">{rule.ruleName}</h4>
-                    <p className="text-xs text-slate-500 font-mono mt-1 bg-slate-50 p-2 rounded-lg border border-slate-100">
+                    <h4 className="text-sm font-semibold text-slate-900">{rule.ruleName}</h4>
+                    <p className="text-xs text-slate-600 font-mono mt-1.5 bg-slate-50 px-3 py-2 rounded-lg border border-slate-100">
                       {rule.titleTemplate}
                     </p>
                   </div>
 
-                  <div className="flex items-center justify-between text-xs text-slate-500 pt-2 border-t border-slate-100">
-                    <div>
-                      <span>Complete within: <strong>{rule.slaHours} hours</strong></span>
-                    </div>
-                    <div>
-                      <span>Assigned to: <strong>{rule.defaultAssignee.name}</strong></span>
-                    </div>
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500 pt-2.5 border-t border-slate-100">
+                    <span className="tabular-nums">
+                      Complete within <strong className="font-semibold text-slate-800">{rule.slaHours} hours</strong>
+                    </span>
+                    <span>
+                      Assigned to <strong className="font-semibold text-slate-800">{rule.defaultAssignee.name}</strong>
+                    </span>
                   </div>
 
-                  <div className="flex items-center justify-end space-x-2 pt-1">
+                  <div className="flex items-center justify-end pt-1">
                     <button
                       type="button"
                       onClick={() => {
                         setRuleToEdit(rule);
                         setShowAutoRuleModal(true);
                       }}
-                      className="px-3 py-1 text-xs font-bold text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors cursor-pointer"
+                      className="px-3 py-1.5 text-xs font-medium text-slate-700 bg-white hover:bg-slate-50 border border-slate-200 rounded-lg transition-colors cursor-pointer"
                     >
                       Edit Process
                     </button>
@@ -877,54 +976,58 @@ export const CMSCalendarTasksManager: React.FC<CMSCalendarTasksManagerProps> = (
 
         {/* SUB-VIEW 6: ACTIVITY HISTORY */}
         {activeTab === 'HISTORY' && (
-          <div className="p-4 space-y-4">
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-3 border-b border-slate-100">
+          <div className="p-5 sm:p-6 space-y-4">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-4 border-b border-slate-100">
               <div>
-                <h3 className="text-base font-extrabold text-slate-900">Task & Follow-Up Activity History</h3>
+                <h3 className="text-base font-semibold text-slate-900">Task &amp; Follow-Up Activity History</h3>
                 <p className="text-xs text-slate-500 mt-0.5">
                   Complete audit trail of task creations, assignments, scheduled deadlines, and completions.
                 </p>
               </div>
 
               <button
+                type="button"
                 onClick={refreshData}
-                className="px-3 py-1.5 text-xs font-bold text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-xl transition-colors cursor-pointer flex items-center space-x-1.5 self-start sm:self-auto"
+                className="px-3.5 py-2 text-xs font-medium text-slate-700 bg-white hover:bg-slate-50 border border-slate-200 rounded-xl transition-colors cursor-pointer inline-flex items-center gap-1.5 self-start sm:self-auto whitespace-nowrap shrink-0"
               >
-                <RefreshCw className="w-3.5 h-3.5" />
+                <RefreshCw className="w-3.5 h-3.5 text-slate-500" />
                 <span>Refresh Trail</span>
               </button>
             </div>
 
             <div className="divide-y divide-slate-100">
               {auditLogs.length === 0 ? (
-                <div className="py-16 text-center text-slate-400 space-y-2">
-                  <History className="w-10 h-10 mx-auto text-slate-300" />
-                  <p className="text-sm font-semibold text-slate-600">No activity logged yet</p>
-                  <p className="text-xs text-slate-400">Events are logged automatically when tasks are created or updated.</p>
+                <div className="py-16 text-center space-y-2">
+                  <div className="w-11 h-11 rounded-2xl bg-slate-100 text-slate-400 flex items-center justify-center mx-auto">
+                    <History className="w-5 h-5" />
+                  </div>
+                  <p className="text-sm font-semibold text-slate-800">No activity logged yet</p>
+                  <p className="text-xs text-slate-500">Events are logged automatically when tasks are created or updated.</p>
                 </div>
               ) : (
                 auditLogs.map(log => (
                   <div key={log.id} className="py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
-                    <div className="space-y-1">
-                      <div className="flex items-center space-x-2">
-                        <span className="font-extrabold text-slate-900">{log.automationRuleName || log.action || 'Task Event'}</span>
-                        <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-slate-100 text-slate-600">
-                          {log.triggerEvent}
+                    <div className="space-y-1 min-w-0">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="font-semibold text-slate-900">{log.automationRuleName || log.action || 'Task Event'}</span>
+                        <span className="text-[11px] text-slate-500">
+                          · {(log.triggerEvent || '').replace(/_/g, ' ').toLowerCase()}
                         </span>
-                        <span className={`text-[10px] font-bold px-2 py-0.5 rounded ${
-                          log.calendarSyncStatus === 'SUCCESS' ? 'bg-emerald-100 text-emerald-800' : 'bg-slate-100 text-slate-600'
+                        <span className={`inline-flex items-center gap-1 text-[11px] font-medium ${
+                          log.calendarSyncStatus === 'SUCCESS' ? 'text-emerald-700' : 'text-slate-500'
                         }`}>
-                          Calendar: {log.calendarSyncStatus || 'Synced'}
+                          <span className={`w-1.5 h-1.5 rounded-full ${log.calendarSyncStatus === 'SUCCESS' ? 'bg-emerald-500' : 'bg-slate-300'}`} />
+                          <span>Calendar: {log.calendarSyncStatus || 'Synced'}</span>
                         </span>
                       </div>
-                      <div className="flex flex-wrap items-center gap-x-3 text-[11px] text-slate-500">
-                        <span>Task: <strong>{log.taskId}</strong></span>
-                        <span>Assigned to: <strong>{log.assignedUser}</strong></span>
-                        <span>Complete By: <strong>{new Date(log.slaDeadline).toLocaleString()}</strong></span>
+                      <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] text-slate-500">
+                        <span>Task: <strong className="font-medium text-slate-700">{log.taskId}</strong></span>
+                        <span>Assigned to: <strong className="font-medium text-slate-700">{log.assignedUser}</strong></span>
+                        <span className="tabular-nums">Complete By: <strong className="font-medium text-slate-700">{new Date(log.slaDeadline).toLocaleString()}</strong></span>
                       </div>
                     </div>
 
-                    <div className="text-[11px] text-slate-400 shrink-0 sm:text-right">
+                    <div className="text-[11px] text-slate-400 tabular-nums shrink-0 sm:text-right">
                       {new Date(log.createdAt).toLocaleString()}
                     </div>
                   </div>

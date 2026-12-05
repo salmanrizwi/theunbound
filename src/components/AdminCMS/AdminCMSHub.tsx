@@ -14,6 +14,7 @@ import { AdminHeader } from './layout/AdminHeader';
 import { GlobalRemindersBar } from '../GlobalRemindersBar';
 import { resolveAndValidateQuoteForBuilder } from '../../services/quotationRouting';
 import { countActiveB2BAgents } from '../../services/accountManagerService';
+import type { DashboardNavigationFilter } from '../../services/dashboardMetricsService';
 
 const LazyAdminQuoteDrawerMount: React.FC = () => {
   const { isQuoteDrawerOpen } = useQuotation();
@@ -482,6 +483,7 @@ export const AdminCMSHub: React.FC<AdminCMSHubProps> = ({
 
   // Active B2B Agents count calculated from live Firestore-synced user records (Buyers excluded)
   const [dbTick, setDbTick] = useState(0);
+  const [dashboardFilterPreset, setDashboardFilterPreset] = useState<DashboardNavigationFilter | null>(null);
   const lastFocusRefreshRef = useRef<number>(0);
 
   const { counts, pendingLeads, pendingBookings, pendingUsers, pendingTasks } = useMemo(() => {
@@ -1336,7 +1338,10 @@ export const AdminCMSHub: React.FC<AdminCMSHubProps> = ({
           {/* SECTION 1: OVERVIEW -> COMMAND DASHBOARD */}
           {(currentModuleConfig.id === 'DASHBOARD') && (
             <CMSDashboardHome 
-              onNavigate={handleNavigate}
+              onNavigate={(section, subTab, recordId, filterPreset) => {
+                setDashboardFilterPreset(filterPreset || null);
+                handleNavigate(section, subTab, recordId);
+              }}
               currentUser={currentUser}
             />
           )}
@@ -1442,8 +1447,13 @@ export const AdminCMSHub: React.FC<AdminCMSHubProps> = ({
             <BookingsManager 
               initialBookingId={initialRecordIds.bookingId}
               initialSubTab={activeSubTab}
+              initialFilterPreset={dashboardFilterPreset}
+              onConsumeFilterPreset={() => setDashboardFilterPreset(null)}
               onSubTabChange={setActiveSubTab}
               onOpenActionCenter={handleOpenActionCenter}
+              onClearInitialBookingId={() =>
+                setInitialRecordIds(prev => ({ ...prev, bookingId: undefined }))
+              }
             />
           )}
 
@@ -1453,6 +1463,8 @@ export const AdminCMSHub: React.FC<AdminCMSHubProps> = ({
               {(!activeSubTab || activeSubTab === 'LEADS') && (
                 <LeadManager 
                   initialLeadId={initialRecordIds.leadId}
+                  initialFilterPreset={dashboardFilterPreset}
+                  onConsumeFilterPreset={() => setDashboardFilterPreset(null)}
                   onOpenActionCenter={handleOpenActionCenter}
                   onOpenBooking={(bId) => {
                     handleNavigate('BOOKING_MANAGEMENT', 'OPERATIONS', bId);
@@ -1464,8 +1476,9 @@ export const AdminCMSHub: React.FC<AdminCMSHubProps> = ({
                     handleNavigate('LEAD_MANAGEMENT', 'QUOTES', qId);
                   }}
                   onCreateQuoteForLead={(lead) => {
-                    setLeadForNewQuote(lead);
-                    handleOpenQuoteInBuilder('new', { leadId: lead.id, mode: 'edit' });
+                    const freshLead = AppDatabase.getInstance().getLeadById(lead.id) || lead;
+                    setLeadForNewQuote(freshLead);
+                    handleOpenQuoteInBuilder('new', { leadId: freshLead.id, mode: 'edit' });
                   }}
                 />
               )}
@@ -1476,7 +1489,13 @@ export const AdminCMSHub: React.FC<AdminCMSHubProps> = ({
                     onLoadQuote?.(q);
                     handleOpenQuoteInBuilder(q.id, { version: q.version, mode: q.isLocked ? 'inspect' : 'edit', leadId: q.leadId });
                   }}
-                  onNavigateToLeads={() => setActiveSubTab('LEADS')}
+                  onNavigateToLeads={(leadId) => {
+                    if (leadId) {
+                      handleNavigate('LEAD_MANAGEMENT', 'LEADS', leadId);
+                    } else {
+                      setActiveSubTab('LEADS');
+                    }
+                  }}
                   onNavigateToBuilder={(qId, options) => {
                     if (!qId || qId === 'new') {
                       handleOpenQuoteInBuilder('new');
@@ -1490,9 +1509,30 @@ export const AdminCMSHub: React.FC<AdminCMSHubProps> = ({
               {activeSubTab === 'BUILDER' && (
                 <div className="space-y-4">
                   <div className="flex flex-wrap items-center justify-between gap-3 bg-white px-5 py-3 rounded-2xl border border-slate-200 shadow-2xs">
-                    <div className="flex items-center gap-2 text-xs">
+                    <div className="flex items-center gap-2 text-xs flex-wrap">
+                      {(leadForNewQuote || initialRecordIds.leadId) && (
+                        <>
+                          <button
+                            id="builder-back-to-lead-btn"
+                            onClick={() => {
+                              const targetLeadId = leadForNewQuote?.id || initialRecordIds.leadId || undefined;
+                              handleNavigate('LEAD_MANAGEMENT', 'LEADS', targetLeadId);
+                            }}
+                            className="font-bold text-[#008f77] hover:text-slate-950 flex items-center gap-1.5 transition-colors cursor-pointer"
+                          >
+                            <Users className="w-3.5 h-3.5" />
+                            <span>
+                              ← Back to Lead {leadForNewQuote?.leadNumber || initialRecordIds.leadId}
+                            </span>
+                          </button>
+                          <span className="text-slate-300">|</span>
+                        </>
+                      )}
                       <button
-                        onClick={() => setActiveSubTab('QUOTES')}
+                        onClick={() => {
+                          setInitialRecordIds(prev => ({ ...prev, quoteId: null, quoteVersion: null, quoteMode: null }));
+                          setActiveSubTab('QUOTES');
+                        }}
                         className="font-bold text-slate-600 hover:text-slate-900 flex items-center gap-1.5 transition-colors cursor-pointer"
                       >
                         <Layers className="w-3.5 h-3.5" />
@@ -1504,15 +1544,17 @@ export const AdminCMSHub: React.FC<AdminCMSHubProps> = ({
                         className="font-bold text-slate-600 hover:text-slate-900 flex items-center gap-1.5 transition-colors cursor-pointer"
                       >
                         <Users className="w-3.5 h-3.5" />
-                        <span>CRM Leads</span>
+                        <span>All Leads</span>
                       </button>
                     </div>
                     <div className="text-xs font-semibold text-slate-500">
                       {initialRecordIds.quoteId && initialRecordIds.quoteId !== 'new' ? (
                         <span>Authoritative Record: <strong className="font-mono text-slate-900 font-bold">{initialRecordIds.quoteId}</strong>{initialRecordIds.quoteVersion ? ` (Version ${initialRecordIds.quoteVersion})` : ''} [{initialRecordIds.quoteMode?.toUpperCase() || 'INSPECT'}]</span>
                       ) : (
-                        <span className="text-emerald-800 bg-emerald-50 px-2.5 py-0.5 rounded-full font-bold border border-emerald-200">
-                          New Quotation Workspace (In-Memory / Unsaved)
+                        <span className="text-[#007a66] bg-teal-50 px-2.5 py-0.5 rounded-full font-bold border border-[#00C6A6]/40">
+                          {leadForNewQuote
+                            ? `New Quotation for Lead ${leadForNewQuote.leadNumber || leadForNewQuote.id}`
+                            : 'New Quotation Workspace (In-Memory / Unsaved)'}
                         </span>
                       )}
                     </div>
@@ -1528,7 +1570,10 @@ export const AdminCMSHub: React.FC<AdminCMSHubProps> = ({
                     prefillAgent={prefillQuoteAgent}
                     prefillItems={prefillCartItems}
                     onBackToDashboard={() => handleNavigate('DASHBOARD', 'OVERVIEW')}
-                    onViewMyQuotes={() => setActiveSubTab('QUOTES')}
+                    onViewMyQuotes={() => {
+                      setInitialRecordIds(prev => ({ ...prev, quoteId: null, quoteVersion: null, quoteMode: null }));
+                      setActiveSubTab('QUOTES');
+                    }}
                     onNavigateToPackages={() => handleNavigate('PACKAGE_MANAGEMENT', 'PACKAGES')}
                     onQuoteSaved={(savedQuote) => {
                       setPrefillQuoteAgent(null);
@@ -1684,6 +1729,8 @@ export const AdminCMSHub: React.FC<AdminCMSHubProps> = ({
           {(currentModuleConfig.id === 'CALENDAR_SLAS' || currentModuleConfig.id === 'NOTIFICATIONS_MANAGEMENT') && (
             <CMSCalendarTasksManager
               currentUser={currentUser}
+              initialFilterPreset={dashboardFilterPreset}
+              onConsumeFilterPreset={() => setDashboardFilterPreset(null)}
               onNavigateToBooking={(id) => handleNavigate('BOOKING_MANAGEMENT', 'BOOKINGS', id)}
               onNavigateToLead={(id) => handleNavigate('LEAD_MANAGEMENT', 'LEADS', id)}
               onNavigateToQuote={(id) => handleNavigate('LEAD_MANAGEMENT', 'QUOTES', id)}

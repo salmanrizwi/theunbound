@@ -42,7 +42,7 @@ import {
 } from 'lucide-react';
 import { TravelLead, B2BCustomer, User, GroupedLeadQuotationVersions } from '../../types';
 import { AppDatabase } from '../../services/db';
-import { getLeadStatusLabel, normalizeLeadStatus } from '../../services/crmOperationsEngine';
+import { APPROVED_LEAD_STATUSES, getLeadStatusBadgeClasses, getLeadStatusLabel, resolveAuthoritativeLeadStatus } from '../../services/crmOperationsEngine';
 import { useAuth } from '../../context/AuthContext';
 import { useDisplayCurrency } from '../../context/DisplayCurrencyContext';
 import { QuotationVersionHistoryModal } from '../Quotations/QuotationVersionHistoryModal';
@@ -144,11 +144,17 @@ export const B2BMyLeadsAndClientsCRMView: React.FC<B2BMyLeadsAndClientsCRMViewPr
     let list = [...leads];
 
     if (statusFilter === 'ASSIGNED') {
-      list = list.filter(l => normalizeLeadStatus(l.status) === 'NEW' || l.leadVisibilityStatus === 'ASSIGNED_TO_AGENT' || normalizeLeadStatus(l.status) === 'QUALIFIED' || (!l.quoteNumber && !l.bookingReference));
+      list = list.filter(l => {
+        const st = resolveAuthoritativeLeadStatus(l).status;
+        return st === 'NEW_LEAD' || st === 'CUSTOMISATION_REQUIRED' || st === 'FOLLOWING_UP' || l.leadVisibilityStatus === 'ASSIGNED_TO_AGENT' || (!l.quoteNumber && !l.bookingReference);
+      });
     } else if (statusFilter === 'QUOTED') {
-      list = list.filter(l => normalizeLeadStatus(l.status) === 'QUOTED' || l.quoteNumber || (l.quoteVersions && l.quoteVersions.length > 0));
+      list = list.filter(l => {
+        const st = resolveAuthoritativeLeadStatus(l).status;
+        return st === 'QUOTE_SHARED' || st === 'QUOTE_DOWNLOADED' || !!l.quoteNumber || (l.quoteVersions && l.quoteVersions.length > 0);
+      });
     } else if (statusFilter === 'CONVERTED') {
-      list = list.filter(l => normalizeLeadStatus(l.status) === 'BOOKED' || l.bookingReference || l.bookingId);
+      list = list.filter(l => resolveAuthoritativeLeadStatus(l).status === 'CONVERTED' || !!l.bookingReference || !!l.bookingId);
     }
 
     if (searchQuery.trim()) {
@@ -210,7 +216,7 @@ export const B2BMyLeadsAndClientsCRMView: React.FC<B2BMyLeadsAndClientsCRMViewPr
     const total = leads.length;
     const pendingQuotes = leads.filter(l => !l.quoteNumber && !l.bookingReference).length;
     const quoted = leads.filter(l => !!l.quoteNumber).length;
-    const converted = leads.filter(l => !!l.bookingReference || l.status === 'BOOKED').length;
+    const converted = leads.filter(l => !!l.bookingReference || resolveAuthoritativeLeadStatus(l).status === 'CONVERTED').length;
     const totalPipelineValue = leads.reduce((acc, l) => acc + Number(l.estimatedBudget || 0), 0);
     return { total, pendingQuotes, quoted, converted, totalPipelineValue };
   }, [leads]);
@@ -315,37 +321,14 @@ export const B2BMyLeadsAndClientsCRMView: React.FC<B2BMyLeadsAndClientsCRMViewPr
     setNewCommNote('');
   };
 
-  // Kanban Stage definitions
-  const kanbanStages = [
-    {
-      id: 'NEW',
-      label: 'New Inquiries',
-      color: 'border-teal-500 text-teal-700 bg-teal-50/60',
-      badgeColor: 'bg-teal-100 text-teal-800',
-      match: (l: TravelLead) => (l.status === 'NEW' || !l.status) && !l.quoteNumber && !l.bookingReference
-    },
-    {
-      id: 'QUALIFIED',
-      label: 'Customisation Required',
-      color: 'border-sky-500 text-sky-700 bg-sky-50/60',
-      badgeColor: 'bg-sky-100 text-sky-800',
-      match: (l: TravelLead) => (normalizeLeadStatus(l.status) === 'QUALIFIED' || normalizeLeadStatus(l.status) === 'CONTACTED' || normalizeLeadStatus(l.status) === 'PROPOSAL_SAVED') && !l.quoteNumber && !l.bookingReference
-    },
-    {
-      id: 'QUOTED',
-      label: 'Quoted / In Review',
-      color: 'border-indigo-500 text-indigo-700 bg-indigo-50/60',
-      badgeColor: 'bg-indigo-100 text-indigo-800',
-      match: (l: TravelLead) => (l.status === 'QUOTED' || !!l.quoteNumber) && !l.bookingReference
-    },
-    {
-      id: 'CONVERTED',
-      label: 'Booked / Won',
-      color: 'border-emerald-500 text-emerald-700 bg-emerald-50/60',
-      badgeColor: 'bg-emerald-100 text-emerald-800',
-      match: (l: TravelLead) => l.status === 'BOOKED' || l.status === 'WON' || !!l.bookingReference
-    }
-  ];
+  // Authoritative 8-status Kanban Stage definitions derived from the single central status configuration
+  const kanbanStages = APPROVED_LEAD_STATUSES.map(statusCfg => ({
+    id: statusCfg.id,
+    label: statusCfg.label,
+    color: statusCfg.badgeClass,
+    badgeColor: statusCfg.badgeClass,
+    match: (l: TravelLead) => resolveAuthoritativeLeadStatus(l).status === statusCfg.id
+  }));
 
   return (
     <div id="b2b-my-leads-and-clients-crm" className="w-full max-w-full min-w-0 px-4 sm:px-6 lg:px-8 xl:px-10 py-6 sm:py-8 space-y-6">
@@ -579,8 +562,8 @@ export const B2BMyLeadsAndClientsCRMView: React.FC<B2BMyLeadsAndClientsCRMViewPr
               {leadViewMode === 'card' && (
                 <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
                   {paginatedLeads.map(lead => {
-                    const isBooked = !!lead.bookingReference || lead.status === 'BOOKED';
-                    const isQuoted = !!lead.quoteNumber || lead.status === 'QUOTED';
+                    const resolvedStatus = resolveAuthoritativeLeadStatus(lead).status;
+                    const isQuoted = !!lead.quoteNumber || resolvedStatus === 'QUOTE_SHARED' || resolvedStatus === 'QUOTE_DOWNLOADED';
 
                     return (
                       <div
@@ -602,25 +585,9 @@ export const B2BMyLeadsAndClientsCRMView: React.FC<B2BMyLeadsAndClientsCRMViewPr
                               )}
                             </div>
 
-                            {isBooked ? (
-                              <span className="px-2 py-0.5 rounded-full text-[10px] font-black uppercase tracking-wider bg-emerald-100 text-emerald-800 flex items-center gap-1">
-                                <CheckCircle2 className="w-3 h-3" />
-                                <span>Booked</span>
-                              </span>
-                            ) : isQuoted ? (
-                              <span className="px-2 py-0.5 rounded-full text-[10px] font-black uppercase tracking-wider bg-sky-100 text-sky-800 flex items-center gap-1">
-                                <FileText className="w-3 h-3" />
-                                <span>Quoted</span>
-                              </span>
-                            ) : normalizeLeadStatus(lead.status) === 'QUALIFIED' ? (
-                              <span className="px-2 py-0.5 rounded-full text-[10px] font-black uppercase tracking-wider bg-cyan-100 text-cyan-800 border border-cyan-200">
-                                {getLeadStatusLabel(lead.status)}
-                              </span>
-                            ) : (
-                              <span className="px-2 py-0.5 rounded-full text-[10px] font-black uppercase tracking-wider bg-amber-100 text-amber-800 animate-pulse">
-                                Action Required
-                              </span>
-                            )}
+                            <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold border ${getLeadStatusBadgeClasses(resolvedStatus)}`}>
+                              {getLeadStatusLabel(resolvedStatus)}
+                            </span>
                           </div>
 
                           {/* Customer Details */}
@@ -758,8 +725,8 @@ export const B2BMyLeadsAndClientsCRMView: React.FC<B2BMyLeadsAndClientsCRMViewPr
                       </thead>
                       <tbody className="divide-y divide-slate-100 text-slate-700">
                         {paginatedLeads.map(lead => {
-                          const isBooked = !!lead.bookingReference || lead.status === 'BOOKED';
-                          const isQuoted = !!lead.quoteNumber || lead.status === 'QUOTED';
+                          const resolvedStatus = resolveAuthoritativeLeadStatus(lead).status;
+                          const isQuoted = !!lead.quoteNumber || resolvedStatus === 'QUOTE_SHARED' || resolvedStatus === 'QUOTE_DOWNLOADED';
 
                           return (
                             <tr key={lead.id} className="hover:bg-slate-50/70 transition-colors">
@@ -794,23 +761,9 @@ export const B2BMyLeadsAndClientsCRMView: React.FC<B2BMyLeadsAndClientsCRMViewPr
                                 })() : '—'}
                               </td>
                               <td className="py-3 px-4">
-                                {isBooked ? (
-                                  <span className="px-2 py-0.5 rounded-full text-[9px] font-black uppercase tracking-wider bg-emerald-100 text-emerald-800">
-                                    Booked
-                                  </span>
-                                ) : isQuoted ? (
-                                  <span className="px-2 py-0.5 rounded-full text-[9px] font-black uppercase tracking-wider bg-sky-100 text-sky-800">
-                                    Quoted
-                                  </span>
-                                ) : normalizeLeadStatus(lead.status) === 'QUALIFIED' ? (
-                                  <span className="px-2 py-0.5 rounded-full text-[9px] font-black uppercase tracking-wider bg-cyan-100 text-cyan-800 border border-cyan-200">
-                                    {getLeadStatusLabel(lead.status)}
-                                  </span>
-                                ) : (
-                                  <span className="px-2 py-0.5 rounded-full text-[9px] font-black uppercase tracking-wider bg-amber-100 text-amber-800">
-                                    Action Required
-                                  </span>
-                                )}
+                                <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold border ${getLeadStatusBadgeClasses(resolvedStatus)}`}>
+                                  {getLeadStatusLabel(resolvedStatus)}
+                                </span>
                               </td>
                               <td className="py-3 px-4 font-mono text-[11px]">
                                 {lead.quoteNumber && <span className="text-sky-700 block">#{lead.quoteNumber}</span>}
@@ -930,15 +883,9 @@ export const B2BMyLeadsAndClientsCRMView: React.FC<B2BMyLeadsAndClientsCRMViewPr
                                   <span className="font-mono text-[10px] font-bold text-slate-600 bg-slate-100 px-1.5 py-0.5 rounded">
                                     {lead.leadNumber || 'LED-DIRECT'}
                                   </span>
-                                  {normalizeLeadStatus(lead.status) === 'QUALIFIED' ? (
-                                    <span className="text-[9px] font-bold text-cyan-800 bg-cyan-50 border border-cyan-200 px-1.5 py-0.5 rounded truncate max-w-[140px]">
-                                      {getLeadStatusLabel(lead.status)}
-                                    </span>
-                                  ) : lead.destinationName ? (
-                                    <span className="text-[10px] text-slate-500 font-medium truncate max-w-[110px]">
-                                      {lead.destinationName}
-                                    </span>
-                                  ) : null}
+                                  <span className={`text-[9px] font-bold border px-1.5 py-0.5 rounded truncate max-w-[140px] ${getLeadStatusBadgeClasses(resolveAuthoritativeLeadStatus(lead).status)}`}>
+                                    {getLeadStatusLabel(resolveAuthoritativeLeadStatus(lead).status)}
+                                  </span>
                                 </div>
 
                                 <div>
@@ -1216,12 +1163,8 @@ export const B2BMyLeadsAndClientsCRMView: React.FC<B2BMyLeadsAndClientsCRMViewPr
                   {selectedLead.leadNumber || 'LED-DIRECT'}
                 </span>
                 <span className="text-sm font-black text-slate-900">CRM Workspace: {selectedLead.contactName}</span>
-                <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full border ${
-                  normalizeLeadStatus(selectedLead.status) === 'QUALIFIED'
-                    ? 'bg-cyan-50 text-cyan-800 border-cyan-200'
-                    : 'bg-slate-100 text-slate-700 border-slate-200'
-                }`}>
-                  {getLeadStatusLabel(selectedLead.status)}
+                <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full border ${getLeadStatusBadgeClasses(resolveAuthoritativeLeadStatus(selectedLead).status)}`}>
+                  {getLeadStatusLabel(resolveAuthoritativeLeadStatus(selectedLead).status)}
                 </span>
               </div>
               <button

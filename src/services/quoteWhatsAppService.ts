@@ -1,5 +1,6 @@
 import { Quotation, User, TravelLead, CommunicationAuditLog } from '../types';
 import { AppDatabase } from './db';
+import { getLeadStatusLabel } from './crmOperationsEngine';
 import { withBoundedTimeout } from './quotationOperationsService';
 import {
   buildQuotePresentationModel,
@@ -316,7 +317,9 @@ function applyWhatsAppShareCrmAndAudit(
       userType: options.user?.role === 'B2B_AGENT' ? 'B2B_AGENT' : 'BUYER',
       b2bAgentId: options.user?.role === 'B2B_AGENT' ? options.user.id : quote.b2bAgentId,
       source: 'QUOTATION_SAVED',
-      status: 'PROPOSAL_SAVED',
+      status: 'QUOTE_SHARED',
+      stageId: 'QUOTE_SHARED',
+      stageName: getLeadStatusLabel('QUOTE_SHARED'),
       priority: 'NORMAL',
       destinationId: (quote.destination || 'japan').toLowerCase().replace(/[^a-z0-9]/g, '-'),
       destinationName: quote.destination,

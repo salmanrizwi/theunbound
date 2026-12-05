@@ -224,16 +224,28 @@ export const OperationalDispatchModal: React.FC<OperationalDispatchModalProps> =
               <Send className="w-5 h-5" />
             </div>
             <div>
-              <div className="flex items-center space-x-2">
-                <h3 className="text-base font-black text-slate-900">
-                  Ground Dispatch & Service Execution
+              <div className="flex items-center flex-wrap gap-2">
+                <h3 className="text-base font-semibold text-slate-900">
+                  Scheduled Item &amp; Ground Dispatch
                 </h3>
-                <span className="font-mono text-xs font-bold px-2 py-0.5 rounded-md bg-slate-200 text-slate-800">
+                <span className="font-mono text-[11px] font-semibold px-2 py-0.5 rounded-md bg-slate-100 border border-slate-200 text-slate-700">
+                  {item.scheduleId}
+                </span>
+                <span className="font-mono text-[11px] font-semibold px-2 py-0.5 rounded-md bg-slate-100 border border-slate-200 text-slate-700">
                   #{item.bookingReference}
+                </span>
+                <span
+                  className={`text-[11px] font-medium px-2 py-0.5 rounded-md border ${
+                    item.categoryReviewRequired
+                      ? 'bg-rose-50 text-rose-700 border-rose-200'
+                      : 'bg-teal-50 text-teal-800 border-teal-200'
+                  }`}
+                >
+                  {item.productCategoryLabel}
                 </span>
               </div>
               <p className="text-xs text-slate-500 line-clamp-1 mt-0.5">
-                {item.title} • {item.leadPassengerName} ({item.totalPax} Pax)
+                {item.title} • {item.leadPassengerName} ({item.totalPax} Pax) • {item.serviceDate}
               </p>
             </div>
           </div>

@@ -1,149 +1,237 @@
-import React, { useState } from 'react';
-import { 
-  AlertTriangle, 
-  CheckCircle2, 
-  ArrowRight, 
-  Filter, 
-  Clock, 
-  ChevronRight,
-  ShieldAlert
+import React, { useMemo, useState } from 'react';
+import {
+  CheckCircle2,
+  ArrowRight,
+  AlertCircle,
+  Clock
 } from 'lucide-react';
-import { NeedsAttentionItem, PriorityLevel } from '../../../services/dashboardMetricsService';
+import {
+  DashboardNavigationFilter,
+  NeedsAttentionGroup,
+  NeedsAttentionItem,
+  formatReadableDateGB
+} from '../../../services/dashboardMetricsService';
 
 interface NeedsAttentionSectionProps {
   items: NeedsAttentionItem[];
-  onNavigate: (section: string, subTab?: string, recordId?: string) => void;
+  onNavigate: (
+    section: string,
+    subTab?: string,
+    recordId?: string,
+    filterPreset?: DashboardNavigationFilter
+  ) => void;
 }
+
+const GROUP_LABELS: Record<NeedsAttentionGroup, string> = {
+  OVERDUE_ACTIONS: 'Overdue Actions',
+  PAYMENTS_DUE: 'Payments Due',
+  UPCOMING_SERVICES: 'Upcoming Services',
+  UNASSIGNED_LEADS: 'Unassigned Leads',
+  PENDING_APPROVALS: 'Pending Approvals',
+  TASKS_ATTENTION: 'Tasks Due',
+  SUPPLIER_CONFIRMATIONS: 'Supplier Confirmations',
+  BOOKING_DOC_ISSUES: 'Booking & Quote Issues'
+};
+
+const GROUP_ORDER: NeedsAttentionGroup[] = [
+  'OVERDUE_ACTIONS',
+  'PAYMENTS_DUE',
+  'UPCOMING_SERVICES',
+  'SUPPLIER_CONFIRMATIONS',
+  'TASKS_ATTENTION',
+  'UNASSIGNED_LEADS',
+  'PENDING_APPROVALS',
+  'BOOKING_DOC_ISSUES'
+];
 
 export const NeedsAttentionSection: React.FC<NeedsAttentionSectionProps> = ({
   items,
   onNavigate
 }) => {
-  const [selectedFilter, setSelectedFilter] = useState<'ALL' | 'CRITICAL' | 'LEAD' | 'QUOTE' | 'BOOKING' | 'TASK' | 'SUPPLIER'>('ALL');
+  const [selectedGroup, setSelectedGroup] = useState<'ALL' | NeedsAttentionGroup>('ALL');
+  const [visibleLimit, setVisibleLimit] = useState<number>(10);
 
-  const filteredItems = items.filter(item => {
-    if (selectedFilter === 'ALL') return true;
-    if (selectedFilter === 'CRITICAL') return item.priority === 'CRITICAL';
-    return item.category === selectedFilter;
-  });
+  const groupCounts = useMemo(() => {
+    const counts: Record<string, number> = { ALL: items.length };
+    GROUP_ORDER.forEach((g) => {
+      counts[g] = 0;
+    });
+    items.forEach((item) => {
+      counts[item.group] = (counts[item.group] || 0) + 1;
+    });
+    return counts;
+  }, [items]);
 
-  const criticalCount = items.filter(i => i.priority === 'CRITICAL').length;
+  const filteredItems = useMemo(() => {
+    if (selectedGroup === 'ALL') return items;
+    return items.filter((item) => item.group === selectedGroup);
+  }, [items, selectedGroup]);
+
+  const displayedItems = filteredItems.slice(0, visibleLimit);
+  const overdueCount = items.filter((i) => i.dueState === 'OVERDUE').length;
+  const dueTodayCount = items.filter((i) => i.dueState === 'DUE_TODAY').length;
 
   return (
-    <section id="cms-needs-attention-section" className="bg-white rounded-3xl border border-slate-200/90 p-5 sm:p-7 shadow-xs space-y-5">
-      {/* Section Header */}
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-slate-100 pb-4">
-        <div>
-          <div className="flex items-center space-x-2.5">
-            <div className="w-8 h-8 rounded-xl bg-rose-50 text-rose-600 flex items-center justify-center font-bold">
-              <AlertTriangle className="w-4 h-4" />
-            </div>
-            <h2 className="text-base sm:text-lg font-extrabold text-slate-900 tracking-tight">
-              Needs Attention
-            </h2>
-            {criticalCount > 0 && (
-              <span className="text-[11px] font-extrabold px-2.5 py-0.5 rounded-full bg-rose-50 text-rose-700 border border-rose-200 animate-pulse">
-                {criticalCount} Critical Action{criticalCount === 1 ? '' : 's'}
-              </span>
-            )}
-          </div>
-          <p className="text-xs text-slate-500 mt-1">
-            Prioritized exceptions required to fulfill customer ground SLAs, avoid booking errors and unblock revenue.
-          </p>
+    <div id="cms-needs-attention-section" className="space-y-4">
+      {/* Actionable Group Filter Bar */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex flex-wrap items-center gap-1.5">
+          <button
+            type="button"
+            id="na-filter-all"
+            onClick={() => {
+              setSelectedGroup('ALL');
+              setVisibleLimit(10);
+            }}
+            className={`px-2.5 py-1.5 text-xs font-semibold rounded-lg transition-colors cursor-pointer tabular-nums ${
+              selectedGroup === 'ALL'
+                ? 'bg-slate-900 text-white'
+                : 'bg-slate-50 hover:bg-slate-100 text-slate-600 border border-slate-200/80'
+            }`}
+          >
+            All ({groupCounts.ALL || 0})
+          </button>
+
+          {GROUP_ORDER.map((group) => {
+            const count = groupCounts[group] || 0;
+            if (count === 0 && selectedGroup !== group) return null;
+            const isSelected = selectedGroup === group;
+            return (
+              <button
+                key={group}
+                type="button"
+                id={`na-filter-${group.toLowerCase()}`}
+                onClick={() => {
+                  setSelectedGroup(group);
+                  setVisibleLimit(10);
+                }}
+                className={`px-2.5 py-1.5 text-xs font-semibold rounded-lg transition-colors cursor-pointer tabular-nums ${
+                  isSelected
+                    ? 'bg-slate-900 text-white'
+                    : group === 'OVERDUE_ACTIONS' && count > 0
+                      ? 'bg-rose-50 hover:bg-rose-100 text-rose-800 border border-rose-200'
+                      : 'bg-slate-50 hover:bg-slate-100 text-slate-600 border border-slate-200/80'
+                }`}
+              >
+                {GROUP_LABELS[group]} ({count})
+              </button>
+            );
+          })}
         </div>
 
-        {/* Filter Pills */}
-        <div className="flex flex-wrap items-center gap-1.5 self-start sm:self-auto">
-          {[
-            { id: 'ALL', label: `All (${items.length})` },
-            { id: 'CRITICAL', label: `Critical (${criticalCount})` },
-            { id: 'BOOKING', label: 'Bookings' },
-            { id: 'LEAD', label: 'Leads' },
-            { id: 'QUOTE', label: 'Quotes' },
-            { id: 'TASK', label: 'Tasks' },
-            { id: 'SUPPLIER', label: 'Suppliers' }
-          ].map(tab => (
-            <button
-              key={tab.id}
-              onClick={() => setSelectedFilter(tab.id as any)}
-              className={`px-2.5 py-1 text-xs font-bold rounded-xl transition-all cursor-pointer ${
-                selectedFilter === tab.id
-                  ? 'bg-slate-900 text-white shadow-2xs'
-                  : 'bg-slate-50 hover:bg-slate-100 text-slate-600 border border-slate-200/80'
-              }`}
-            >
-              {tab.label}
-            </button>
-          ))}
+        {/* Inline Urgency Summary (Zero-pill metadata) */}
+        <div className="text-xs text-slate-500 tabular-nums">
+          <strong className={overdueCount > 0 ? 'text-rose-700 font-semibold' : 'text-slate-700 font-semibold'}>
+            {overdueCount} overdue
+          </strong>
+          {' · '}
+          <strong className={dueTodayCount > 0 ? 'text-amber-700 font-semibold' : 'text-slate-700 font-semibold'}>
+            {dueTodayCount} due today
+          </strong>
+          {' · '}
+          <span>{items.length} total open</span>
         </div>
       </div>
 
-      {/* Items List */}
+      {/* Record-Level Actionable List */}
       {filteredItems.length === 0 ? (
-        <div className="py-10 text-center space-y-2">
-          <div className="w-12 h-12 rounded-2xl bg-emerald-50 text-emerald-600 flex items-center justify-center mx-auto border border-emerald-100">
-            <CheckCircle2 className="w-6 h-6" />
-          </div>
-          <h3 className="text-sm font-extrabold text-slate-800">Operational Horizon Clear</h3>
-          <p className="text-xs text-slate-400 max-w-md mx-auto">
-            Zero pending exceptions found in this category. All customer quotes, confirmed booking vouchers, passenger documents, and supplier allocations meet operational thresholds.
+        <div className="py-10 px-4 text-center rounded-xl bg-slate-50/70 border border-slate-200/70 space-y-2">
+          <CheckCircle2 className="w-6 h-6 text-[#008972] mx-auto" />
+          <h3 className="text-sm font-bold text-slate-900">All clear — no pending exceptions</h3>
+          <p className="text-xs text-slate-500 max-w-md mx-auto">
+            There are no overdue payments, missed tasks, unallocated services, unassigned leads, or pending approvals in this view.
           </p>
         </div>
       ) : (
-        <div className="divide-y divide-slate-100">
-          {filteredItems.map(item => {
+        <div className="border border-slate-200/80 rounded-xl overflow-hidden divide-y divide-slate-100">
+          {displayedItems.map((item) => {
+            const isOverdue = item.dueState === 'OVERDUE';
             const isCritical = item.priority === 'CRITICAL';
-            const isHigh = item.priority === 'HIGH';
+            const isDueToday = item.dueState === 'DUE_TODAY';
 
             return (
               <div
                 key={item.id}
-                className="py-4 first:pt-0 last:pb-0 flex flex-col sm:flex-row sm:items-center justify-between gap-4 group hover:bg-slate-50/50 -mx-2 px-2 rounded-2xl transition-colors"
+                className="px-4 py-3.5 bg-white hover:bg-slate-50/70 transition-colors flex flex-col sm:flex-row sm:items-center justify-between gap-3"
               >
-                <div className="flex items-start space-x-3.5 min-w-0">
-                  {/* Badge */}
-                  <div className={`w-9 h-9 rounded-xl flex items-center justify-center font-black text-sm shrink-0 mt-0.5 border ${
-                    isCritical
-                      ? 'bg-rose-50 text-rose-700 border-rose-200'
-                      : isHigh
-                      ? 'bg-amber-50 text-amber-700 border-amber-200'
-                      : 'bg-slate-100 text-slate-700 border-slate-200'
-                  }`}>
-                    {item.count}
+                <div className="flex items-start gap-3 min-w-0 flex-1">
+                  <div
+                    className={`mt-0.5 shrink-0 ${
+                      isOverdue || isCritical
+                        ? 'text-rose-600'
+                        : isDueToday
+                          ? 'text-amber-600'
+                          : 'text-slate-400'
+                    }`}
+                  >
+                    {isOverdue || isCritical ? (
+                      <AlertCircle className="w-4 h-4" />
+                    ) : (
+                      <Clock className="w-4 h-4" />
+                    )}
                   </div>
 
-                  <div className="space-y-1 min-w-0">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <h4 className="text-xs sm:text-sm font-bold text-slate-900 group-hover:text-[#008972] transition-colors">
+                  <div className="min-w-0 flex-1 space-y-1">
+                    {/* Headline + Status Metadata */}
+                    <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
+                      <span className="text-xs sm:text-[13px] font-bold text-slate-900">
                         {item.title}
-                      </h4>
-                      <span className={`text-[9px] font-extrabold uppercase px-2 py-0.5 rounded-full border ${
-                        isCritical
-                          ? 'bg-rose-50 text-rose-700 border-rose-200'
-                          : isHigh
-                          ? 'bg-amber-50 text-amber-700 border-amber-200'
-                          : 'bg-slate-100 text-slate-600 border-slate-200'
-                      }`}>
-                        {item.priority}
                       </span>
-                      <span className="text-[10px] font-semibold text-slate-400 uppercase tracking-wider">
-                        · {item.category}
+                      <span
+                        className={`text-[11px] font-semibold ${
+                          isOverdue
+                            ? 'text-rose-700'
+                            : isDueToday
+                              ? 'text-amber-700'
+                              : 'text-slate-500'
+                        }`}
+                      >
+                        · {GROUP_LABELS[item.group]}
                       </span>
+                      {item.statusLabel && (
+                        <span className="text-[11px] text-slate-500">· {item.statusLabel}</span>
+                      )}
                     </div>
 
-                    <p className="text-xs text-slate-500 leading-relaxed">
-                      {item.description}
-                    </p>
+                    {/* Specific Record-Level Message */}
+                    <p className="text-xs text-slate-600 leading-relaxed">{item.description}</p>
+
+                    {/* Structured Inline Record Metadata */}
+                    <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-slate-500 tabular-nums">
+                      {item.recordRef && (
+                        <span>
+                          Ref: <strong className="text-slate-700 font-mono">{item.recordRef}</strong>
+                        </span>
+                      )}
+                      {item.assigneeName && (
+                        <span>
+                          {item.recordRef ? '· ' : ''}Owner: <strong className="text-slate-700 font-medium">{item.assigneeName}</strong>
+                        </span>
+                      )}
+                      {item.dueDate && (
+                        <span>
+                          · {isOverdue ? 'Due was' : 'Date'}:{' '}
+                          <strong className={isOverdue ? 'text-rose-700 font-semibold' : 'text-slate-700 font-medium'}>
+                            {formatReadableDateGB(item.dueDate)}
+                          </strong>
+                        </span>
+                      )}
+                      {item.whyText && <span>· {item.whyText}</span>}
+                    </div>
                   </div>
                 </div>
 
+                {/* Direct Record Open Action */}
                 <button
+                  type="button"
                   id={`btn-action-${item.id}`}
-                  onClick={() => onNavigate(item.section, item.subTab, item.recordId)}
-                  className={`px-3.5 py-2 rounded-xl text-xs font-bold transition-all flex items-center space-x-1.5 shrink-0 self-end sm:self-center cursor-pointer shadow-2xs ${
-                    isCritical
+                  onClick={() =>
+                    onNavigate(item.section, item.subTab, item.recordId, item.filterPreset)
+                  }
+                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors shrink-0 self-end sm:self-center cursor-pointer ${
+                    isOverdue || isCritical
                       ? 'bg-rose-600 hover:bg-rose-700 text-white'
-                      : 'bg-slate-900 hover:bg-[#008972] text-white'
+                      : 'bg-white hover:bg-slate-900 border border-slate-200 hover:border-slate-900 text-slate-800 hover:text-white'
                   }`}
                 >
                   <span>{item.actionLabel}</span>
@@ -154,6 +242,22 @@ export const NeedsAttentionSection: React.FC<NeedsAttentionSectionProps> = ({
           })}
         </div>
       )}
-    </section>
+
+      {/* Pagination / Show More */}
+      {filteredItems.length > visibleLimit && (
+        <div className="flex items-center justify-between pt-1 text-xs text-slate-500">
+          <span className="tabular-nums">
+            Showing {displayedItems.length} of {filteredItems.length} items
+          </span>
+          <button
+            type="button"
+            onClick={() => setVisibleLimit((prev) => prev + 10)}
+            className="font-semibold text-[#008972] hover:underline cursor-pointer"
+          >
+            Show 10 more
+          </button>
+        </div>
+      )}
+    </div>
   );
 };

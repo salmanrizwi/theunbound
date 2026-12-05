@@ -1,12 +1,17 @@
-import { Booking, BookingItem, CalendarTask } from '../../../types';
-import { 
-  OperationalItem, 
-  OperationalCategory, 
-  OperationalSpecificType, 
-  HorizonConflict, 
+import { Booking, BookingItem, CalendarTask, Hotel, Product } from '../../../types';
+import {
+  OperationalItem,
+  OperationalCategory,
+  OperationalSpecificType,
+  HorizonConflict,
   HorizonAttentionFlag,
-  HorizonDailyMetrics 
+  HorizonDailyMetrics
 } from './horizonTypes';
+import {
+  resolveStrictProductCategory,
+  type StrictResolvedProductCategory
+} from '../../../services/productCategorySyncService';
+import type { CanonicalCategoryId } from '../../../services/supplierAllocationEngine';
 
 /**
  * Normalizes a date string to YYYY-MM-DD format
@@ -30,6 +35,18 @@ export function normalizeDate(dateStr?: string | null): string | null {
 }
 
 /**
+ * Adds a number of calendar days to a YYYY-MM-DD date string safely in UTC.
+ */
+export function addDaysToIsoDate(isoDate: string, daysToAdd: number): string | null {
+  const norm = normalizeDate(isoDate);
+  if (!norm) return null;
+  const [y, m, d] = norm.split('-').map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d + daysToAdd));
+  if (isNaN(dt.getTime())) return null;
+  return dt.toISOString().split('T')[0];
+}
+
+/**
  * Checks if a specific date falls within start and end dates (inclusive)
  */
 export function isDateInRange(targetDate: string, startDate?: string | null, endDate?: string | null): boolean {
@@ -42,147 +59,170 @@ export function isDateInRange(targetDate: string, startDate?: string | null, end
   return target >= start && target <= end;
 }
 
-/**
- * Categorizes an item based on its category or product description
- */
-export function detectCategory(item: BookingItem): OperationalCategory {
-  const cat = (item.category || '').toUpperCase();
-  const name = (item.productName || '').toLowerCase();
-
-  if (
-    cat === 'HOTEL' || 
-    cat.includes('ACCOMMODATION') || 
-    cat.includes('HOTEL') || 
-    name.includes('hotel') || 
-    name.includes('resort') || 
-    name.includes('ryokan') || 
-    name.includes('villa') || 
-    item.serviceHotelDetails
-  ) {
-    return 'HOTEL';
+function canonicalToOperationalCategory(canonicalId: CanonicalCategoryId): OperationalCategory {
+  switch (canonicalId) {
+    case 'HOTEL':
+      return 'HOTEL';
+    case 'TRANSFER':
+      return 'TRANSFER';
+    case 'TOUR':
+      return 'TOUR';
+    case 'ACTIVITY':
+      return 'ACTIVITY';
+    case 'GUIDE':
+      return 'GUIDE';
+    case 'VISA':
+      return 'VISA';
+    case 'YACHT':
+      return 'YACHT';
+    case 'FERRY':
+      return 'FERRY';
+    case 'RAIL':
+      return 'RAIL';
+    case 'RESTAURANT':
+      return 'RESTAURANT';
+    default:
+      return 'OTHER';
   }
-
-  if (
-    cat === 'TRANSFER' || 
-    cat === 'TRANSPORT' || 
-    cat.includes('TRANSFER') || 
-    cat.includes('TRANSPORT') || 
-    name.includes('transfer') || 
-    name.includes('chauffeur') || 
-    name.includes('airport') || 
-    name.includes('shuttle') || 
-    item.serviceTransferDetails
-  ) {
-    return 'TRANSFER';
-  }
-
-  if (cat === 'VISA' || cat.includes('VISA') || name.includes('visa') || item.serviceVisaDetails) {
-    return 'VISA';
-  }
-
-  if (cat === 'GUIDE' || name.includes('guide service') || name.includes('escort guide')) {
-    return 'GUIDE';
-  }
-
-  if (
-    cat === 'TOUR' || 
-    cat === 'DAY_TOUR' || 
-    cat === 'PRIVATE_TOUR' || 
-    cat.includes('TOUR') || 
-    name.includes('tour') || 
-    name.includes('safari') || 
-    name.includes('excursion')
-  ) {
-    return 'TOUR';
-  }
-
-  if (
-    cat === 'ACTIVITY' || 
-    cat.includes('ACTIVITY') || 
-    cat.includes('EXPERIENCE') || 
-    cat.includes('SIGHTSEEING') || 
-    name.includes('ticket') || 
-    name.includes('experience') || 
-    name.includes('cruise') || 
-    name.includes('dinner') || 
-    item.serviceSightseeingDetails
-  ) {
-    return 'ACTIVITY';
-  }
-
-  return 'OTHER';
 }
 
 /**
- * Determines the specific operational type for an item on the given date
+ * Authoritative Category detector strictly backed by Product Management &
+ * Hotel Management records.
+ * NEVER infers category from productName, title, or description.
+ */
+export function detectCategory(
+  item: BookingItem,
+  productRecord?: Product | null,
+  hotelRecord?: Hotel | null,
+  bookingStatus?: string
+): OperationalCategory {
+  const strict = resolveStrictProductCategory(item, productRecord, hotelRecord, {
+    bookingStatus,
+    respectConfirmedSnapshot: true
+  });
+  return canonicalToOperationalCategory(strict.canonicalCategoryId);
+}
+
+/**
+ * Determines the specific operational sub-type for an item on a given date,
+ * preserving the EXACT authoritative Product Management category label.
  */
 export function determineOperationalType(
-  item: BookingItem, 
-  category: OperationalCategory, 
+  item: BookingItem,
+  strictCategory: StrictResolvedProductCategory,
   targetDate: string
 ): { type: OperationalSpecificType; label: string } {
   const target = normalizeDate(targetDate) || targetDate;
   const checkIn = normalizeDate(item.serviceHotelDetails?.checkInDate || item.serviceDate || item.travelDate);
   const checkOut = normalizeDate(item.serviceHotelDetails?.checkOutDate || item.serviceEndDate);
 
-  if (category === 'HOTEL') {
-    if (checkIn === target) {
-      return { type: 'HOTEL_CHECK_IN', label: 'Hotel Check-in' };
+  const exactLabel = strictCategory.productCategoryLabel;
+
+  switch (strictCategory.productCategoryId) {
+    case 'HOTELS': {
+      if (checkIn === target) return { type: 'HOTEL_CHECK_IN', label: exactLabel };
+      if (checkOut === target) return { type: 'HOTEL_CHECK_OUT', label: exactLabel };
+      if (checkIn && checkOut && target > checkIn && target < checkOut) {
+        return { type: 'HOTEL_STAY', label: exactLabel };
+      }
+      return { type: 'HOTEL_CHECK_IN', label: exactLabel };
     }
-    if (checkOut === target) {
-      return { type: 'HOTEL_CHECK_OUT', label: 'Hotel Check-out' };
-    }
-    if (checkIn && checkOut && target > checkIn && target < checkOut) {
-      return { type: 'HOTEL_STAY', label: 'In-House Stay' };
-    }
-    return { type: 'HOTEL_CHECK_IN', label: 'Hotel Stay' };
+    case 'TRANSFERS':
+      return { type: 'LOCAL_TRANSFER', label: exactLabel };
+    case 'PRIVATE_TOURS':
+      return { type: 'PRIVATE_TOUR', label: exactLabel };
+    case 'GROUP_TOURS':
+      return { type: 'GROUP_TOUR', label: exactLabel };
+    case 'TICKETS':
+      return { type: 'TICKET_EXPERIENCE', label: exactLabel };
+    case 'PRIVATE_YACHT':
+      return { type: 'PRIVATE_YACHT', label: exactLabel };
+    case 'FERRIES':
+      return { type: 'FERRY_SERVICE', label: exactLabel };
+    case 'RAIL':
+    case 'SHINKANSEN':
+      return { type: 'RAIL_SERVICE', label: exactLabel };
+    case 'RESTAURANT':
+      return { type: 'RESTAURANT_DINING', label: exactLabel };
+    case 'GUIDES':
+      return { type: 'GUIDE_SERVICE', label: exactLabel };
+    case 'VISA_ANCILLARY':
+      return { type: 'VISA_TASK', label: exactLabel };
+    default:
+      return { type: 'OTHER', label: exactLabel };
+  }
+}
+
+/**
+ * Resolves the authoritative service date for a Service Item.
+ * Strictly uses Service Item date fields or explicit itinerary day offset from
+ * booking.travelStartDate. NEVER infers service date from booking.createdAt.
+ */
+export function resolveAuthoritativeServiceItemDate(
+  item: BookingItem,
+  booking: Booking
+): string | null {
+  const direct = normalizeDate(
+    item.serviceDate ||
+      item.travelDate ||
+      item.serviceHotelDetails?.checkInDate ||
+      (item as any).pickupDate ||
+      (item as any).ticketDate
+  );
+  if (direct) return direct;
+
+  // If explicit itinerary dayNumber is recorded alongside booking.travelStartDate, compute exact day date
+  const dayNum = Number(item.daySequence || item.dayNumber || 0);
+  const bkStart = normalizeDate(booking.travelStartDate);
+  if (bkStart && Number.isFinite(dayNum) && dayNum >= 1) {
+    return addDaysToIsoDate(bkStart, dayNum - 1);
   }
 
-  if (category === 'TRANSFER') {
-    const name = (item.productName || '').toLowerCase();
-    if (name.includes('arrival') || name.includes('airport pickup') || name.includes('inbound')) {
-      return { type: 'AIRPORT_TRANSFER', label: 'Airport Arrival Transfer' };
-    }
-    if (name.includes('departure') || name.includes('airport drop') || name.includes('outbound')) {
-      return { type: 'AIRPORT_TRANSFER', label: 'Airport Departure Transfer' };
-    }
-    if (name.includes('intercity') || name.includes('cross-city')) {
-      return { type: 'INTERCITY_TRANSFER', label: 'Intercity Transfer' };
-    }
-    return { type: 'LOCAL_TRANSFER', label: 'Chauffeur / Transfer' };
-  }
+  // Fallback to explicit booking.travelStartDate ONLY (never booking.createdAt!)
+  if (bkStart) return bkStart;
 
-  if (category === 'TOUR') {
-    const name = (item.productName || '').toLowerCase();
-    if (name.includes('private')) {
-      return { type: 'PRIVATE_TOUR', label: 'Private Guided Tour' };
-    }
-    if (name.includes('daily') || name.includes('day tour')) {
-      return { type: 'DAILY_TOUR', label: 'Daily Tour' };
-    }
-    return { type: 'SIGHTSEEING_TOUR', label: 'Sightseeing Tour' };
-  }
+  return null;
+}
 
-  if (category === 'ACTIVITY') {
-    return { type: 'ACTIVITY', label: 'Attraction & Activity' };
-  }
-
-  if (category === 'GUIDE') {
-    return { type: 'GUIDE_SERVICE', label: 'Licensed Guide Service' };
-  }
-
-  if (category === 'VISA') {
-    return { type: 'VISA_TASK', label: 'Visa Biometrics / Appointment' };
-  }
-
-  return { type: 'OTHER', label: 'Scheduled Service' };
+/**
+ * Generates a deterministic, clean, readable Schedule ID linked 1:1 to a
+ * Booking Service Item (stable across reordering and moving between days).
+ */
+export function buildStableScheduleId(
+  bookingReference: string,
+  serviceItemId: string,
+  serviceDate: string,
+  suffix?: string
+): string {
+  const refClean = String(bookingReference || 'BK').replace(/[^A-Za-z0-9]/g, '').slice(-6).toUpperCase();
+  const itemTail = String(serviceItemId || 'ITEM').replace(/[^A-Za-z0-9]/g, '').slice(-5).toUpperCase();
+  const dateCompact = String(serviceDate || '').replace(/-/g, '').slice(2); // YYMMDD
+  return suffix
+    ? `SCH-${refClean}-${itemTail}-${dateCompact}-${suffix}`
+    : `SCH-${refClean}-${itemTail}-${dateCompact}`;
 }
 
 /**
  * Computes attention flags for an operational item
  */
-function computeAttentionFlags(item: BookingItem, category: OperationalCategory, booking: Booking): HorizonAttentionFlag[] {
+function computeAttentionFlags(
+  item: BookingItem,
+  category: OperationalCategory,
+  strictCategory: StrictResolvedProductCategory,
+  booking: Booking
+): HorizonAttentionFlag[] {
   const flags: HorizonAttentionFlag[] = [];
+
+  if (strictCategory.categoryReviewRequired) {
+    flags.push({
+      id: 'category-review-required',
+      type: 'CATEGORY_REVIEW_REQUIRED',
+      label: 'Product Category Review Required',
+      description: strictCategory.categoryReviewReason || 'Authoritative Product Management category is missing.',
+      severity: 'critical'
+    });
+  }
 
   // Check supplier allocation
   if (!item.supplierId && !item.supplierName) {
@@ -217,17 +257,6 @@ function computeAttentionFlags(item: BookingItem, category: OperationalCategory,
     }
   }
 
-  // Check price pending
-  if (item.supplierPrice === undefined || item.supplierPrice === null) {
-    flags.push({
-      id: 'price-pending',
-      type: 'PRICE_PENDING',
-      label: 'Nett Price Pending',
-      description: 'Authoritative supplier commercial price has not been recorded.',
-      severity: 'info'
-    });
-  }
-
   // Check voucher
   if (item.voucherStatus === 'Outdated') {
     flags.push({
@@ -251,13 +280,13 @@ function computeAttentionFlags(item: BookingItem, category: OperationalCategory,
 
   // Check transfer specifics
   if (category === 'TRANSFER') {
-    const pickupTime = item.serviceTransferDetails?.pickupTime || item.serviceTime;
+    const pickupTime = item.serviceTransferDetails?.pickupTime || item.pickupTime || item.serviceTime;
     if (!pickupTime) {
       flags.push({
         id: 'missing-pickup-time',
         type: 'MISSING_REPORTING_TIME',
         label: 'Missing Pickup Time',
-        description: 'Reporting / pickup time is not set for this ground transfer.',
+        description: 'Reporting / pickup time is not set for this transfer.',
         severity: 'warning'
       });
     }
@@ -271,27 +300,17 @@ function computeAttentionFlags(item: BookingItem, category: OperationalCategory,
         severity: 'warning'
       });
     }
-    const driver = item.serviceTransferDetails?.driverName;
-    if (!driver && !item.supplierName) {
-      flags.push({
-        id: 'missing-driver',
-        type: 'MISSING_DRIVER',
-        label: 'Driver Not Assigned',
-        description: 'No chauffeur, driver name, or fleet supplier assigned.',
-        severity: 'info'
-      });
-    }
   }
 
-  // Check tour specifics
+  // Check tour / guide start time
   if (category === 'TOUR' || category === 'GUIDE') {
-    const time = item.serviceTime;
+    const time = item.serviceTime || item.startTime;
     if (!time) {
       flags.push({
         id: 'missing-tour-time',
         type: 'MISSING_REPORTING_TIME',
         label: 'Missing Start Time',
-        description: 'Start / meeting time has not been confirmed for this tour.',
+        description: 'Start / meeting time has not been confirmed for this service.',
         severity: 'info'
       });
     }
@@ -311,108 +330,173 @@ function computeAttentionFlags(item: BookingItem, category: OperationalCategory,
   return flags;
 }
 
+export interface ResolveOperationalItemsOptions {
+  products?: Product[];
+  hotels?: Hotel[];
+  includeAllUpcoming?: boolean;
+  ticketCountByServiceItemId?: Map<string, number>;
+}
+
 /**
- * Resolves all operational items from bookings and tasks for a given date or range
+ * Resolves all operational items from bookings and tasks for a given date or
+ * range. Strictly backed by authoritative Service Item service dates and exact
+ * Product Management categories (zero name inference, zero creation-date
+ * fallback, zero duplicate Scheduled Items per serviceItemId+date).
  */
 export function resolveOperationalItems(
   bookings: Booking[],
   calendarTasks: CalendarTask[],
   selectedDate: string,
   isRange: boolean = false,
-  endDate?: string
+  endDate?: string,
+  options?: ResolveOperationalItemsOptions
 ): OperationalItem[] {
   const normSelected = normalizeDate(selectedDate) || selectedDate;
-  const normEnd = isRange && endDate ? (normalizeDate(endDate) || endDate) : normSelected;
+  const normEnd = options?.includeAllUpcoming
+    ? '9999-12-31'
+    : isRange && endDate
+    ? (normalizeDate(endDate) || endDate)
+    : normSelected;
+
+  const productMap = new Map<string, Product>();
+  (options?.products || []).forEach(p => {
+    if (p?.id) productMap.set(p.id, p);
+  });
+
+  const hotelMap = new Map<string, Hotel>();
+  (options?.hotels || []).forEach(h => {
+    if (h?.id) hotelMap.set(h.id, h);
+  });
 
   const itemsList: OperationalItem[] = [];
+  const seenItemDateKeys = new Set<string>();
 
   // 1. Process active bookings and their service items
   bookings.forEach(booking => {
-    // Skip completely deleted bookings
-    if (booking.isDeleted) return;
+    if (!booking || booking.isDeleted || booking.isArchived) return;
 
     const items = booking.items || [];
-    const customerName = booking.customer?.leadTravelerName || 
-                         booking.customer?.name || 
-                         (booking as any).customerName || 
-                         (booking as any).buyerName || 
-                         'Valued Guest';
-    const agentName = booking.agentNameSnapshot || 
-                      booking.agentAgencySnapshot || 
-                      booking.agencyName || 
-                      booking.b2bAgentName;
+    const customerName =
+      booking.customer?.leadTravelerName ||
+      booking.customer?.name ||
+      (booking as any).customerName ||
+      (booking as any).buyerName ||
+      'Guest';
+    const agencyName =
+      booking.agencyName ||
+      booking.customer?.agencyName ||
+      booking.agentAgencySnapshot ||
+      booking.b2bAgentName ||
+      booking.agentNameSnapshot;
 
     items.forEach(item => {
-      // Skip cancelled or removed items if desired
-      if (item.isCancelled) return;
+      if (!item || item.isCancelled) return;
 
-      const category = detectCategory(item);
+      const productRecord = item.productId ? productMap.get(item.productId) || null : null;
+      const hotelRecord = (item.hotelId || item.productId)
+        ? hotelMap.get(item.hotelId || item.productId || '') || null
+        : null;
+
+      const strictCategory = resolveStrictProductCategory(item, productRecord, hotelRecord, {
+        bookingStatus: booking.status,
+        respectConfirmedSnapshot: true
+      });
+      const category = canonicalToOperationalCategory(strictCategory.canonicalCategoryId);
+
       const checkInDate = normalizeDate(item.serviceHotelDetails?.checkInDate || item.serviceDate || item.travelDate);
       const checkOutDate = normalizeDate(item.serviceHotelDetails?.checkOutDate || item.serviceEndDate);
-      const serviceDate = normalizeDate(item.serviceDate || item.travelDate || checkInDate);
+      const serviceDate = resolveAuthoritativeServiceItemDate(item, booking);
 
-      // Check dates to see if this item operates on the target window
+      // NEVER infer from booking.createdAt — skip items without any authoritative service/travel date
+      if (!serviceDate && !checkInDate) return;
+
       const operationalDates: string[] = [];
 
-      if (category === 'HOTEL' && checkInDate && checkOutDate) {
-        // Iterate through dates from checkIn to checkOut
-        const curr = new Date(checkInDate);
-        const end = new Date(checkOutDate);
-        // Safety cap at 30 days
+      if (category === 'HOTEL' && checkInDate && checkOutDate && checkOutDate > checkInDate) {
+        let currStr: string | null = checkInDate;
         let safetyCounter = 0;
-        while (curr <= end && safetyCounter < 30) {
+        while (currStr && currStr <= checkOutDate && safetyCounter < 30) {
           safetyCounter++;
-          const dateStr = curr.toISOString().split('T')[0];
-          if (dateStr >= normSelected && dateStr <= normEnd) {
-            operationalDates.push(dateStr);
+          if (currStr >= normSelected && currStr <= normEnd) {
+            operationalDates.push(currStr);
           }
-          curr.setDate(curr.getDate() + 1);
+          currStr = addDaysToIsoDate(currStr, 1);
         }
       } else if (serviceDate) {
         if (serviceDate >= normSelected && serviceDate <= normEnd) {
           operationalDates.push(serviceDate);
         }
-      } else if (booking.travelStartDate) {
-        // Fallback to booking travel start date
-        const bkStart = normalizeDate(booking.travelStartDate);
-        if (bkStart && bkStart >= normSelected && bkStart <= normEnd) {
-          operationalDates.push(bkStart);
-        }
       }
 
-      // Create an operational item for each matching operational date
       operationalDates.forEach(opDate => {
-        const { type, label } = determineOperationalType(item, category, opDate);
-        const flags = computeAttentionFlags(item, category, booking);
+        const dedupeKey = `${booking.id}::${item.id}::${opDate}`;
+        if (seenItemDateKeys.has(dedupeKey)) return;
+        seenItemDateKeys.add(dedupeKey);
 
-        const reportingTime = item.serviceTransferDetails?.pickupTime || item.serviceTime || undefined;
-        const startTime = item.serviceTime || (type === 'HOTEL_CHECK_IN' ? '15:00' : (type === 'HOTEL_CHECK_OUT' ? '11:00' : undefined));
+        const { type, label } = determineOperationalType(item, strictCategory, opDate);
+        const flags = computeAttentionFlags(item, category, strictCategory, booking);
+
+        const reportingTime = item.serviceTransferDetails?.pickupTime || item.reportingTime || item.pickupTime || item.serviceTime || undefined;
+        const startTime =
+          item.serviceTime ||
+          item.startTime ||
+          (type === 'HOTEL_CHECK_IN' ? '15:00' : type === 'HOTEL_CHECK_OUT' ? '11:00' : undefined);
+
+        const hotelSuffix =
+          type === 'HOTEL_CHECK_IN'
+            ? 'IN'
+            : type === 'HOTEL_CHECK_OUT'
+            ? 'OUT'
+            : type === 'HOTEL_STAY'
+            ? 'STAY'
+            : undefined;
+
+        const scheduleId = buildStableScheduleId(
+          booking.bookingReference,
+          item.serviceItemId || item.id,
+          opDate,
+          hotelSuffix
+        );
+
+        const ticketCount =
+          options?.ticketCountByServiceItemId?.get(item.id) ??
+          options?.ticketCountByServiceItemId?.get(item.serviceItemId || '') ??
+          ((item as any).ticketsCount || 0);
 
         const opItem: OperationalItem = {
           id: `${booking.id}_${item.id}_${opDate}_${type}`,
-          serviceItemId: item.id,
+          scheduleId,
+          serviceItemId: item.serviceItemId || item.id,
+          productId: item.productId,
           bookingId: booking.id,
           bookingReference: booking.bookingReference,
           bookingStatus: booking.status,
           customerName,
           leadPassengerName: customerName,
-          b2bAgentName: agentName,
-          agencyName: booking.agencyName,
+          b2bAgentName: booking.agentNameSnapshot || booking.b2bAgentName,
+          agencyName,
           category,
+          productCategoryLabel: strictCategory.productCategoryLabel,
+          productCategoryId: strictCategory.productCategoryId,
+          categoryReviewRequired: strictCategory.categoryReviewRequired,
+          categoryReviewReason: strictCategory.categoryReviewReason,
+          categoryDriftDetected: strictCategory.categoryDriftDetected,
+          liveProductCategory: strictCategory.liveProductCategory,
           operationalType: type,
           operationalTypeLabel: label,
           title: item.productName || 'Service Item',
           serviceDate: opDate,
           endDate: checkOutDate || undefined,
+          dayNumber: item.daySequence || item.dayNumber,
           reportingTime,
           startTime,
-          endTime: undefined,
+          endTime: item.endTime || undefined,
           destination: item.destinationName || item.destination || booking.destinationName || 'Destination',
-          hub: item.city || item.cityHub || item.hub || booking.hubName || 'City Center',
+          hub: item.cityHub || item.city || item.hub || booking.hubName || '—',
           adults: item.adults ?? (booking.customer?.totalAdults || 1),
           children: item.children ?? (booking.customer?.totalChildren || 0),
           infants: item.infants ?? (booking.customer?.totalInfants || 0),
-          totalPax: item.totalPax || ((item.adults || 1) + (item.children || 0)),
+          totalPax: item.totalPax || (item.adults || booking.customer?.totalAdults || 1) + (item.children || 0),
           supplierId: item.supplierId,
           supplierName: item.supplierNameSnapshot || item.supplierName,
           supplierContact: item.supplierContact || item.supplierPhone,
@@ -423,11 +507,15 @@ export function resolveOperationalItems(
           operationalStatus: item.operationalStatus || 'Confirmed',
           voucherStatus: item.voucherStatus || 'Ready to Generate',
           voucherCode: item.serviceHotelDetails?.voucherCode || item.serviceSightseeingDetails?.voucherCode,
-          pickupLocation: item.serviceTransferDetails?.pickupPoint || item.pickupLocation || (type === 'HOTEL_CHECK_IN' ? item.productName : undefined),
+          pickupLocation:
+            item.serviceTransferDetails?.pickupPoint ||
+            item.pickupLocation ||
+            item.meetingPoint ||
+            (type === 'HOTEL_CHECK_IN' ? item.productName : undefined),
           dropoffLocation: item.serviceTransferDetails?.dropoffPoint || item.dropoffLocation,
           driverName: item.serviceTransferDetails?.driverName,
           driverPhone: item.serviceTransferDetails?.driverPhone,
-          vehicleType: item.serviceTransferDetails?.vehicleType,
+          vehicleType: item.serviceTransferDetails?.vehicleType || item.vehicleType,
           licensePlate: item.serviceTransferDetails?.licensePlate,
           guideName: item.serviceSightseeingDetails?.guideName,
           guidePhone: item.serviceSightseeingDetails?.guidePhone,
@@ -437,13 +525,21 @@ export function resolveOperationalItems(
           hotelConfirmationNumber: item.serviceHotelDetails?.confirmationNumber || item.supplierConfirmationRef,
           hotelCheckInDate: checkInDate || undefined,
           hotelCheckOutDate: checkOutDate || undefined,
-          assignedTeamMember: item.assignedTeamMember || booking.operationalOwnerName || booking.assignedTeamMemberNameSnapshot,
-          assignedTeamMemberId: item.assignedTeamMemberId || booking.assignedTeamMemberId,
-          operationalInstructions: item.operationalInstructions,
+          assignedTeamMember:
+            item.assignedTeamMember ||
+            booking.operationalOwnerName ||
+            booking.assignedTeamMemberNameSnapshot ||
+            (booking as any).accountManagerNameSnapshot,
+          assignedTeamMemberId:
+            item.assignedTeamMemberId ||
+            booking.assignedTeamMemberId ||
+            (booking as any).accountManagerId,
+          operationalInstructions: item.operationalInstructions || item.importantInstructions,
           customerFacingNotes: item.customerFacingNotes,
           internalOpsNotes: item.internalOpsNotes || item.internalNotes,
           supplierPrice: item.supplierPrice,
           supplierCurrency: item.supplierCurrency,
+          ticketCount,
           rawItem: item,
           rawBooking: booking,
           conflicts: [],
@@ -465,55 +561,67 @@ export function resolveOperationalItems(
 
     const taskOpItem: OperationalItem = {
       id: `task_${task.id}_${taskDate}`,
+      scheduleId: buildStableScheduleId(
+        task.bookingReference || matchedBooking?.bookingReference || 'TASK',
+        task.id,
+        taskDate
+      ),
       bookingId: task.bookingId || matchedBooking?.id || '',
-      bookingReference: task.bookingReference || matchedBooking?.bookingReference || 'SYSTEM-TASK',
+      bookingReference: task.bookingReference || matchedBooking?.bookingReference || 'OPS-TASK',
       bookingStatus: matchedBooking?.status || 'CONFIRMED',
       customerName: matchedBooking?.customer?.name || matchedBooking?.customer?.leadTravelerName || 'Operational Task',
-      leadPassengerName: matchedBooking?.customer?.leadTravelerName || 'Guest',
+      leadPassengerName: matchedBooking?.customer?.leadTravelerName || 'Operations',
       b2bAgentName: matchedBooking?.agentNameSnapshot,
+      agencyName: matchedBooking?.agencyName || matchedBooking?.agentAgencySnapshot,
       category: 'TASK',
+      productCategoryLabel: 'Operational Task',
       operationalType: 'OPERATIONAL_TASK',
       operationalTypeLabel: 'Operational Task',
       title: task.title || task.taskName || 'Ground Dispatch Task',
       serviceDate: taskDate,
       startTime: task.startTime || task.dueTime,
       reportingTime: task.dueTime,
-      destination: matchedBooking?.destinationName || 'Operations Center',
-      hub: matchedBooking?.hubName || 'Ground Ops',
+      destination: matchedBooking?.destinationName || 'Operations',
+      hub: matchedBooking?.hubName || '—',
       adults: matchedBooking?.customer?.totalAdults || 1,
       children: matchedBooking?.customer?.totalChildren || 0,
       infants: 0,
       totalPax: matchedBooking?.customer?.totalAdults || 1,
       supplierName: task.supplierId ? 'Linked Supplier' : undefined,
+      supplierConfirmationStatus: 'N/A',
       operationalStatus: 'Pending',
       voucherStatus: 'N/A',
       assignedTeamMember: task.assignedToName,
       assignedTeamMemberId: task.assignedTo,
       operationalInstructions: task.description,
-      rawBooking: matchedBooking || ({
-        id: task.bookingId || 'sys-bkg',
-        bookingReference: task.bookingReference || 'SYSTEM',
-        status: 'CONFIRMED',
-        currency: 'USD',
-        totalAmount: 0,
-        createdAt: new Date().toISOString(),
-        updatedAt: new Date().toISOString()
-      } as any),
+      rawBooking:
+        matchedBooking ||
+        ({
+          id: task.bookingId || 'sys-bkg',
+          bookingReference: task.bookingReference || 'SYSTEM',
+          status: 'CONFIRMED',
+          currency: 'USD',
+          totalAmount: 0,
+          createdAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString()
+        } as any),
       rawTask: task,
       conflicts: [],
-      attentionFlags: [{
-        id: `task-flag-${task.id}`,
-        type: 'UNASSIGNED_OWNER',
-        label: task.slaStatus === 'SLA_BREACHED' ? 'SLA Breached' : 'Due Today',
-        description: task.description || 'Task requires action today.',
-        severity: task.slaStatus === 'SLA_BREACHED' ? 'critical' : 'warning'
-      }]
+      attentionFlags: [
+        {
+          id: `task-flag-${task.id}`,
+          type: 'UNASSIGNED_OWNER',
+          label: task.slaStatus === 'SLA_BREACHED' ? 'SLA Breached' : 'Task Due',
+          description: task.description || 'Operational task due on this date.',
+          severity: task.slaStatus === 'SLA_BREACHED' ? 'critical' : 'warning'
+        }
+      ]
     };
 
     itemsList.push(taskOpItem);
   });
 
-  // 3. Compute Conflict and Feasibility Checks across items for the same booking on the same date
+  // 3. Compute Conflict Checks across items for the same booking on the same date
   const itemsByBookingDate = new Map<string, OperationalItem[]>();
   itemsList.forEach(item => {
     if (!item.bookingId) return;
@@ -532,76 +640,46 @@ export function resolveOperationalItems(
         const a = group[i];
         const b = group[j];
 
-        // Conflict check: Check time overlap if both have start/reporting times
         const timeA = a.startTime || a.reportingTime;
         const timeB = b.startTime || b.reportingTime;
 
-        if (timeA && timeB) {
+        if (timeA && timeB && /^\d{1,2}:\d{2}/.test(timeA) && /^\d{1,2}:\d{2}/.test(timeB)) {
           const [hA, mA] = timeA.split(':').map(Number);
           const [hB, mB] = timeB.split(':').map(Number);
           const minA = hA * 60 + mA;
           const minB = hB * 60 + mB;
 
-          // If services start within 30 minutes of each other (excluding hotel check-in/out if not conflicting)
           const isHotel = a.category === 'HOTEL' || b.category === 'HOTEL';
           if (!isHotel && Math.abs(minA - minB) < 45) {
-            const conflictA: HorizonConflict = {
+            a.conflicts.push({
               id: `conflict-${a.id}-${b.id}`,
               type: 'OVERLAPPING_TIME',
               title: 'Schedule Conflict',
-              message: `Service starts at ${timeA}, conflicting with "${b.title}" scheduled at ${timeB}.`,
+              message: `Service starts at ${timeA}, overlapping with "${b.title}" at ${timeB}.`,
               severity: 'critical',
               conflictingItemRef: b.bookingReference,
               conflictingItemTitle: b.title
-            };
-            const conflictB: HorizonConflict = {
+            });
+            b.conflicts.push({
               id: `conflict-${b.id}-${a.id}`,
               type: 'OVERLAPPING_TIME',
               title: 'Schedule Conflict',
-              message: `Service starts at ${timeB}, conflicting with "${a.title}" scheduled at ${timeA}.`,
+              message: `Service starts at ${timeB}, overlapping with "${a.title}" at ${timeA}.`,
               severity: 'critical',
               conflictingItemRef: a.bookingReference,
               conflictingItemTitle: a.title
-            };
-            a.conflicts.push(conflictA);
-            b.conflicts.push(conflictB);
-          }
-
-          // Hotel Check-out vs Airport Departure Transfer check:
-          if (a.operationalType === 'HOTEL_CHECK_OUT' && b.operationalType === 'AIRPORT_TRANSFER') {
-            if (minB < minA - 60) {
-              // Transfer scheduled way before check-out time (informational)
-            } else if (minA > minB) {
-              // Hotel check-out after transfer departure!
-              const c: HorizonConflict = {
-                id: `conflict-seq-${a.id}`,
-                type: 'SEQUENCING_ANOMALY',
-                title: 'Sequencing Anomaly',
-                message: `Transfer is scheduled at ${timeB}, but standard check-out is set for ${timeA}.`,
-                severity: 'warning',
-                conflictingItemRef: b.bookingReference,
-                conflictingItemTitle: b.title
-              };
-              a.conflicts.push(c);
-            }
+            });
           }
         }
       }
     }
   });
 
-  // 4. Sort Items:
-  // 1. Service Date
-  // 2. Start Time or Reporting Time
-  // 3. Category Priority (Transfers & Check-ins early)
-  // 4. Booking Reference
+  // 4. Deterministic Sort: Service Date -> Time -> Booking Reference -> Title
   return itemsList.sort((a, b) => {
-    // 1. Date
     if (a.serviceDate !== b.serviceDate) {
       return a.serviceDate.localeCompare(b.serviceDate);
     }
-
-    // 2. Has Time vs No Time (Timed items first)
     const timeA = a.startTime || a.reportingTime;
     const timeB = b.startTime || b.reportingTime;
     if (timeA && !timeB) return -1;
@@ -609,29 +687,16 @@ export function resolveOperationalItems(
     if (timeA && timeB && timeA !== timeB) {
       return timeA.localeCompare(timeB);
     }
-
-    // 3. Category Priority
-    const catPriority: Record<OperationalCategory, number> = {
-      TRANSFER: 1,
-      HOTEL: 2,
-      TOUR: 3,
-      ACTIVITY: 4,
-      GUIDE: 5,
-      VISA: 6,
-      TASK: 7,
-      OTHER: 8
-    };
-    const pA = catPriority[a.category] || 9;
-    const pB = catPriority[b.category] || 9;
-    if (pA !== pB) return pA - pB;
-
-    // 4. Booking Reference
-    return a.bookingReference.localeCompare(b.bookingReference);
+    const refCmp = String(a.bookingReference || a.bookingId || '').localeCompare(
+      String(b.bookingReference || b.bookingId || '')
+    );
+    if (refCmp !== 0) return refCmp;
+    return String(a.title || '').localeCompare(String(b.title || ''));
   });
 }
 
 /**
- * Computes daily summary metrics for the given operational items
+ * Computes summary metrics for the given operational items
  */
 export function calculateDailyMetrics(items: OperationalItem[]): HorizonDailyMetrics {
   const metrics: HorizonDailyMetrics = {
@@ -651,22 +716,29 @@ export function calculateDailyMetrics(items: OperationalItem[]): HorizonDailyMet
     completed: 0,
     cancelled: 0,
     itemsRequiringAttention: 0,
-    conflictsCount: 0
+    conflictsCount: 0,
+    categoryReviewCount: 0
   };
 
   items.forEach(item => {
-    // Category metrics
     if (item.operationalType === 'HOTEL_CHECK_IN') metrics.hotelCheckIns++;
     else if (item.operationalType === 'HOTEL_CHECK_OUT') metrics.hotelCheckOuts++;
     else if (item.operationalType === 'HOTEL_STAY') metrics.hotelStays++;
 
     if (item.category === 'TRANSFER') metrics.transfers++;
-    if (item.category === 'TOUR' || item.category === 'ACTIVITY' || item.category === 'GUIDE') {
+    if (
+      item.category === 'TOUR' ||
+      item.category === 'ACTIVITY' ||
+      item.category === 'GUIDE' ||
+      item.category === 'YACHT' ||
+      item.category === 'FERRY' ||
+      item.category === 'RAIL' ||
+      item.category === 'RESTAURANT'
+    ) {
       metrics.activitiesAndTours++;
     }
     if (item.category === 'VISA' || item.category === 'TASK') metrics.visasAndTasks++;
 
-    // Operational Status metrics
     const opStatus = (item.operationalStatus || '').toLowerCase();
     const confStatus = (item.supplierConfirmationStatus || '').toLowerCase();
 
@@ -681,7 +753,6 @@ export function calculateDailyMetrics(items: OperationalItem[]): HorizonDailyMet
     if (opStatus.includes('completed') || opStatus.includes('finished')) metrics.completed++;
     if (opStatus.includes('cancelled')) metrics.cancelled++;
 
-    // Missing dependencies
     if (!item.supplierId && !item.supplierName && item.category !== 'TASK') {
       metrics.missingSuppliers++;
     }
@@ -689,21 +760,14 @@ export function calculateDailyMetrics(items: OperationalItem[]): HorizonDailyMet
       metrics.missingVouchers++;
     }
 
-    // Attention & Conflicts
-    if (item.attentionFlags.length > 0) {
-      metrics.itemsRequiringAttention++;
-    }
-    if (item.conflicts.length > 0) {
-      metrics.conflictsCount++;
-    }
+    if (item.attentionFlags.length > 0) metrics.itemsRequiringAttention++;
+    if (item.conflicts.length > 0) metrics.conflictsCount++;
+    if (item.categoryReviewRequired) metrics.categoryReviewCount++;
   });
 
   return metrics;
 }
 
-/**
- * Groups items into time slots for the Timeline view
- */
 export interface TimeSlotGroup {
   id: string;
   label: string;
@@ -721,26 +785,22 @@ export function groupItemsByTimeSlot(items: OperationalItem[]): TimeSlotGroup[] 
 
   items.forEach(item => {
     const time = item.startTime || item.reportingTime;
-    if (!time) {
+    if (!time || !/^\d{1,2}:\d{2}/.test(time)) {
       untimed.push(item);
       return;
     }
 
     const [h] = time.split(':').map(Number);
-    if (h < 12) {
-      morning.push(item);
-    } else if (h < 17) {
-      afternoon.push(item);
-    } else {
-      evening.push(item);
-    }
+    if (h < 12) morning.push(item);
+    else if (h < 17) afternoon.push(item);
+    else evening.push(item);
   });
 
   return [
     {
       id: 'morning',
       label: 'Morning Operations',
-      subLabel: 'Early pickups, morning tours & check-outs',
+      subLabel: 'Early pickups, morning services & check-outs',
       timeRange: '05:00 - 11:59',
       iconName: 'sun',
       items: morning
@@ -748,7 +808,7 @@ export function groupItemsByTimeSlot(items: OperationalItem[]): TimeSlotGroup[] 
     {
       id: 'afternoon',
       label: 'Afternoon Operations',
-      subLabel: 'Midday arrivals, hotel check-ins & excursions',
+      subLabel: 'Midday arrivals, hotel check-ins & scheduled tours',
       timeRange: '12:00 - 16:59',
       iconName: 'cloud-sun',
       items: afternoon
@@ -756,15 +816,15 @@ export function groupItemsByTimeSlot(items: OperationalItem[]): TimeSlotGroup[] 
     {
       id: 'evening',
       label: 'Evening & Night Operations',
-      subLabel: 'Dinner cruises, late flights & night chauffeurs',
+      subLabel: 'Dinner services, late arrivals & evening dispatches',
       timeRange: '17:00 - 23:59',
       iconName: 'moon',
       items: evening
     },
     {
       id: 'untimed',
-      label: 'Time Not Specified / Flexible',
-      subLabel: 'Attractions, open vouchers, in-house stays & pending schedules',
+      label: 'Flexible / Time Pending',
+      subLabel: 'Open-time tickets, stays & services awaiting reporting time',
       timeRange: 'Flexible',
       iconName: 'clock',
       items: untimed
@@ -773,48 +833,43 @@ export function groupItemsByTimeSlot(items: OperationalItem[]): TimeSlotGroup[] 
 }
 
 /**
- * Formats a clean text dispatch message for copying to clipboard (WhatsApp / SMS)
+ * Formats a clean text dispatch manifest for copying to clipboard
  */
 export function formatDispatchManifestMessage(item: OperationalItem): string {
   const lines: string[] = [];
-  lines.push(`🚩 *THEUNBOUND GROUND DISPATCH MANIFEST*`);
-  lines.push(`📅 Date: ${item.serviceDate}`);
+  lines.push(`THEUNBOUND GROUND DISPATCH MANIFEST`);
+  lines.push(`Schedule ID: ${item.scheduleId}`);
+  lines.push(`Date: ${item.serviceDate}`);
   if (item.reportingTime || item.startTime) {
-    lines.push(`⏰ Time: ${item.reportingTime ? `Pickup ${item.reportingTime}` : `Start ${item.startTime}`}`);
+    lines.push(`Time: ${item.reportingTime ? `Pickup ${item.reportingTime}` : `Start ${item.startTime}`}`);
   }
-  lines.push(`🏷️ Service: ${item.title}`);
-  lines.push(`📋 Booking Ref: #${item.bookingReference}`);
-  lines.push(`👤 Lead Guest: ${item.customerName} (${item.totalPax} Pax: ${item.adults}A/${item.children}C)`);
-  if (item.b2bAgentName) {
-    lines.push(`🏢 Booking Agency: ${item.b2bAgentName}`);
+  lines.push(`Service: ${item.title}`);
+  lines.push(`Product Category: ${item.productCategoryLabel}`);
+  lines.push(`Booking Ref: #${item.bookingReference}`);
+  lines.push(`Lead Guest: ${item.leadPassengerName} (${item.totalPax} Pax: ${item.adults}A/${item.children}C)`);
+  if (item.agencyName) {
+    lines.push(`Agency: ${item.agencyName}`);
   }
-
   if (item.pickupLocation) {
-    lines.push(`📍 Pickup: ${item.pickupLocation}`);
+    lines.push(`Pickup / Meeting: ${item.pickupLocation}`);
   }
   if (item.dropoffLocation) {
-    lines.push(`🏁 Drop-off: ${item.dropoffLocation}`);
+    lines.push(`Drop-off: ${item.dropoffLocation}`);
   }
-
   if (item.driverName) {
-    lines.push(`🚗 Chauffeur: ${item.driverName} ${item.driverPhone ? `(${item.driverPhone})` : ''}`);
+    lines.push(`Chauffeur: ${item.driverName} ${item.driverPhone ? `(${item.driverPhone})` : ''}`);
   }
   if (item.vehicleType) {
-    lines.push(`🚘 Vehicle: ${item.vehicleType} ${item.licensePlate ? `[${item.licensePlate}]` : ''}`);
+    lines.push(`Vehicle: ${item.vehicleType} ${item.licensePlate ? `[${item.licensePlate}]` : ''}`);
   }
-
   if (item.guideName) {
-    lines.push(`🗣️ Guide: ${item.guideName} ${item.guidePhone ? `(${item.guidePhone})` : ''} [${item.tourLanguage || 'English'}]`);
+    lines.push(`Guide: ${item.guideName} ${item.guidePhone ? `(${item.guidePhone})` : ''} [${item.tourLanguage || 'English'}]`);
   }
-
   if (item.supplierName) {
-    lines.push(`🤝 Supplier: ${item.supplierName} ${item.supplierConfirmationRef ? `(Ref: ${item.supplierConfirmationRef})` : ''}`);
+    lines.push(`Supplier: ${item.supplierName} ${item.supplierConfirmationRef ? `(Ref: ${item.supplierConfirmationRef})` : ''}`);
   }
-
   if (item.operationalInstructions) {
-    lines.push(`📝 Instructions: ${item.operationalInstructions}`);
+    lines.push(`Instructions: ${item.operationalInstructions}`);
   }
-
-  lines.push(`📞 Operations Support: +971 4 200 8900 | TheUnbound DMC Operations Desk`);
   return lines.join('\n');
 }
