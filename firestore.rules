@@ -3171,5 +3171,55 @@ service cloud.firestore {
         request.resource.data.createdAt == resource.data.createdAt;
       allow delete: if isValidId(orderId) && isMasterAdmin();
     }
+
+    // =========================================================================
+    // REAL-TIME B2B AGENT PRESENCE SESSIONS (STRICT UID ISOLATION)
+    // =========================================================================
+    function isValidB2BAgentPresenceSession(data, expectedSessionId) {
+      return data is map &&
+        data.keys().hasOnly([
+          'id', 'sessionId', 'uid', 'status',
+          'agentName', 'agencyId', 'agencyName', 'email',
+          'deviceLabel', 'browser', 'os',
+          'startedAt', 'lastHeartbeatAt', 'lastActivityAt', 'expiresAt', 'disconnectedAt'
+        ]) &&
+        data.id is string && data.id == expectedSessionId &&
+        data.sessionId is string && data.sessionId == expectedSessionId &&
+        data.uid is string && data.uid.size() > 0 && data.uid.size() <= 128 &&
+        data.status in ['ONLINE', 'OFFLINE'] &&
+        (!('agentName' in data) || (data.agentName is string && data.agentName.size() <= 160)) &&
+        (!('agencyId' in data) || (data.agencyId is string && data.agencyId.size() <= 128)) &&
+        (!('agencyName' in data) || (data.agencyName is string && data.agencyName.size() <= 180)) &&
+        (!('email' in data) || (data.email is string && data.email.size() <= 200)) &&
+        (!('deviceLabel' in data) || (data.deviceLabel is string && data.deviceLabel.size() <= 120)) &&
+        (!('browser' in data) || (data.browser is string && data.browser.size() <= 64)) &&
+        (!('os' in data) || (data.os is string && data.os.size() <= 64)) &&
+        (!('startedAt' in data) || (data.startedAt is string && data.startedAt.size() <= 64)) &&
+        data.lastHeartbeatAt is string && data.lastHeartbeatAt.size() > 0 && data.lastHeartbeatAt.size() <= 64 &&
+        (!('lastActivityAt' in data) || (data.lastActivityAt is string && data.lastActivityAt.size() <= 64)) &&
+        data.expiresAt is string && data.expiresAt.size() > 0 && data.expiresAt.size() <= 64 &&
+        (!('disconnectedAt' in data) || data.disconnectedAt == null || (data.disconnectedAt is string && data.disconnectedAt.size() <= 64));
+    }
+
+    match /b2b_agent_presence_sessions/{sessionId} {
+      allow get: if isValidId(sessionId) && (
+        isInternalUser() ||
+        (isAuthenticated() && resource.data.uid == request.auth.uid)
+      );
+      allow list: if isInternalUser();
+      allow create: if isValidId(sessionId) &&
+        isAuthenticated() &&
+        request.resource.data.uid == request.auth.uid &&
+        isValidB2BAgentPresenceSession(request.resource.data, sessionId);
+      allow update: if isValidId(sessionId) &&
+        isAuthenticated() &&
+        request.resource.data.uid == request.auth.uid &&
+        resource.data.uid == request.auth.uid &&
+        isValidB2BAgentPresenceSession(request.resource.data, sessionId);
+      allow delete: if isValidId(sessionId) && (
+        isMasterAdmin() ||
+        (isAuthenticated() && resource.data.uid == request.auth.uid)
+      );
+    }
   }
 }

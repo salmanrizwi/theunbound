@@ -13,7 +13,9 @@ import { GoogleCalendarPanel } from './integrations/GoogleCalendarPanel';
 import { AuditGovernanceView } from './integrations/AuditGovernanceView';
 import { IntegrationSetupWizard } from './integrations/IntegrationSetupWizard';
 import { TechnicalGlossaryModal } from './integrations/TechnicalGlossaryModal';
+import { DashboardAgentActivitySettingsPanel } from './integrations/DashboardAgentActivitySettingsPanel';
 import { 
+  Activity,
   Database, 
   Mail, 
   Calendar, 
@@ -27,16 +29,21 @@ import {
   Wrench
 } from 'lucide-react';
 
+type TabType = 'DASHBOARD' | 'DASHBOARD_ACTIVITY' | 'FIRESTORE' | 'GMAIL' | 'CALENDAR' | 'AUDIT' | 'WIZARD';
+
 interface IntegrationsManagerProps {
   currentUser: User | null;
+  initialTab?: TabType;
 }
 
-type TabType = 'DASHBOARD' | 'FIRESTORE' | 'GMAIL' | 'CALENDAR' | 'AUDIT' | 'WIZARD';
-
-export const IntegrationsManager: React.FC<IntegrationsManagerProps> = ({ currentUser }) => {
+export const IntegrationsManager: React.FC<IntegrationsManagerProps> = ({ currentUser, initialTab = 'DASHBOARD' }) => {
   const hubService = IntegrationsHubService.getInstance();
 
-  const [activeTab, setActiveTab] = useState<TabType>('DASHBOARD');
+  const [activeTab, setActiveTab] = useState<TabType>(initialTab);
+
+  useEffect(() => {
+    setActiveTab(initialTab);
+  }, [initialTab]);
   const [summaries, setSummaries] = useState<IntegrationSummaryItem[]>([]);
   const [healthReport, setHealthReport] = useState<DatabaseHealthScoreReport | null>(null);
   const [isLoading, setIsLoading] = useState(true);
@@ -79,6 +86,7 @@ export const IntegrationsManager: React.FC<IntegrationsManagerProps> = ({ curren
 
   const navTabs = [
     { id: 'DASHBOARD' as TabType, label: 'Overview Dashboard', icon: LayoutDashboard },
+    { id: 'DASHBOARD_ACTIVITY' as TabType, label: 'Dashboard & Agent Activity', icon: Activity },
     { id: 'FIRESTORE' as TabType, label: 'Firestore / Database', icon: Database, badge: healthReport && healthReport.totalIssuesCount > 0 ? `${healthReport.totalIssuesCount}` : undefined },
     { id: 'GMAIL' as TabType, label: 'Gmail Operations', icon: Mail },
     { id: 'CALENDAR' as TabType, label: 'Google Calendar & SLAs', icon: Calendar },
@@ -139,6 +147,10 @@ export const IntegrationsManager: React.FC<IntegrationsManagerProps> = ({ curren
           onOpenGlossary={() => setIsGlossaryOpen(true)}
           currentUser={currentUser}
         />
+      )}
+
+      {activeTab === 'DASHBOARD_ACTIVITY' && (
+        <DashboardAgentActivitySettingsPanel currentUser={currentUser} />
       )}
 
       {activeTab === 'FIRESTORE' && (

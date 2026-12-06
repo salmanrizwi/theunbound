@@ -7,6 +7,7 @@ import { db as firestoreDb } from './firebase';
  */
 export type DashboardSectionId =
   | 'key_business_metrics'
+  | 'b2b_agent_activity'
   | 'needs_attention'
   | 'business_performance'
   | 'financial_snapshot'
@@ -56,6 +57,14 @@ export const DASHBOARD_SECTION_DEFINITIONS: ReadonlyArray<DashboardSectionDefini
     id: 'key_business_metrics',
     title: 'Operations & Business Command Centre',
     description: 'Authoritative business KPIs, transactional volumes, confirmed revenue, and partner health.',
+    defaultColumnSpan: 'full',
+    defaultExpanded: true,
+    denseDataVisual: true
+  },
+  {
+    id: 'b2b_agent_activity',
+    title: 'B2B Agent Activity & Performance',
+    description: 'Monitor live agent activity, account registrations and booking performance.',
     defaultColumnSpan: 'full',
     defaultExpanded: true,
     denseDataVisual: true

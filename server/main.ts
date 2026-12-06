@@ -26,6 +26,7 @@ import { createAdminBookingOrderRouter } from "./bookingOrderService";
 import { createAdminServiceItemTicketRouter } from "./serviceItemTicketAuthService";
 import { createAdminLeadManagementRouter } from "./leadManagementService";
 import { createAdminQuotationMasterRouter } from "./quotationMasterService";
+import { createPresenceRouter, createAdminB2BAgentActivityRouter } from "./b2bAgentActivityService";
 
 // Prevent unexpected unhandled crashes
 process.on('unhandledRejection', (reason) => {
@@ -129,6 +130,10 @@ export async function startServer() {
 
       // Secure Server-Side Paginated Quotation Master Records Summary & Status Router
       app.use("/api/admin/quotations", createAdminQuotationMasterRouter());
+
+      // Secure Server-Side Real-Time B2B Agent Presence & Admin Activity Analytics Routers
+      app.use("/api/presence", createPresenceRouter());
+      app.use("/api/admin/agent-activity", createAdminB2BAgentActivityRouter());
 
       // Centralized Live XE.com FX Currency Engine Router
       app.use("/api/fx", createFXRouter());

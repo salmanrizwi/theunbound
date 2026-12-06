@@ -39,12 +39,17 @@ export interface DashboardNavigationFilter {
   bookingAccountManager?: string;
   bookingDeskSection?: string;
   bookingViewMode?: 'PIPELINE' | 'HORIZON';
+  bookingSearch?: string;
   taskAssigneeUid?: string;
   taskAssigneeEmail?: string;
   taskAssigneeName?: string;
   taskQuickFilter?: 'ALL' | 'PENDING' | 'OVERDUE' | 'TODAY' | 'UNASSIGNED';
   quoteFilter?: 'ALL' | 'DRAFT' | 'SHARED' | 'CONVERTED';
   agentFilter?: 'ALL' | 'ACTIVE' | 'PENDING';
+  userRoleFilter?: string;
+  userStatusFilter?: string;
+  userCreatedFrom?: string;
+  userCreatedTo?: string;
   supplierFilter?: 'ALL' | 'ACTIVE' | 'PENDING';
 }
 

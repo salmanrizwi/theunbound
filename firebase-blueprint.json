@@ -1930,6 +1930,52 @@
         "createdAt": { "type": "string", "required": true, "maxLength": 64 },
         "updatedAt": { "type": "string", "required": true, "maxLength": 64 }
       }
+    },
+    "B2BAgentPresenceSession": {
+      "collection": "b2b_agent_presence_sessions",
+      "description": "Real-time server-validated presence sessions for active authenticated B2B Agents (UID + per-tab/device session isolation; zero credentials/tokens stored).",
+      "fields": {
+        "id": { "type": "string", "required": true, "maxLength": 128 },
+        "sessionId": { "type": "string", "required": true, "maxLength": 128 },
+        "uid": { "type": "string", "required": true, "maxLength": 128 },
+        "status": { "type": "string", "required": true, "enum": ["ONLINE", "OFFLINE"] },
+        "agentName": { "type": "string", "required": false, "maxLength": 160 },
+        "agencyId": { "type": "string", "required": false, "maxLength": 128 },
+        "agencyName": { "type": "string", "required": false, "maxLength": 180 },
+        "email": { "type": "string", "required": false, "maxLength": 200 },
+        "deviceLabel": { "type": "string", "required": false, "maxLength": 120 },
+        "browser": { "type": "string", "required": false, "maxLength": 64 },
+        "os": { "type": "string", "required": false, "maxLength": 64 },
+        "startedAt": { "type": "string", "required": false, "maxLength": 64 },
+        "lastHeartbeatAt": { "type": "string", "required": true, "maxLength": 64 },
+        "lastActivityAt": { "type": "string", "required": false, "maxLength": 64 },
+        "expiresAt": { "type": "string", "required": true, "maxLength": 64 },
+        "disconnectedAt": { "type": "string", "required": false, "maxLength": 64 }
+      }
+    },
+    "DashboardAgentActivitySettings": {
+      "collection": "system_settings",
+      "documentId": "dashboard_agent_activity",
+      "description": "Admin-configurable presence, reporting, timezone, and dashboard display settings for B2B Agent Activity & Performance.",
+      "fields": {
+        "presenceEnabled": { "type": "boolean", "required": true },
+        "heartbeatIntervalSeconds": { "type": "number", "required": true },
+        "inactivityTimeoutMinutes": { "type": "number", "required": true },
+        "staleSessionExpiryMinutes": { "type": "number", "required": true },
+        "liveUserVisibilityRoles": { "type": "array", "required": true },
+        "defaultDateRange": { "type": "string", "required": true, "enum": ["TODAY", "THIS_WEEK", "THIS_MONTH"] },
+        "businessTimezone": { "type": "string", "required": true, "maxLength": 64 },
+        "bookingDateBasis": { "type": "string", "required": true, "enum": ["CREATED_AT", "CONFIRMED_AT"] },
+        "includeCancelledBookings": { "type": "boolean", "required": true },
+        "showBookingValueColumn": { "type": "boolean", "required": true },
+        "metricVisibilityRoles": { "type": "array", "required": true },
+        "sectionEnabled": { "type": "boolean", "required": true },
+        "defaultExpanded": { "type": "boolean", "required": true },
+        "defaultColumnSpan": { "type": "string", "required": true, "enum": ["full", "half"] },
+        "updatedAt": { "type": "string", "required": false, "maxLength": 64 },
+        "updatedByUid": { "type": "string", "required": false, "maxLength": 128 },
+        "updatedByName": { "type": "string", "required": false, "maxLength": 160 }
+      }
     }
   }
 }

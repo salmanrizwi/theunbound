@@ -1671,9 +1671,27 @@ export const AdminCMSHub: React.FC<AdminCMSHubProps> = ({
                   onNavigateToBooking={(bookingId) => handleNavigate('BOOKING_MANAGEMENT', 'BOOKINGS', bookingId)}
                 />
               )}
-              {(!activeSubTab || activeSubTab === 'PERMISSIONS') && <UserApprovalAccessManager initialTab="PERMISSIONS" />}
-              {activeSubTab === 'USERS_ACCESS' && <UserApprovalAccessManager initialTab="USERS_ACCESS" />}
-              {activeSubTab === 'COMPANIES' && <UserApprovalAccessManager initialTab="COMPANIES" />}
+              {(!activeSubTab || activeSubTab === 'PERMISSIONS') && (
+                <UserApprovalAccessManager
+                  initialTab="PERMISSIONS"
+                  initialFilterPreset={dashboardFilterPreset}
+                  onConsumeFilterPreset={() => setDashboardFilterPreset(null)}
+                />
+              )}
+              {activeSubTab === 'USERS_ACCESS' && (
+                <UserApprovalAccessManager
+                  initialTab="USERS_ACCESS"
+                  initialFilterPreset={dashboardFilterPreset}
+                  onConsumeFilterPreset={() => setDashboardFilterPreset(null)}
+                />
+              )}
+              {activeSubTab === 'COMPANIES' && (
+                <UserApprovalAccessManager
+                  initialTab="COMPANIES"
+                  initialFilterPreset={dashboardFilterPreset}
+                  onConsumeFilterPreset={() => setDashboardFilterPreset(null)}
+                />
+              )}
               {activeSubTab === 'ROSTER' && <RosterAdminManager products={products} />}
               {activeSubTab === 'SUPPLIERS' && (
                 <SupplierManager
@@ -1744,8 +1762,11 @@ export const AdminCMSHub: React.FC<AdminCMSHubProps> = ({
                 <AdminActivityCenter onNavigate={handleNavigate} currentUser={currentUser} />
               )}
               {activeSubTab === 'DATA_SYNC_AUDIT' && <DataSyncAuditViewer currentUser={currentUser} />}
-              {activeSubTab === 'INTEGRATIONS_HUB' && (
-                <IntegrationsManager currentUser={currentUser} />
+              {(activeSubTab === 'INTEGRATIONS_HUB' || activeSubTab === 'DASHBOARD_ACTIVITY') && (
+                <IntegrationsManager
+                  currentUser={currentUser}
+                  initialTab={activeSubTab === 'DASHBOARD_ACTIVITY' ? 'DASHBOARD_ACTIVITY' : 'DASHBOARD'}
+                />
               )}
               {activeSubTab === 'FIRESTORE_DIAGNOSTICS' && <FirestoreDiagnosticsViewer />}
               {activeSubTab === 'AUDIT_TRAIL' && <AuditTrailViewer />}

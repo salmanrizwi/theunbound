@@ -26,6 +26,7 @@ import {
   resolveUserAccountManager
 } from '../../services/accountManagerService';
 import { cashbackService } from '../../services/cashbackService';
+import type { DashboardNavigationFilter } from '../../services/dashboardMetricsService';
 import { 
   Users, 
   ShieldCheck, 
@@ -73,10 +74,14 @@ import {
 
 interface UserApprovalAccessManagerProps {
   initialTab?: 'USERS_ACCESS' | 'PERMISSIONS' | 'COMPANIES' | 'AM_AUDIT' | 'CART_ISOLATION';
+  initialFilterPreset?: DashboardNavigationFilter | null;
+  onConsumeFilterPreset?: () => void;
 }
 
 export const UserApprovalAccessManager: React.FC<UserApprovalAccessManagerProps> = ({ 
-  initialTab = 'PERMISSIONS' 
+  initialTab = 'PERMISSIONS',
+  initialFilterPreset,
+  onConsumeFilterPreset
 }) => {
   const db = AppDatabase.getInstance();
   const { user: currentUser } = useAuth();
@@ -94,8 +99,29 @@ export const UserApprovalAccessManager: React.FC<UserApprovalAccessManagerProps>
   const [accessFilter, setAccessFilter] = useState<string>('ALL'); // ALL, B2B_QUOTE, BUYER_QUOTE, CMS_ENABLED, CMS_DISABLED
   const [selectedAccountManagerFilter, setSelectedAccountManagerFilter] = useState<string>('ALL'); // ALL | UNASSIGNED | <teamMemberUid>
   const [selectedAgencyFilter, setSelectedAgencyFilter] = useState<string>('ALL');
+  const [registrationDateFrom, setRegistrationDateFrom] = useState<string>('');
+  const [registrationDateTo, setRegistrationDateTo] = useState<string>('');
   const [savedSuccess, setSavedSuccess] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+
+  // Apply additive dashboard drilldown filters (e.g., from B2B Agent Activity & Performance cards)
+  useEffect(() => {
+    if (!initialFilterPreset) return;
+    if (initialFilterPreset.userRoleFilter) {
+      setSelectedRole(initialFilterPreset.userRoleFilter);
+    }
+    if (initialFilterPreset.userStatusFilter) {
+      setSelectedStatus(initialFilterPreset.userStatusFilter);
+    }
+    if (initialFilterPreset.userCreatedFrom !== undefined || initialFilterPreset.userCreatedTo !== undefined) {
+      setRegistrationDateFrom(initialFilterPreset.userCreatedFrom || '');
+      setRegistrationDateTo(initialFilterPreset.userCreatedTo || '');
+    } else if (initialFilterPreset.userRoleFilter || initialFilterPreset.userStatusFilter) {
+      setRegistrationDateFrom('');
+      setRegistrationDateTo('');
+    }
+    onConsumeFilterPreset?.();
+  }, [initialFilterPreset, onConsumeFilterPreset]);
 
   // Modal State
   const [selectedUserForModal, setSelectedUserForModal] = useState<User | null>(null);
@@ -527,9 +553,34 @@ export const UserApprovalAccessManager: React.FC<UserApprovalAccessManagerProps>
       (u.companyName && u.companyName.toLowerCase().includes(searchQuery.toLowerCase())) ||
       (u.accountManagerName && u.accountManagerName.toLowerCase().includes(searchQuery.toLowerCase()));
     
-    const matchesRole = selectedRole === 'ALL' || u.role === selectedRole;
+    const matchesRole =
+      selectedRole === 'ALL' ||
+      u.role === selectedRole ||
+      (selectedRole === 'B2B_AGENT' && u.role === 'AGENT');
     const userStatus = u.approvalStatus || 'APPROVED';
-    const matchesStatus = selectedStatus === 'ALL' || userStatus === selectedStatus;
+    const matchesStatus =
+      selectedStatus === 'ALL' ||
+      (selectedStatus === 'APPROVED'
+        ? userStatus === 'APPROVED' && (u as any).isDeactivated !== true && (u as any).isDeleted !== true
+        : userStatus === selectedStatus);
+
+    let matchesRegistrationDate = true;
+    if (registrationDateFrom || registrationDateTo) {
+      const createdRaw = u.createdAt || (u as any).registeredAt || '';
+      const createdDateOnly = typeof createdRaw === 'string' && createdRaw.length >= 10
+        ? createdRaw.slice(0, 10)
+        : '';
+      if (!createdDateOnly) {
+        matchesRegistrationDate = false;
+      } else {
+        if (registrationDateFrom && createdDateOnly < registrationDateFrom) {
+          matchesRegistrationDate = false;
+        }
+        if (registrationDateTo && createdDateOnly > registrationDateTo) {
+          matchesRegistrationDate = false;
+        }
+      }
+    }
 
     let matchesAccess = true;
     if (accessFilter === 'B2B_QUOTE') {
@@ -556,6 +607,7 @@ export const UserApprovalAccessManager: React.FC<UserApprovalAccessManagerProps>
       matchesSearch &&
       matchesRole &&
       matchesStatus &&
+      matchesRegistrationDate &&
       matchesAccess &&
       matchesAccountManager &&
       matchesAgency
@@ -591,6 +643,24 @@ export const UserApprovalAccessManager: React.FC<UserApprovalAccessManagerProps>
             <p className="text-xs text-slate-500 mt-0.5 max-w-2xl">
               Manage external B2B partner accounts (Agency Owners & B2B Agents), internal staff roles, Product-Level vs Agent-Level Margin controls, and CMS module permissions.
             </p>
+            {(registrationDateFrom || registrationDateTo) && (
+              <div className="mt-2 inline-flex items-center gap-2 px-3 py-1 rounded-lg bg-teal-50 border border-teal-200 text-teal-900 text-[11px] font-bold">
+                <span>
+                  Registration Date Filter: {registrationDateFrom || 'Start'} to {registrationDateTo || 'Today'}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setRegistrationDateFrom('');
+                    setRegistrationDateTo('');
+                  }}
+                  className="inline-flex items-center gap-0.5 text-teal-700 hover:text-teal-950 underline cursor-pointer"
+                >
+                  <X className="w-3 h-3" />
+                  Clear
+                </button>
+              </div>
+            )}
           </div>
 
           <div className="flex items-center space-x-3">

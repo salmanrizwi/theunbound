@@ -248,6 +248,10 @@ export const BookingsManager: React.FC<BookingsManagerProps> = ({
     if (initialFilterPreset.bookingAccountManager) {
       setAccountManagerFilter(initialFilterPreset.bookingAccountManager);
     }
+    if (initialFilterPreset.bookingSearch !== undefined) {
+      setSearchQuery(initialFilterPreset.bookingSearch);
+      setDebouncedSearch(initialFilterPreset.bookingSearch);
+    }
     if (initialFilterPreset.bookingDeskSection && initialBookingId) {
       setInitialDeskSection(initialFilterPreset.bookingDeskSection as DeskSection);
     }

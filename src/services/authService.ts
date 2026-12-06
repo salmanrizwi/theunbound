@@ -25,6 +25,7 @@ import { User, UserRole, UserCategory, UserApprovalStatus } from '../types';
 import { getDefaultPermissionsForRole } from './permissionEngine';
 import { inactivityTracker } from './inactivityTracker';
 import { authDiagnostic } from './authDiagnostic';
+import { b2bPresenceClientService } from './b2bPresenceClientService';
 
 /**
  * Executes a promise with an application-level safety timeout to prevent indefinite hangs.
@@ -481,6 +482,12 @@ class AuthService {
   }
 
   private notifyListeners(): void {
+    // Synchronize real-time B2B Agent presence session with current authoritative auth state
+    if (this.authState === 'AUTHENTICATED_READY' && this.currentUserProfile && this.currentFirebaseUser) {
+      b2bPresenceClientService.syncAuthenticatedUser(this.currentUserProfile, this.currentFirebaseUser);
+    } else if (this.authState === 'UNAUTHENTICATED') {
+      b2bPresenceClientService.syncAuthenticatedUser(null, null);
+    }
     this.authListeners.forEach(cb => {
       try {
         cb(this.currentUserProfile, this.authState, this.authError);
@@ -1302,6 +1309,9 @@ class AuthService {
     // Stop and clear inactivity tracking
     inactivityTracker.stop();
     inactivityTracker.clear();
+
+    // Immediately mark B2B presence session OFFLINE before Firebase signOut invalidates the token
+    await b2bPresenceClientService.disconnectAndStop();
 
     try {
       await signOut(auth);

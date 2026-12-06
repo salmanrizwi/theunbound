@@ -56,6 +56,12 @@ import { TeamWorkloadAndTasksSection } from './TeamWorkloadAndTasksSection';
 import { QuickActionLaunchpadSection } from './QuickActionLaunchpadSection';
 import { QuotationOperationsLaunchpadSection } from './QuotationOperationsLaunchpadSection';
 import { AuditStreamSection } from './AuditStreamSection';
+import { B2BAgentActivitySection } from './B2BAgentActivitySection';
+import {
+  DEFAULT_DASHBOARD_AGENT_ACTIVITY_SETTINGS,
+  type DashboardAgentActivitySettings
+} from '../../../services/b2bAgentActivityEngine';
+import { subscribeToDashboardAgentActivitySettings } from '../../../services/b2bAgentActivityApiService';
 
 interface OperationsCommandCenterProps {
   currentUser: User | null;
@@ -108,6 +114,21 @@ export const OperationsCommandCenter: React.FC<OperationsCommandCenterProps> = (
   const [draggingSectionId, setDraggingSectionId] = useState<DashboardSectionId | null>(null);
   const [dragOverSectionId, setDragOverSectionId] = useState<DashboardSectionId | null>(null);
   const hydratedUidRef = useRef<string | null>(null);
+
+  // Live System Settings for B2B Agent Activity & Performance (applies dynamically without restart)
+  const [agentActivitySettings, setAgentActivitySettings] = useState<DashboardAgentActivitySettings>(
+    DEFAULT_DASHBOARD_AGENT_ACTIVITY_SETTINGS
+  );
+  const [agentActivityCollapsedSummary, setAgentActivityCollapsedSummary] = useState<string>(
+    'Live online agents, registrations & booking performance'
+  );
+
+  useEffect(() => {
+    const unsub = subscribeToDashboardAgentActivitySettings((nextSettings) => {
+      setAgentActivitySettings(nextSettings);
+    });
+    return () => unsub();
+  }, []);
 
   // Hydrate persisted per-UID layout from local cache + Firestore (/users/{uid}.adminDashboardLayout)
   useEffect(() => {
@@ -504,6 +525,8 @@ export const OperationsCommandCenter: React.FC<OperationsCommandCenterProps> = (
             : 'Restricted';
           return `${keyMetrics.totalBookings.activeBookings} active bookings · ${keyMetrics.totalLeads.pendingCount} pending leads · ${rev}`;
         }
+        case 'b2b_agent_activity':
+          return agentActivityCollapsedSummary;
         case 'needs_attention': {
           const overdueCount = needsAttentionItems.filter((i) => i.dueState === 'OVERDUE').length;
           return needsAttentionItems.length === 0
@@ -560,6 +583,18 @@ export const OperationsCommandCenter: React.FC<OperationsCommandCenterProps> = (
               metrics={keyMetrics}
               columnSpan={columnSpan}
               onNavigate={onNavigate}
+            />
+          );
+        case 'b2b_agent_activity':
+          return (
+            <B2BAgentActivitySection
+              currentUser={currentUser}
+              allUsers={users}
+              displayCurrency={displayCurrency}
+              settings={agentActivitySettings}
+              columnSpan={columnSpan}
+              onNavigate={onNavigate}
+              onSummarySnapshot={setAgentActivityCollapsedSummary}
             />
           );
         case 'needs_attention':
@@ -639,15 +674,21 @@ export const OperationsCommandCenter: React.FC<OperationsCommandCenterProps> = (
       hotels,
       teamWorkload,
       currentUser,
+      users,
+      agentActivitySettings,
       auditLogs,
       onNavigate
     ]
   );
 
   // Ordered sections & responsive row grouping (Full-width default; explicit Half-width pairs)
+  // Respects System Settings sectionEnabled toggle dynamically without mutating saved layout order
   const orderedSections = useMemo(
-    () => [...layoutConfig.sections].sort((a, b) => a.order - b.order),
-    [layoutConfig.sections]
+    () =>
+      [...layoutConfig.sections]
+        .filter((s) => !(s.sectionId === 'b2b_agent_activity' && agentActivitySettings.sectionEnabled === false))
+        .sort((a, b) => a.order - b.order),
+    [layoutConfig.sections, agentActivitySettings.sectionEnabled]
   );
 
   const layoutRows = useMemo(
