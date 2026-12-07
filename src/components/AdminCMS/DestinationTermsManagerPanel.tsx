@@ -1,5 +1,7 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
+  AlertTriangle,
+  Archive,
   ArrowDown,
   ArrowUp,
   CheckCircle2,
@@ -7,7 +9,7 @@ import {
   Edit3,
   Eye,
   FileText,
-  GitBranch,
+  Globe2,
   History,
   Layers,
   Plus,
@@ -28,11 +30,14 @@ import {
   DestinationCommercialTermsConfig,
   DestinationRegionItem,
   DestinationTermsSection,
-  DestinationTermsTargetType,
   DestinationTermsVersionRecord,
   User
 } from '../../types';
-import { destinationTermsService, ResolvedTargetDescriptor } from '../../services/destinationTermsService';
+import {
+  destinationTermsService,
+  DestinationLegacyMigrationAudit,
+  ResolvedTargetDescriptor
+} from '../../services/destinationTermsService';
 import {
   renderDestinationSectionsToHtml,
   renderDestinationSectionsToPlainText,
@@ -52,86 +57,19 @@ interface DestinationTermsManagerPanelProps {
 
 export const DestinationTermsManagerPanel: React.FC<DestinationTermsManagerPanelProps> = ({
   destination,
-  regions,
-  cityHubs,
-  allDestinations,
-  user,
-  initialTargetId
+  regions: _regions,
+  cityHubs: _cityHubs,
+  allDestinations: _allDestinations,
+  user
 }) => {
-  // Build target options: Master Destination + its Regions + its City Hubs
-  const targetOptions = useMemo<ResolvedTargetDescriptor[]>(() => {
-    const destTarget = destinationTermsService.resolveCanonicalTarget({
+  // Authoritative Destination-Level Target ONLY (Regions, Hubs, Cities & Sub-Areas never have separate Commercial Quotation Terms)
+  const activeTarget = useMemo<ResolvedTargetDescriptor>(() => {
+    return destinationTermsService.resolveCanonicalDestinationTarget({
       targetId: destination.id,
       targetName: destination.name,
       targetType: 'DESTINATION'
     });
-
-    const list: ResolvedTargetDescriptor[] = [destTarget];
-
-    cityHubs
-      .filter(
-        (h) =>
-          h.destinationId === destination.id ||
-          destinationTermsService.resolveCanonicalTarget({ targetId: h.destinationId, targetType: 'DESTINATION' }).targetId ===
-            destTarget.targetId
-      )
-      .forEach((hub) => {
-        list.push(
-          destinationTermsService.resolveCanonicalTarget({
-            targetId: hub.id,
-            targetName: hub.name,
-            targetType: 'HUB',
-            parentDestinationId: destTarget.targetId,
-            parentDestinationName: destTarget.targetName
-          })
-        );
-      });
-
-    regions
-      .filter(
-        (r) =>
-          r.destinationId === destination.id ||
-          destinationTermsService.resolveCanonicalTarget({ targetId: r.destinationId, targetType: 'DESTINATION' }).targetId ===
-            destTarget.targetId
-      )
-      .forEach((reg) => {
-        list.push(
-          destinationTermsService.resolveCanonicalTarget({
-            targetId: reg.id,
-            targetName: reg.name,
-            targetType: 'REGION',
-            parentDestinationId: destTarget.targetId,
-            parentDestinationName: destTarget.targetName
-          })
-        );
-      });
-
-    return list;
-  }, [destination, cityHubs, regions]);
-
-  const [selectedTargetId, setSelectedTargetId] = useState<string>(() => {
-    if (initialTargetId) {
-      const resolved = destinationTermsService.resolveCanonicalTarget({ targetId: initialTargetId });
-      if (targetOptions.some((t) => t.targetId === resolved.targetId)) {
-        return resolved.targetId;
-      }
-    }
-    return targetOptions[0]?.targetId || destination.id;
-  });
-
-  useEffect(() => {
-    if (initialTargetId) {
-      const resolved = destinationTermsService.resolveCanonicalTarget({ targetId: initialTargetId });
-      if (targetOptions.some((t) => t.targetId === resolved.targetId)) {
-        setSelectedTargetId(resolved.targetId);
-      }
-    }
-  }, [initialTargetId, targetOptions]);
-
-  const activeTarget = useMemo(
-    () => targetOptions.find((t) => t.targetId === selectedTargetId) || targetOptions[0],
-    [targetOptions, selectedTargetId]
-  );
+  }, [destination.id, destination.name]);
 
   const [allConfigs, setAllConfigs] = useState<DestinationCommercialTermsConfig[]>(() =>
     destinationTermsService.getAllCachedConfigs()
@@ -140,9 +78,8 @@ export const DestinationTermsManagerPanel: React.FC<DestinationTermsManagerPanel
   const [isSaving, setIsSaving] = useState(false);
   const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; msg: string } | null>(null);
 
-  // Working state for selected target
+  // Working state for selected Destination
   const [sections, setSections] = useState<DestinationTermsSection[]>([]);
-  const [allowParentInheritance, setAllowParentInheritance] = useState(false);
   const [isConfigActive, setIsConfigActive] = useState(true);
   const [expandedSectionId, setExpandedSectionId] = useState<string | null>(null);
   const [viewMode, setViewMode] = useState<'EDIT' | 'PREVIEW' | 'HISTORY'>('EDIT');
@@ -152,6 +89,7 @@ export const DestinationTermsManagerPanel: React.FC<DestinationTermsManagerPanel
   const [showCopyModal, setShowCopyModal] = useState(false);
   const [versionHistory, setVersionHistory] = useState<DestinationTermsVersionRecord[]>([]);
   const [hasDirtyEdits, setHasDirtyEdits] = useState(false);
+  const [previewLegacyId, setPreviewLegacyId] = useState<string | null>(null);
 
   // Load configs on mount and subscribe
   useEffect(() => {
@@ -179,30 +117,50 @@ export const DestinationTermsManagerPanel: React.FC<DestinationTermsManagerPanel
   }, []);
 
   const currentConfig = useMemo(
-    () => allConfigs.find((c) => c.targetId === activeTarget?.targetId) || null,
-    [allConfigs, activeTarget]
+    () =>
+      allConfigs.find(
+        (c) =>
+          c.targetId === activeTarget.targetId &&
+          c.targetType !== 'HUB' &&
+          c.targetType !== 'REGION'
+      ) || null,
+    [allConfigs, activeTarget.targetId]
   );
 
-  // Sync working editor buffer whenever target or stored config changes
+  // Audit any legacy HUB / REGION records belonging to this destination (for safe non-destructive review/consolidation)
+  const legacyAudit = useMemo<DestinationLegacyMigrationAudit | null>(() => {
+    const audits = destinationTermsService.auditLegacySubDestinationTerms(activeTarget.targetId);
+    return audits.find((a) => a.destinationId === activeTarget.targetId) || null;
+  }, [allConfigs, activeTarget.targetId]);
+
+  const activeLegacyRecords = useMemo(
+    () => (legacyAudit?.legacyRecords || []).filter((r) => r.status !== 'ARCHIVED'),
+    [legacyAudit]
+  );
+
+  // Sync working editor buffer whenever destination or stored config changes
   useEffect(() => {
     if (!activeTarget) return;
-    const cfg = allConfigs.find((c) => c.targetId === activeTarget.targetId);
+    const cfg = allConfigs.find(
+      (c) =>
+        c.targetId === activeTarget.targetId &&
+        c.targetType !== 'HUB' &&
+        c.targetType !== 'REGION'
+    );
     if (cfg) {
       const working =
         cfg.draftSections && cfg.draftSections.length > 0 ? cfg.draftSections : cfg.sections;
       setSections(working.map((s) => ({ ...s })));
-      setAllowParentInheritance(Boolean(cfg.allowParentInheritance));
       setIsConfigActive(cfg.isActive !== false);
       setExpandedSectionId(working[0]?.sectionId || null);
     } else {
       setSections([]);
-      setAllowParentInheritance(false);
       setIsConfigActive(true);
       setExpandedSectionId(null);
     }
     setHasDirtyEdits(false);
     setChangeSummary('');
-  }, [activeTarget?.targetId, currentConfig?.updatedAt]);
+  }, [activeTarget.targetId, currentConfig?.updatedAt]);
 
   // Fetch version history when entering History tab
   useEffect(() => {
@@ -211,12 +169,14 @@ export const DestinationTermsManagerPanel: React.FC<DestinationTermsManagerPanel
     }
   }, [viewMode, activeTarget?.targetId, currentConfig?.version]);
 
-  // Other configured destinations/hubs available for cloning
+  // Other configured Master Destinations available for cloning (strictly Destination-level only)
   const copyableConfigs = useMemo(
     () =>
       allConfigs.filter(
         (c) =>
           c.targetId !== activeTarget?.targetId &&
+          c.targetType !== 'HUB' &&
+          c.targetType !== 'REGION' &&
           ((c.sections && c.sections.length > 0) || (c.draftSections && c.draftSections.length > 0))
       ),
     [allConfigs, activeTarget?.targetId]
@@ -240,7 +200,6 @@ export const DestinationTermsManagerPanel: React.FC<DestinationTermsManagerPanel
         mode,
         sourceTargetId,
         publishImmediately,
-        allowParentInheritance,
         user
       });
       setAllConfigs(destinationTermsService.getAllCachedConfigs());
@@ -270,7 +229,6 @@ export const DestinationTermsManagerPanel: React.FC<DestinationTermsManagerPanel
         sections,
         publish,
         isActive: isConfigActive,
-        allowParentInheritance,
         changeSummary: changeSummary.trim() || undefined,
         user
       });
@@ -285,6 +243,48 @@ export const DestinationTermsManagerPanel: React.FC<DestinationTermsManagerPanel
       );
     } catch (err: any) {
       showToast('error', err?.message || 'Failed to persist destination terms.');
+    } finally {
+      setIsSaving(false);
+    }
+  };
+
+  const handleConsolidateLegacy = async (sourceLegacyTargetId: string, legacyName: string) => {
+    setIsSaving(true);
+    try {
+      const saved = await destinationTermsService.consolidateLegacyTermsToDestinationAsync({
+        destinationId: activeTarget.targetId,
+        destinationName: activeTarget.targetName,
+        sourceLegacyTargetId,
+        publish: false,
+        user
+      });
+      setAllConfigs(destinationTermsService.getAllCachedConfigs());
+      setSections((saved.draftSections || saved.sections).map((s) => ({ ...s })));
+      setExpandedSectionId((saved.draftSections || saved.sections)[0]?.sectionId || null);
+      setHasDirtyEdits(false);
+      setViewMode('EDIT');
+      showToast(
+        'success',
+        `Loaded legacy "${legacyName}" terms into ${activeTarget.targetName}'s Destination-level draft. Review and publish when ready. The legacy record remains preserved until archived.`
+      );
+    } catch (err: any) {
+      showToast('error', err?.message || 'Failed to consolidate legacy terms.');
+    } finally {
+      setIsSaving(false);
+    }
+  };
+
+  const handleArchiveLegacy = async (legacyTargetId: string, legacyName: string) => {
+    setIsSaving(true);
+    try {
+      await destinationTermsService.archiveLegacySubDestinationRecordAsync(legacyTargetId, user);
+      setAllConfigs(destinationTermsService.getAllCachedConfigs());
+      showToast(
+        'success',
+        `Archived legacy record "${legacyName}" (non-destructive — preserved in audit trail).`
+      );
+    } catch (err: any) {
+      showToast('error', err?.message || 'Failed to archive legacy record.');
     } finally {
       setIsSaving(false);
     }
@@ -355,12 +355,11 @@ export const DestinationTermsManagerPanel: React.FC<DestinationTermsManagerPanel
 
   const handleRestoreVersion = (record: DestinationTermsVersionRecord) => {
     setSections(record.sections.map((s) => ({ ...s })));
-    setAllowParentInheritance(Boolean(record.allowParentInheritance));
     setHasDirtyEdits(true);
     setViewMode('EDIT');
     showToast(
       'success',
-      `Loaded v${record.version} into draft editor. Click "Publish Version" to make it active.`
+      `Loaded v${record.version} into draft editor. Click "Publish Live Terms" to make it active.`
     );
   };
 
@@ -378,16 +377,17 @@ export const DestinationTermsManagerPanel: React.FC<DestinationTermsManagerPanel
             <FileText className="w-5 h-5" />
           </div>
           <div>
-            <div className="flex items-center space-x-2">
+            <div className="flex flex-wrap items-center gap-2">
               <h4 className="text-xs sm:text-sm font-black tracking-wide uppercase">
                 Commercial Quotation Terms — {destination.name}
               </h4>
-              <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-white/10 text-[#00E5C0] border border-white/15">
-                Destination-Specific Isolation
+              <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-white/10 text-[#00E5C0] border border-white/15 flex items-center gap-1">
+                <Globe2 className="w-3 h-3" />
+                <span>Destination-Level Only</span>
               </span>
             </div>
             <p className="text-[11px] text-slate-300 mt-0.5">
-              Configure independent commercial terms for <strong>{destination.name}</strong> or individually per City Hub / Region. Changes never affect other destinations.
+              One authoritative Commercial Quotation Terms configuration for <strong>{destination.name}</strong>. Applies uniformly across all regions, hubs, and cities within {destination.name}.
             </p>
           </div>
         </div>
@@ -420,64 +420,135 @@ export const DestinationTermsManagerPanel: React.FC<DestinationTermsManagerPanel
         </div>
       )}
 
-      {/* Granularity Target Switcher (Destination Master vs City Hubs / Regions) */}
-      <div className="p-3 rounded-2xl bg-slate-50 border border-slate-200 space-y-2">
-        <div className="flex items-center justify-between">
-          <span className="text-[11px] font-extrabold text-slate-700 uppercase tracking-wider flex items-center gap-1.5">
-            <GitBranch className="w-3.5 h-3.5 text-amber-600" />
-            <span>Select Scope ({targetOptions.length} Targets in {destination.name})</span>
-          </span>
-          <span className="text-[10px] text-slate-500">
-            Hub quotes resolve Hub terms first; parent inheritance applies only if explicitly enabled.
-          </span>
-        </div>
-
-        <div className="flex flex-wrap gap-1.5">
-          {targetOptions.map((t) => {
-            const cfg = allConfigs.find((c) => c.targetId === t.targetId);
-            const isSelected = t.targetId === activeTarget?.targetId;
-            const isPublished = cfg?.status === 'PUBLISHED' && cfg?.isActive;
-            const isInheritedOptIn = Boolean(cfg?.allowParentInheritance && !isPublished);
-
-            return (
-              <button
-                key={t.targetId}
-                type="button"
-                onClick={() => setSelectedTargetId(t.targetId)}
-                className={`px-3 py-1.5 rounded-xl border text-[11px] font-bold transition-all cursor-pointer flex items-center gap-1.5 ${
-                  isSelected
-                    ? 'bg-slate-900 text-white border-slate-900 shadow-xs'
-                    : 'bg-white text-slate-700 border-slate-200 hover:border-slate-300'
+      {/* Legacy Region / Hub Terms Migration & Audit Banner (Shown ONLY when legacy sub-destination records exist) */}
+      {legacyAudit && activeLegacyRecords.length > 0 && (
+        <div
+          className={`p-4 rounded-2xl border space-y-3 ${
+            legacyAudit.conflictCount > 0
+              ? 'bg-amber-50 border-amber-300'
+              : 'bg-slate-50 border-slate-200'
+          }`}
+        >
+          <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-2">
+            <div className="flex items-start gap-2.5">
+              <AlertTriangle
+                className={`w-4 h-4 shrink-0 mt-0.5 ${
+                  legacyAudit.conflictCount > 0 ? 'text-amber-600' : 'text-teal-700'
                 }`}
-              >
-                <span className="text-[9px] uppercase px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 font-mono">
-                  {t.targetType === 'DESTINATION' ? 'MASTER' : t.targetType}
-                </span>
-                <span>{t.targetName}</span>
-                {isPublished ? (
-                  <span className="px-1.5 py-0.5 rounded-full text-[9px] bg-emerald-500/20 text-emerald-700 font-extrabold border border-emerald-400/40">
-                    v{cfg!.version}
-                  </span>
-                ) : isInheritedOptIn ? (
-                  <span className="px-1.5 py-0.5 rounded-full text-[9px] bg-sky-100 text-sky-800 font-bold">
-                    Inherits
-                  </span>
-                ) : cfg ? (
-                  <span className="px-1.5 py-0.5 rounded-full text-[9px] bg-amber-100 text-amber-800 font-bold">
-                    Draft
-                  </span>
-                ) : (
-                  <span className="px-1.5 py-0.5 rounded-full text-[9px] bg-rose-100 text-rose-700 font-bold">
-                    Missing
-                  </span>
-                )}
-              </button>
-            );
-          })}
-        </div>
-      </div>
+              />
+              <div>
+                <div className="text-xs font-black text-slate-900 uppercase tracking-wide">
+                  Legacy Region / Hub Commercial Terms Detected ({activeLegacyRecords.length})
+                </div>
+                <p className="text-[11px] text-slate-700 mt-0.5 leading-relaxed">
+                  Commercial Quotation Terms are now strictly Destination-level for <strong>{destination.name}</strong>.
+                  Legacy region/hub records below are <strong>never applied to quotations</strong> and are preserved for review until verified and archived.
+                  {legacyAudit.conflictCount > 0
+                    ? ' Conflicting versions require explicit Admin review — none were auto-selected.'
+                    : ''}
+                </p>
+              </div>
+            </div>
+          </div>
 
-      {/* Status & Controls Bar for Selected Target */}
+          <div className="space-y-2">
+            {activeLegacyRecords.map((rec) => {
+              const isExpanded = previewLegacyId === rec.config.targetId;
+              const badgeCls =
+                rec.status === 'CONFLICTING_REVIEW_REQUIRED'
+                  ? 'bg-rose-100 text-rose-800 border-rose-200'
+                  : rec.status === 'SAFE_CONSOLIDATABLE'
+                  ? 'bg-teal-100 text-teal-800 border-teal-200'
+                  : 'bg-emerald-100 text-emerald-800 border-emerald-200';
+              const badgeLabel =
+                rec.status === 'CONFLICTING_REVIEW_REQUIRED'
+                  ? 'Conflict — Admin Review Required'
+                  : rec.status === 'SAFE_CONSOLIDATABLE'
+                  ? 'Ready to Consolidate'
+                  : 'Duplicate of Destination Terms';
+
+              return (
+                <div
+                  key={rec.config.targetId}
+                  className="p-3 rounded-xl bg-white border border-slate-200 space-y-2"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="text-[10px] font-mono uppercase px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 border border-slate-200">
+                        Legacy {rec.config.targetType}
+                      </span>
+                      <span className="text-xs font-bold text-slate-900">
+                        {rec.config.targetName}
+                      </span>
+                      <span className="text-[10px] font-mono text-slate-500">
+                        v{rec.config.version} • {rec.activeSectionCount} section(s)
+                      </span>
+                      <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold border ${badgeCls}`}>
+                        {badgeLabel}
+                      </span>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setPreviewLegacyId(isExpanded ? null : rec.config.targetId)
+                        }
+                        className="px-2.5 py-1 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 text-[11px] font-bold cursor-pointer"
+                      >
+                        {isExpanded ? 'Hide Content' : 'Inspect'}
+                      </button>
+
+                      {rec.status !== 'DUPLICATE_OF_DESTINATION' && (
+                        <button
+                          type="button"
+                          disabled={isSaving}
+                          onClick={() =>
+                            handleConsolidateLegacy(rec.config.targetId, rec.config.targetName)
+                          }
+                          className="px-2.5 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 text-[#00E5C0] text-[11px] font-bold cursor-pointer disabled:opacity-50"
+                        >
+                          Load into {destination.name} Draft
+                        </button>
+                      )}
+
+                      <button
+                        type="button"
+                        disabled={isSaving}
+                        onClick={() =>
+                          handleArchiveLegacy(rec.config.targetId, rec.config.targetName)
+                        }
+                        className="px-2.5 py-1 rounded-lg bg-white hover:bg-slate-100 text-slate-700 border border-slate-300 text-[11px] font-bold flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                      >
+                        <Archive className="w-3 h-3" />
+                        <span>Archive</span>
+                      </button>
+                    </div>
+                  </div>
+
+                  <p className="text-[11px] text-slate-600">{rec.reason}</p>
+
+                  {isExpanded && (
+                    <div className="p-3 rounded-lg bg-slate-50 border border-slate-200 space-y-2 max-h-56 overflow-y-auto">
+                      {(rec.config.sections || []).map((sec) => (
+                        <div key={sec.sectionId} className="text-xs space-y-0.5">
+                          <div className="font-bold text-slate-900">{sec.heading}</div>
+                          <RichTextRenderer
+                            content={sec.htmlContent}
+                            className="!text-[11px] text-slate-600"
+                          />
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
+      {/* Status & Controls Bar for Destination */}
       {activeTarget && (
         <div className="p-3.5 rounded-2xl bg-white border border-slate-200 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
           <div className="space-y-1">
@@ -486,7 +557,7 @@ export const DestinationTermsManagerPanel: React.FC<DestinationTermsManagerPanel
                 {activeTarget.targetName}
               </span>
               <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-slate-100 text-slate-600 border border-slate-200">
-                ID: {activeTarget.targetId}
+                Destination ID: {activeTarget.targetId}
               </span>
               {currentConfig?.status === 'PUBLISHED' && currentConfig?.isActive ? (
                 <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-50 text-emerald-700 border border-emerald-200 flex items-center gap-1">
@@ -499,7 +570,7 @@ export const DestinationTermsManagerPanel: React.FC<DestinationTermsManagerPanel
                 </span>
               ) : (
                 <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-rose-50 text-rose-700 border border-rose-200">
-                  Not Configured (Quotes will block finalisation)
+                  Not Configured (Quotes for {activeTarget.targetName} will show missing-terms warning)
                 </span>
               )}
               {currentConfig?.hasUnpublishedDraft && (
@@ -508,23 +579,9 @@ export const DestinationTermsManagerPanel: React.FC<DestinationTermsManagerPanel
                 </span>
               )}
             </div>
-
-            {activeTarget.targetType !== 'DESTINATION' && (
-              <label className="inline-flex items-center gap-2 text-[11px] text-slate-600 cursor-pointer pt-1">
-                <input
-                  type="checkbox"
-                  checked={allowParentInheritance}
-                  onChange={(e) => {
-                    setAllowParentInheritance(e.target.checked);
-                    setHasDirtyEdits(true);
-                  }}
-                  className="rounded text-teal-600 focus:ring-teal-500"
-                />
-                <span>
-                  Explicitly inherit terms from Parent Destination (<strong>{activeTarget.parentDestinationName || destination.name}</strong>) if {activeTarget.targetName} has no custom published terms
-                </span>
-              </label>
-            )}
+            <p className="text-[11px] text-slate-500">
+              Applies to every quotation, pre-curated package, region, and city hub under <strong>{activeTarget.targetName}</strong>.
+            </p>
           </div>
 
           <div className="flex flex-wrap items-center gap-1.5">
@@ -967,7 +1024,7 @@ export const DestinationTermsManagerPanel: React.FC<DestinationTermsManagerPanel
 
             <div>
               <label className="text-[11px] font-bold text-slate-700 block mb-1">
-                Select Source Destination / Hub
+                Select Source Destination
               </label>
               <select
                 value={copySourceId}
@@ -976,7 +1033,7 @@ export const DestinationTermsManagerPanel: React.FC<DestinationTermsManagerPanel
               >
                 {copyableConfigs.map((cfg) => (
                   <option key={cfg.targetId} value={cfg.targetId}>
-                    {cfg.targetName} ({cfg.targetType}) — v{cfg.version} • {cfg.sections.length} sections
+                    {cfg.targetName} — v{cfg.version} • {cfg.sections.length} sections
                   </option>
                 ))}
               </select>

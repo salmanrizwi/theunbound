@@ -15,8 +15,10 @@ import {
   GoogleReview, 
   Quotation, 
   Booking,
+  BookingDayNarrativeAuditRecord,
   BookingOrder,
   BookingOrderStatus,
+  ItineraryDayMetadata,
   BookingStatus,
   BookingStatusHistoryItem,
   BookingStatusUpdateSource,
@@ -287,11 +289,14 @@ import {
   formatPassengerBreakdown,
   hydrateBookingServiceItem,
   mapCanonicalAllocationStatusToItemFields,
+  applyBookingDayNarrativeUpdate,
+  canEditBookingDayNarrative,
   resolveAuthoritativeProformaAmount,
   resolveCanonicalAllocationStatus,
   sortBookingItemsByItineraryOrder,
   sortBookingItemsChronologically,
   syncMissingServiceContentFromQuotation,
+  UpdateBookingDayNarrativeParams,
   validateCompleteVoucherReadiness
 } from './bookingOperationsSyncService';
 import {
@@ -16608,6 +16613,312 @@ export class AppDatabase {
     } finally {
       this.inFlightServiceItemArrangements.delete(bookingId);
     }
+  }
+
+  /**
+   * Authoritative, atomic Firestore persistence for Admin editing of a booking's
+   * Day-Wise Narrative & Overview (`itineraryDays` + `dayOverviews[dayNumber]`).
+   *
+   * Strict guarantees:
+   * - Enforces internal Admin/operations `manage_service_items` permissions (B2B Agents strictly blocked).
+   * - Updates ONLY the target itinerary day on the Booking; never mutates other days,
+   *   service item IDs, ordering, supplier allocations, pricing, or original quotation records.
+   * - Commits to local cache ONLY AFTER Firestore transaction confirms persistence.
+   * - Preserves frozen snapshots of previously issued Vouchers & Booking Orders unchanged,
+   *   marking affected active issued documents as `isOutdated: true` so revised documents pull the update.
+   * - Records full audit history in `dayNarrativeAuditLog`, `serviceItemActivities`, `timeline`, and system audit logs.
+   */
+  public async updateBookingItineraryDayNarrativeAsync(
+    bookingId: string,
+    params: UpdateBookingDayNarrativeParams,
+    user: User | null,
+    options?: {
+      firestoreCommitOverride?: (bookingDoc: Booking) => Promise<void>;
+    }
+  ): Promise<{
+    success: boolean;
+    changed: boolean;
+    booking?: Booking;
+    targetDay?: ItineraryDayMetadata;
+    auditRecord?: BookingDayNarrativeAuditRecord;
+    affectedVoucherIds: string[];
+    affectedBookingOrderIds: string[];
+    persistedToFirestore: boolean;
+    code?: 'UNAUTHORIZED' | 'NOT_FOUND' | 'VALIDATION_ERROR' | 'NO_CHANGES' | 'FIRESTORE_ERROR';
+    error?: string;
+  }> {
+    if (!canEditBookingDayNarrative(user) || !user) {
+      return {
+        success: false,
+        changed: false,
+        affectedVoucherIds: [],
+        affectedBookingOrderIds: [],
+        persistedToFirestore: false,
+        code: 'UNAUTHORIZED',
+        error: 'Only authorized internal Admin staff with booking edit permissions can edit Day-Wise Narrative & Overview.'
+      };
+    }
+
+    const all = this.getAllBookingsRaw();
+    const idx = all.findIndex(b => b.id === bookingId || b.bookingReference === bookingId);
+    if (idx < 0) {
+      return {
+        success: false,
+        changed: false,
+        affectedVoucherIds: [],
+        affectedBookingOrderIds: [],
+        persistedToFirestore: false,
+        code: 'NOT_FOUND',
+        error: 'Booking not found.'
+      };
+    }
+
+    const currentBooking = all[idx];
+    const nowIso = new Date().toISOString();
+
+    const applied = applyBookingDayNarrativeUpdate(currentBooking, params, user, { timestamp: nowIso });
+    if (!applied.success) {
+      return {
+        success: false,
+        changed: false,
+        affectedVoucherIds: [],
+        affectedBookingOrderIds: [],
+        persistedToFirestore: false,
+        code: applied.code || 'VALIDATION_ERROR',
+        error: applied.error || 'Unable to validate Day-Wise Narrative & Overview update.'
+      };
+    }
+
+    if (!applied.changed || !applied.updatedBooking || !applied.auditRecord || !applied.targetDay) {
+      return {
+        success: true,
+        changed: false,
+        booking: currentBooking,
+        targetDay: applied.targetDay,
+        affectedVoucherIds: [],
+        affectedBookingOrderIds: [],
+        persistedToFirestore: false,
+        code: 'NO_CHANGES'
+      };
+    }
+
+    const auditRec = applied.auditRecord;
+    const adminName = user.name || user.email || user.id;
+    const dayLabel = `Day ${String(auditRec.dayNumber).padStart(2, '0')}${auditRec.destinationName ? ` — ${auditRec.destinationName}` : ''}`;
+    const activityEvent: BookingActivityTimelineEvent = {
+      eventId: `ev-day-narr-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      bookingId: currentBooking.id,
+      eventType: 'DAY_NARRATIVE_UPDATED',
+      previousValue: auditRec.previousNarrative || '(Empty)',
+      newValue: auditRec.updatedNarrative || '(Cleared)',
+      actorId: user.id,
+      actorRole: user.role,
+      actorName: adminName,
+      timestamp: nowIso,
+      description: `Updated Day-Wise Narrative & Overview for ${dayLabel} (v${auditRec.revisionVersion})${auditRec.editReason ? ` — Reason: ${auditRec.editReason}` : ''}`,
+      metadata: {
+        itineraryDayId: auditRec.itineraryDayId,
+        dayNumber: auditRec.dayNumber,
+        revisionVersion: auditRec.revisionVersion,
+        affectedVoucherIds: applied.affectedVoucherIds
+      }
+    };
+
+    const timelineEntry = {
+      id: activityEvent.eventId,
+      timestamp: nowIso,
+      title: `Day ${auditRec.dayNumber} Narrative & Overview Updated (v${auditRec.revisionVersion})`,
+      description: `${adminName} updated Day-Wise Narrative & Overview for ${dayLabel}${auditRec.editReason ? ` (${auditRec.editReason})` : ''}.${applied.affectedVoucherIds.length > 0 ? ` ${applied.affectedVoucherIds.length} issued voucher(s) flagged for revision while preserving historical snapshots.` : ''}`,
+      actor: adminName,
+      type: 'OPERATIONAL' as const
+    };
+
+    const candidateBooking: Booking = {
+      ...applied.updatedBooking,
+      serviceItemActivities: [activityEvent, ...(applied.updatedBooking.serviceItemActivities || [])],
+      timeline: [timelineEntry, ...(applied.updatedBooking.timeline || [])]
+    };
+
+    const fbUser = auth?.currentUser;
+    const effectiveUid = fbUser?.uid || user.id;
+    const effectiveEmail = fbUser?.email || user.email;
+    const effectiveRole = user.role;
+
+    let persistedToFirestore = false;
+    let committedBooking = candidateBooking;
+
+    if (options?.firestoreCommitOverride) {
+      try {
+        await options.firestoreCommitOverride(candidateBooking);
+        persistedToFirestore = true;
+      } catch (err: any) {
+        return {
+          success: false,
+          changed: false,
+          affectedVoucherIds: [],
+          affectedBookingOrderIds: [],
+          persistedToFirestore: false,
+          code: 'FIRESTORE_ERROR',
+          error: `Firestore persistence failed: ${err?.message || 'Unable to save Day-Wise Narrative & Overview.'}`
+        };
+      }
+    } else if (firestoreDb && fbUser) {
+      try {
+        const bookingRef = doc(firestoreDb, 'bookings', currentBooking.id);
+        const txResult = await withBoundedTimeout(
+          runTransaction(firestoreDb, async tx => {
+            const snap = await tx.get(bookingRef);
+            const serverData = snap.exists() ? (snap.data() as Booking) : null;
+
+            let finalForWrite = candidateBooking;
+            if (serverData && serverData.updatedAt && serverData.updatedAt !== currentBooking.updatedAt) {
+              // Re-apply cleanly on top of latest server document so concurrent service edits are never lost
+              const reApplied = applyBookingDayNarrativeUpdate(serverData, params, user, { timestamp: nowIso });
+              if (!reApplied.success || !reApplied.updatedBooking) {
+                const err: any = new Error(reApplied.error || 'Day-Wise Narrative validation failed against latest booking state.');
+                err.code = 'VALIDATION_ERROR';
+                throw err;
+              }
+              finalForWrite = {
+                ...reApplied.updatedBooking,
+                serviceItemActivities: [
+                  activityEvent,
+                  ...(reApplied.updatedBooking.serviceItemActivities || [])
+                ],
+                timeline: [
+                  timelineEntry,
+                  ...(reApplied.updatedBooking.timeline || [])
+                ]
+              };
+            }
+
+            const firestorePayload = cleanForFirestore({
+              ...finalForWrite,
+              updatedBy: effectiveUid,
+              updatedByRole: effectiveRole,
+              updatedByEmail: effectiveEmail,
+              isDeleted: false
+            });
+            tx.set(bookingRef, firestorePayload, { merge: true });
+            return finalForWrite;
+          }),
+          12000,
+          `Firestore transaction (bookings/${currentBooking.id})`,
+          'FIRESTORE_TX_TIMEOUT'
+        );
+
+        committedBooking = txResult;
+        persistedToFirestore = true;
+        performanceMonitor.recordFirestoreWrite(1);
+      } catch (err: any) {
+        const code = err?.code === 'VALIDATION_ERROR' ? 'VALIDATION_ERROR' : 'FIRESTORE_ERROR';
+        console.error(`[DB] Day-Wise Narrative transaction failed (${currentBooking.id}):`, err);
+        return {
+          success: false,
+          changed: false,
+          affectedVoucherIds: [],
+          affectedBookingOrderIds: [],
+          persistedToFirestore: false,
+          code,
+          error: `Unable to persist Day-Wise Narrative & Overview to Firestore (${err?.message || 'transaction failed'}). No changes were saved.`
+        };
+      }
+    }
+
+    // Commit locally ONLY AFTER Firestore confirmation (or deterministic test/offline mode)
+    const latestAll = this.getAllBookingsRaw();
+    const latestIdx = latestAll.findIndex(b => b.id === committedBooking.id);
+    if (latestIdx >= 0) {
+      latestAll[latestIdx] = committedBooking;
+    } else {
+      latestAll.unshift(committedBooking);
+    }
+    this.setItem('bookings', latestAll);
+
+    // Flag affected standalone voucher documents as outdated WITHOUT altering their historical snapshots
+    if (applied.affectedVoucherIds.length > 0) {
+      const allVouchers = this.getItem<BookingVoucher[]>('vouchers', []);
+      let vouchersMutated = false;
+      const updatedVouchers = allVouchers.map(v => {
+        if (!applied.affectedVoucherIds.includes(v.id)) return v;
+        const matchingOnBooking = (committedBooking.vouchersList || []).find(bv => bv.id === v.id);
+        if (!matchingOnBooking) return v;
+        vouchersMutated = true;
+        const nextV: BookingVoucher = {
+          ...v,
+          isOutdated: true,
+          outdatedReason: matchingOnBooking.outdatedReason
+        };
+        this.syncFirestoreDoc('vouchers', nextV.id, {
+          isOutdated: true,
+          outdatedReason: nextV.outdatedReason
+        });
+        return nextV;
+      });
+      if (vouchersMutated) {
+        this.setItem('vouchers', updatedVouchers);
+      }
+    }
+
+    // Flag affected active issued Booking Orders as outdated WITHOUT modifying their issued historical snapshots
+    const affectedBookingOrderIds: string[] = [];
+    const affectedItemSet = new Set(applied.affectedServiceItemIds);
+    const allOrders = this.getItem<BookingOrder[]>('booking_orders', []);
+    let ordersMutated = false;
+    const orderOutdatedReason = `Day ${auditRec.dayNumber} Narrative & Overview was updated by ${adminName} (v${auditRec.revisionVersion}). Historical order remains preserved; create a revised Booking Order to include the updated day narrative.`;
+    const nextOrders = allOrders.map(order => {
+      if (order.bookingId !== committedBooking.id) return order;
+      if (order.status === 'CANCELLED' || order.status === 'SUPERSEDED') return order;
+      const referencesEditedDay =
+        (order.items || []).some(it => {
+          const itDayId = (it.itineraryDayId || it.dayId || '').trim();
+          return (
+            itDayId === auditRec.itineraryDayId ||
+            (!itDayId && it.dayNumber === auditRec.dayNumber) ||
+            affectedItemSet.has(it.serviceItemId)
+          );
+        }) ||
+        (order.serviceItemIds || []).some(sid => affectedItemSet.has(sid));
+      if (!referencesEditedDay) return order;
+
+      affectedBookingOrderIds.push(order.id);
+      ordersMutated = true;
+      const flaggedOrder: BookingOrder = {
+        ...order,
+        isOutdated: true,
+        outdatedReason: orderOutdatedReason,
+        outdatedAt: nowIso
+      };
+      this.syncFirestoreDoc('booking_orders', flaggedOrder.id, {
+        isOutdated: true,
+        outdatedReason: orderOutdatedReason,
+        outdatedAt: nowIso
+      });
+      return flaggedOrder;
+    });
+    if (ordersMutated) {
+      this.setItem('booking_orders', nextOrders);
+    }
+
+    // System Audit Log
+    this.logAudit(
+      user,
+      'DAY_NARRATIVE_UPDATED',
+      'Booking',
+      committedBooking.id,
+      `Updated Day-Wise Narrative & Overview for ${dayLabel} (v${auditRec.revisionVersion}) on booking ${committedBooking.bookingReference}${auditRec.editReason ? ` — Reason: ${auditRec.editReason}` : ''}`
+    );
+
+    return {
+      success: true,
+      changed: true,
+      booking: committedBooking,
+      targetDay: applied.targetDay,
+      auditRecord: auditRec,
+      affectedVoucherIds: applied.affectedVoucherIds,
+      affectedBookingOrderIds,
+      persistedToFirestore
+    };
   }
 
   /**

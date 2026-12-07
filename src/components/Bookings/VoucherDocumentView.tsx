@@ -34,6 +34,7 @@ import {
   sanitizeVerifiedGoogleMapsUrl,
   sortBookingItemsByItineraryOrder
 } from '../../services/bookingOperationsSyncService';
+import { RichTextRenderer } from '../common/RichTextRenderer';
 
 const MIN_ZOOM = 60;
 const MAX_ZOOM = 160;
@@ -73,6 +74,7 @@ const FormattedVoucherText: React.FC<{ text: string }> = React.memo(({ text }) =
           .map(l => l.trimEnd())
           .filter(l => l.trim().length > 0);
         const isBulletBlock = lines.length > 0 && lines.every(l => /^[-•*]\s+/.test(l.trim()));
+        const isNumberedBlock = lines.length > 0 && lines.every(l => /^\d+\.\s+/.test(l.trim()));
 
         if (isBulletBlock) {
           return (
@@ -81,6 +83,16 @@ const FormattedVoucherText: React.FC<{ text: string }> = React.memo(({ text }) =
                 <li key={lIdx}>{line.trim().replace(/^[-•*]\s+/, '')}</li>
               ))}
             </ul>
+          );
+        }
+
+        if (isNumberedBlock) {
+          return (
+            <ol key={bIdx} className="list-decimal pl-4 space-y-1">
+              {lines.map((line, lIdx) => (
+                <li key={lIdx}>{line.trim().replace(/^\d+\.\s+/, '')}</li>
+              ))}
+            </ol>
           );
         }
 
@@ -682,7 +694,14 @@ export const VoucherDocumentView: React.FC<VoucherDocumentViewProps> = ({
                   <span className="text-[10px] font-black uppercase tracking-wider text-[#008972] block mb-1.5">
                     Daywise Narrative &amp; Overview
                   </span>
-                  <FormattedVoucherText text={grp.dayNarrativeOverview} />
+                  {grp.dayNarrativeHtml ? (
+                    <RichTextRenderer
+                      content={grp.dayNarrativeHtml}
+                      className="text-xs text-slate-700 leading-relaxed"
+                    />
+                  ) : (
+                    <FormattedVoucherText text={grp.dayNarrativeOverview} />
+                  )}
                 </div>
               )}
 
@@ -787,7 +806,14 @@ export const VoucherDocumentView: React.FC<VoucherDocumentViewProps> = ({
                       <span className="text-[10px] font-black uppercase tracking-wider text-[#008972] block mb-1.5">
                         Daywise Narrative &amp; Overview
                       </span>
-                      <FormattedVoucherText text={grp.dayNarrativeOverview} />
+                      {grp.dayNarrativeHtml ? (
+                        <RichTextRenderer
+                          content={grp.dayNarrativeHtml}
+                          className="text-xs text-slate-700 leading-relaxed"
+                        />
+                      ) : (
+                        <FormattedVoucherText text={grp.dayNarrativeOverview} />
+                      )}
                     </div>
                   )}
 
@@ -823,7 +849,14 @@ export const VoucherDocumentView: React.FC<VoucherDocumentViewProps> = ({
                       <span className="text-[10px] font-black uppercase tracking-wider text-[#008972] block mb-1.5">
                         Daywise Narrative &amp; Overview
                       </span>
-                      <FormattedVoucherText text={grp.dayNarrativeOverview} />
+                      {grp.dayNarrativeHtml ? (
+                        <RichTextRenderer
+                          content={grp.dayNarrativeHtml}
+                          className="text-xs text-slate-700 leading-relaxed"
+                        />
+                      ) : (
+                        <FormattedVoucherText text={grp.dayNarrativeOverview} />
+                      )}
                     </div>
                   )}
 
@@ -864,7 +897,14 @@ export const VoucherDocumentView: React.FC<VoucherDocumentViewProps> = ({
                       <span className="text-[10px] font-black uppercase tracking-wider text-[#008972] block mb-1.5">
                         Daywise Narrative &amp; Overview
                       </span>
-                      <FormattedVoucherText text={fallbackDayDisplay.dayNarrativeOverview} />
+                      {fallbackDayDisplay.dayNarrativeHtml ? (
+                        <RichTextRenderer
+                          content={fallbackDayDisplay.dayNarrativeHtml}
+                          className="text-xs text-slate-700 leading-relaxed"
+                        />
+                      ) : (
+                        <FormattedVoucherText text={fallbackDayDisplay.dayNarrativeOverview} />
+                      )}
                     </div>
                   )}
                 </div>

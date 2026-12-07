@@ -60,6 +60,36 @@ export interface DestinationTermsReadinessResult {
   snapshot: QuotationCommercialTermsSnapshot;
 }
 
+export type LegacyTermsAuditStatus =
+  | 'DUPLICATE_OF_DESTINATION'
+  | 'SAFE_CONSOLIDATABLE'
+  | 'CONFLICTING_REVIEW_REQUIRED'
+  | 'ARCHIVED';
+
+export interface LegacySubDestinationTermsRecord {
+  config: DestinationCommercialTermsConfig;
+  parentDestinationId: string;
+  parentDestinationName: string;
+  contentHash: string;
+  activeSectionCount: number;
+  status: LegacyTermsAuditStatus;
+  reason: string;
+}
+
+export interface DestinationLegacyMigrationAudit {
+  destinationId: string;
+  destinationName: string;
+  hasDestinationConfig: boolean;
+  destinationConfigVersion?: number;
+  destinationContentHash?: string;
+  legacyRecords: LegacySubDestinationTermsRecord[];
+  duplicateCount: number;
+  safeConsolidatableCount: number;
+  conflictCount: number;
+  canAutoConsolidateUnambiguously: boolean;
+  unambiguousSourceTargetId?: string;
+}
+
 function getSafeStorage(): Storage | null {
   try {
     if (typeof window !== 'undefined' && window.localStorage) {
@@ -379,6 +409,62 @@ class DestinationCommercialTermsService {
   }
 
   /**
+   * Resolves any Destination, Region, or Hub input strictly to its authoritative
+   * Master Destination target (targetType === 'DESTINATION').
+   * Commercial Quotation Terms are maintained at the Destination level only.
+   */
+  public resolveCanonicalDestinationTarget(input: {
+    targetId?: string;
+    targetName?: string;
+    targetType?: DestinationTermsTargetType;
+    parentDestinationId?: string;
+    parentDestinationName?: string;
+  }): ResolvedTargetDescriptor {
+    // 1. If an explicit parentDestinationId is provided (e.g., from a route hub or region),
+    // resolve straight to that parent Destination.
+    if (input.parentDestinationId) {
+      const parentResolved = this.resolveCanonicalTarget({
+        targetId: input.parentDestinationId,
+        targetName: input.parentDestinationName,
+        targetType: 'DESTINATION'
+      });
+      return {
+        targetId: parentResolved.targetId,
+        targetType: 'DESTINATION',
+        targetName: parentResolved.targetName || input.parentDestinationName || parentResolved.targetId
+      };
+    }
+
+    // 2. If input explicitly references a HUB or REGION (or matches one in Master Data),
+    // promote it cleanly to its authoritative parent Destination.
+    const rawResolved = this.resolveCanonicalTarget(input);
+    if ((rawResolved.targetType === 'HUB' || rawResolved.targetType === 'REGION') && rawResolved.parentDestinationId) {
+      const parentResolved = this.resolveCanonicalTarget({
+        targetId: rawResolved.parentDestinationId,
+        targetName: rawResolved.parentDestinationName,
+        targetType: 'DESTINATION'
+      });
+      return {
+        targetId: parentResolved.targetId,
+        targetType: 'DESTINATION',
+        targetName: parentResolved.targetName || rawResolved.parentDestinationName || parentResolved.targetId
+      };
+    }
+
+    // 3. Direct Destination resolution
+    const destResolved = this.resolveCanonicalTarget({
+      targetId: input.targetId || input.targetName,
+      targetName: input.targetName || input.targetId,
+      targetType: 'DESTINATION'
+    });
+    return {
+      targetId: destResolved.targetId,
+      targetType: 'DESTINATION',
+      targetName: destResolved.targetName || input.targetName || destResolved.targetId
+    };
+  }
+
+  /**
    * Synchronous read from in-memory/local cache by canonical target ID.
    */
   public getCachedConfigByTargetId(targetId: string): DestinationCommercialTermsConfig | null {
@@ -389,12 +475,39 @@ class DestinationCommercialTermsService {
     return this.memoryConfigs.get(resolved.targetId) || null;
   }
 
+  /**
+   * Synchronous read strictly for authoritative Destination-level configs.
+   * Ignores any legacy HUB or REGION records.
+   */
+  public getCachedDestinationConfig(destinationIdOrName: string): DestinationCommercialTermsConfig | null {
+    if (!destinationIdOrName) return null;
+    const canonicalDest = this.resolveCanonicalDestinationTarget({
+      targetId: destinationIdOrName,
+      targetName: destinationIdOrName,
+      targetType: 'DESTINATION'
+    });
+    const cfg = this.memoryConfigs.get(canonicalDest.targetId) || this.memoryConfigs.get(destinationIdOrName);
+    if (!cfg) return null;
+    if (cfg.targetType === 'HUB' || cfg.targetType === 'REGION') return null;
+    return cfg;
+  }
+
   public getAllCachedConfigs(): DestinationCommercialTermsConfig[] {
     return Array.from(this.memoryConfigs.values());
   }
 
   /**
-   * Admin CMS only: loads all destination commercial terms configs from Firestore.
+   * Returns only authoritative Destination-level Commercial Quotation Terms configs.
+   */
+  public getAllDestinationConfigs(): DestinationCommercialTermsConfig[] {
+    return Array.from(this.memoryConfigs.values()).filter(
+      (cfg) => cfg.targetType !== 'HUB' && cfg.targetType !== 'REGION'
+    );
+  }
+
+  /**
+   * Admin CMS only: loads all destination commercial terms configs (including any legacy
+   * HUB/REGION records for migration audit) from Firestore.
    * Never invoked by B2B Quote Builder.
    */
   public async getAllConfigsForAdminAsync(forceRefresh = false): Promise<DestinationCommercialTermsConfig[]> {
@@ -425,8 +538,8 @@ class DestinationCommercialTermsService {
 
   /**
    * Targeted B2B Quote Builder / Preview lookup:
-   * Fetches ONLY the requested target IDs (plus any explicit parent IDs if needed) via single-doc / batched `in` queries.
-   * Does NOT retrieve unrelated destinations.
+   * Fetches ONLY the requested Destination-level target IDs via single-doc / batched `in` queries.
+   * Never fetches or activates legacy HUB / REGION commercial terms for quotations.
    */
   public async loadPublishedTermsForTargetsAsync(
     targets: Array<ResolvedTargetDescriptor | string>,
@@ -434,22 +547,20 @@ class DestinationCommercialTermsService {
   ): Promise<DestinationCommercialTermsConfig[]> {
     if (!targets || targets.length === 0) return [];
 
-    const canonicalTargets = targets.map((t) =>
+    const canonicalDestinationTargets = targets.map((t) =>
       typeof t === 'string'
-        ? this.resolveCanonicalTarget({ targetId: t })
-        : this.resolveCanonicalTarget(t)
+        ? this.resolveCanonicalDestinationTarget({ targetId: t, targetType: 'DESTINATION' })
+        : this.resolveCanonicalDestinationTarget(t)
     );
     const uniqueTargetIds = Array.from(
-      new Set(
-        canonicalTargets.flatMap((t) =>
-          [t.targetId, t.parentDestinationId].filter((id): id is string => Boolean(id))
-        )
-      )
+      new Set(canonicalDestinationTargets.map((t) => t.targetId).filter((id): id is string => Boolean(id)))
     );
 
-    const missingOrStaleIds = uniqueTargetIds.filter(
-      (id) => forceRefresh || !this.memoryConfigs.has(id)
-    );
+    const missingOrStaleIds = uniqueTargetIds.filter((id) => {
+      if (forceRefresh) return true;
+      const existing = this.memoryConfigs.get(id);
+      return !existing || existing.targetType === 'HUB' || existing.targetType === 'REGION';
+    });
 
     if (missingOrStaleIds.length > 0 && firestore) {
       const batchPromises: Promise<void>[] = [];
@@ -466,9 +577,10 @@ class DestinationCommercialTermsService {
             const snap = await getDocs(q);
             snap.docs.forEach((docSnap) => {
               const data = docSnap.data() as DestinationCommercialTermsConfig;
-              if (data?.targetId) {
+              if (data?.targetId && data.targetType !== 'HUB' && data.targetType !== 'REGION') {
                 this.memoryConfigs.set(data.targetId, {
                   ...data,
+                  targetType: 'DESTINATION',
                   id: data.id || docSnap.id
                 });
               }
@@ -488,9 +600,15 @@ class DestinationCommercialTermsService {
                     const docSnap = await getDoc(docRef);
                     if (docSnap.exists()) {
                       const data = docSnap.data() as DestinationCommercialTermsConfig;
-                      if (data?.status === 'PUBLISHED' && data?.isActive === true) {
+                      if (
+                        data?.status === 'PUBLISHED' &&
+                        data?.isActive === true &&
+                        data.targetType !== 'HUB' &&
+                        data.targetType !== 'REGION'
+                      ) {
                         this.memoryConfigs.set(data.targetId || tid, {
                           ...data,
+                          targetType: 'DESTINATION',
                           id: data.id || docSnap.id
                         });
                         return data;
@@ -519,88 +637,118 @@ class DestinationCommercialTermsService {
     }
 
     return uniqueTargetIds
-      .map((id) => this.memoryConfigs.get(id))
+      .map((id) => this.getCachedDestinationConfig(id))
       .filter((cfg): cfg is DestinationCommercialTermsConfig => Boolean(cfg));
   }
 
   /**
-   * Derives the ordered list of selected Destination / City Hub targets from a Quotation's
-   * selected country destination, route hubs, and itinerary items.
+   * Derives the ordered, deduplicated list of authoritative Destination-level targets
+   * from a Quotation's selected destinations, route hubs, and itinerary items.
+   *
+   * STRICT DESTINATION-ONLY RULE:
+   * - Never returns HUB or REGION targets.
+   * - Multiple hubs/cities within the same destination (e.g., Tokyo, Osaka, Kyoto) collapse cleanly
+   *   to ONE unique Destination target (Japan).
+   * - Multi-destination itineraries (e.g., Japan + South Korea) preserve itinerary order with each
+   *   unique destination appearing exactly once.
    */
   public extractQuotationDestinationTargets(params: {
     destinationId?: string;
     destinationName?: string;
+    destinationIds?: string[];
     routeHubs?: TripRouteHub[];
     items?: QuoteItem[];
   }): ResolvedTargetDescriptor[] {
     const seen = new Set<string>();
     const results: ResolvedTargetDescriptor[] = [];
 
-    const addUniqueTarget = (desc: ResolvedTargetDescriptor) => {
-      if (!desc.targetId || seen.has(desc.targetId)) return;
-      seen.add(desc.targetId);
-      results.push(desc);
+    const addUniqueDestination = (rawId?: string, rawName?: string) => {
+      if (!rawId && !rawName) return;
+      const destDesc = this.resolveCanonicalDestinationTarget({
+        targetId: rawId || rawName,
+        targetName: rawName || rawId,
+        targetType: 'DESTINATION'
+      });
+      if (!destDesc.targetId || seen.has(destDesc.targetId)) return;
+      seen.add(destDesc.targetId);
+      results.push({
+        targetId: destDesc.targetId,
+        targetType: 'DESTINATION',
+        targetName: destDesc.targetName || rawName || destDesc.targetId
+      });
     };
 
     const primaryDest =
       params.destinationId || params.destinationName
-        ? this.resolveCanonicalTarget({
+        ? this.resolveCanonicalDestinationTarget({
             targetId: params.destinationId,
             targetName: params.destinationName,
             targetType: 'DESTINATION'
           })
         : null;
 
-    // 1. Ordered Itinerary Route Hubs (e.g. Tokyo -> Kyoto -> Osaka)
-    if (Array.isArray(params.routeHubs) && params.routeHubs.length > 0) {
-      params.routeHubs.forEach((hub) => {
-        const hubDesc = this.resolveCanonicalTarget({
-          targetId: hub.hubId || hub.hubName,
-          targetName: hub.hubName || hub.destinationName,
-          targetType: 'HUB',
-          parentDestinationId: hub.destinationId || primaryDest?.targetId,
-          parentDestinationName: hub.destinationName || primaryDest?.targetName
-        });
-        addUniqueTarget(hubDesc);
-      });
+    // 1. Explicit multi-destination IDs (if provided, e.g., from multi-destination packages)
+    if (Array.isArray(params.destinationIds) && params.destinationIds.length > 0) {
+      params.destinationIds.forEach((did) => addUniqueDestination(did));
     }
 
-    // 2. Scan quote items for any additional hubs or multi-country destinations
-    if (Array.isArray(params.items) && params.items.length > 0) {
-      params.items.forEach((item) => {
-        const prod: any = item.product || {};
-        const itemHubId = item.hubId || prod.hubId;
-        const itemCity = item.manualHotelDetails?.city || prod.city;
-        const itemDestId = prod.destinationId;
-        const itemDestName = prod.destinationName || prod.country;
-
-        if (itemHubId || itemCity) {
-          const itemHubDesc = this.resolveCanonicalTarget({
-            targetId: itemHubId || itemCity,
-            targetName: itemCity || itemHubId,
-            targetType: 'HUB',
-            parentDestinationId: itemDestId || primaryDest?.targetId,
-            parentDestinationName: itemDestName || primaryDest?.targetName
+    // 2. Ordered Itinerary Route Hubs — map each hub strictly to its parent Destination
+    if (Array.isArray(params.routeHubs) && params.routeHubs.length > 0) {
+      const orderedHubs = [...params.routeHubs].sort(
+        (a, b) => (typeof a.order === 'number' ? a.order : 0) - (typeof b.order === 'number' ? b.order : 0)
+      );
+      orderedHubs.forEach((hub) => {
+        if (hub.destinationId || hub.destinationName) {
+          addUniqueDestination(hub.destinationId, hub.destinationName);
+          return;
+        }
+        if (hub.hubId || hub.hubName) {
+          const resolvedHub = this.resolveCanonicalTarget({
+            targetId: hub.hubId || hub.hubName,
+            targetName: hub.hubName,
+            targetType: 'HUB'
           });
-          // Only append if it resolved to a known hub or distinct city hub
-          if (itemHubId || itemHubDesc.targetType === 'HUB') {
-            addUniqueTarget(itemHubDesc);
+          if (resolvedHub.parentDestinationId || resolvedHub.parentDestinationName) {
+            addUniqueDestination(resolvedHub.parentDestinationId, resolvedHub.parentDestinationName);
+            return;
           }
-        } else if (itemDestId && (!primaryDest || this.resolveCanonicalTarget({ targetId: itemDestId, targetType: 'DESTINATION' }).targetId !== primaryDest.targetId)) {
-          addUniqueTarget(
-            this.resolveCanonicalTarget({
-              targetId: itemDestId,
-              targetName: itemDestName,
-              targetType: 'DESTINATION'
-            })
-          );
+        }
+        if (primaryDest) {
+          addUniqueDestination(primaryDest.targetId, primaryDest.targetName);
         }
       });
     }
 
-    // 3. Fallback to Primary Destination when no Route Hubs or item hubs exist
+    // 3. Scan quote items for any additional destinations (preserving itinerary order)
+    if (Array.isArray(params.items) && params.items.length > 0) {
+      params.items.forEach((item) => {
+        const prod: any = item.product || {};
+        const itemDestId = prod.destinationId;
+        const itemDestName = prod.destinationName || prod.country;
+
+        if (itemDestId || itemDestName) {
+          addUniqueDestination(itemDestId, itemDestName);
+          return;
+        }
+
+        const itemHubId = item.hubId || prod.hubId;
+        const itemCity = item.manualHotelDetails?.city || prod.city;
+        if (itemHubId || itemCity) {
+          const resolvedHub = this.resolveCanonicalTarget({
+            targetId: itemHubId || itemCity,
+            targetName: itemCity || itemHubId,
+            targetType: 'HUB'
+          });
+          if (resolvedHub.parentDestinationId || resolvedHub.parentDestinationName) {
+            addUniqueDestination(resolvedHub.parentDestinationId, resolvedHub.parentDestinationName);
+          }
+        }
+      });
+    }
+
+    // 4. Fallback to Primary Destination when no Route Hubs or item destinations resolved
     if (results.length === 0 && primaryDest) {
-      addUniqueTarget(primaryDest);
+      addUniqueDestination(primaryDest.targetId, primaryDest.targetName);
     }
 
     return results;
@@ -770,6 +918,8 @@ class DestinationCommercialTermsService {
         targetName: target.targetName,
         configId: resolution.config.id,
         version: resolution.config.version || 1,
+        publishedAt: resolution.config.publishedAt,
+        publishedBy: resolution.config.publishedBy,
         consolidatedTargetIds: [target.targetId],
         consolidatedTargetNames: [target.targetName],
         contentHash,
@@ -865,77 +1015,46 @@ class DestinationCommercialTermsService {
   }
 
   /**
-   * Strict Per-Target Published Terms Resolution.
-   * - Returns own published active config if present.
-   * - Falls back to parent destination when `allowParentInheritance === true` is explicitly configured
-   *   OR when `allowParentDestinationFallback` is explicitly requested (e.g., Pre-Curated Package destination-level sync
-   *   when no hub-specific override document exists).
-   * - NEVER falls back to sibling hubs or unrelated destinations.
+   * Strict Destination-Level Published Terms Resolution.
+   * - Resolves ONLY the authoritative Destination-level published & active configuration.
+   * - Never resolves HUB or REGION overrides.
+   * - Never falls back to unrelated destinations, regions, or hubs.
    */
   public resolvePublishedConfigForTarget(
     target: ResolvedTargetDescriptor,
-    options?: { allowParentDestinationFallback?: boolean }
+    _options?: { allowParentDestinationFallback?: boolean }
   ): {
     config: DestinationCommercialTermsConfig | null;
     inheritedFromParentId?: string;
     inheritedFromParentName?: string;
   } {
-    const ownConfig = this.getCachedConfigByTargetId(target.targetId);
-    if (ownConfig) {
-      const activeSections = (ownConfig.sections || []).filter(
-        (s) => s.isActive !== false && (s.heading?.trim() || s.htmlContent?.trim())
-      );
-      if (ownConfig.status === 'PUBLISHED' && ownConfig.isActive === true && activeSections.length > 0) {
-        return { config: ownConfig };
-      }
-
-      // Explicit opt-in parent inheritance
-      if (ownConfig.allowParentInheritance === true && (ownConfig.parentDestinationId || target.parentDestinationId)) {
-        const parentId = ownConfig.parentDestinationId || target.parentDestinationId!;
-        const parentConfig = this.getCachedConfigByTargetId(parentId);
-        if (parentConfig && parentConfig.status === 'PUBLISHED' && parentConfig.isActive === true) {
-          const parentActiveSections = (parentConfig.sections || []).filter(
-            (s) => s.isActive !== false && (s.heading?.trim() || s.htmlContent?.trim())
-          );
-          if (parentActiveSections.length > 0) {
-            return {
-              config: parentConfig,
-              inheritedFromParentId: parentConfig.targetId,
-              inheritedFromParentName: parentConfig.targetName
-            };
-          }
-        }
-      }
-
+    const destTarget = this.resolveCanonicalDestinationTarget(target);
+    const destConfig = this.getCachedDestinationConfig(destTarget.targetId);
+    if (!destConfig) {
       return { config: null };
     }
 
-    // For Pre-Curated Packages / destination-level sync: if a hub has NO hub-specific config at all,
-    // resolve its own parent Destination's published Destination-level terms (never unrelated destinations).
-    if (options?.allowParentDestinationFallback && target.parentDestinationId) {
-      const parentConfig = this.getCachedConfigByTargetId(target.parentDestinationId);
-      if (parentConfig && parentConfig.status === 'PUBLISHED' && parentConfig.isActive === true) {
-        const parentActiveSections = (parentConfig.sections || []).filter(
-          (s) => s.isActive !== false && (s.heading?.trim() || s.htmlContent?.trim())
-        );
-        if (parentActiveSections.length > 0) {
-          return {
-            config: parentConfig,
-            inheritedFromParentId: parentConfig.targetId,
-            inheritedFromParentName: parentConfig.targetName
-          };
-        }
-      }
+    const activeSections = (destConfig.sections || []).filter(
+      (s) => s.isActive !== false && (s.heading?.trim() || s.htmlContent?.trim())
+    );
+    if (destConfig.status === 'PUBLISHED' && destConfig.isActive === true && activeSections.length > 0) {
+      return { config: destConfig };
     }
 
-    // No config on targetId -> strictly missing (do NOT silently inherit parent unless explicit config or package destination fallback allows it)
     return { config: null };
   }
 
   /**
-   * Resolves all selected destinations/hubs for a quotation, consolidates ONLY genuinely identical
-   * term configurations (never hiding destination-specific clauses), builds the QuotationCommercialTermsSnapshot,
-   * and evaluates missing-terms validation & approval readiness.
+   * Resolves all unique Destinations included in a quotation in itinerary order.
+   *
+   * STRICT DESTINATION-ONLY & MULTI-DESTINATION RULES:
+   * - Every Destination has one authoritative set of Commercial Quotation Terms regardless
+   *   of which regions, hubs, or cities within that destination are selected.
+   * - A destination appearing across multiple hubs/items appears ONCE per quotation.
+   * - Multi-destination quotations display each destination's terms separately under its own
+   *   destination heading (never merging different destinations into one combined entry).
+   * - Missing destination terms are strictly surfaced as TERMS_MISSING — never silently
+   *   substituted with another destination's, region's, or hub's terms.
    */
   public evaluateQuotationCommercialTerms(params: {
     quoteId?: string;
@@ -951,90 +1070,19 @@ class DestinationCommercialTermsService {
     isFinalised?: boolean;
     termsExceptionApproval?: QuotationTermsExceptionApproval;
   }): DestinationTermsReadinessResult {
-    const isPackageDestinationSync = Boolean(params.sourcePackageId || params.preferDestinationLevelFallback);
-
-    // When originating from a Pre-Curated Package, resolve distinct Destination-level targets
-    // (preserving multi-destination separation and order) while still respecting hub-level configs if published.
-    let targets = this.extractQuotationDestinationTargets({
+    const targets = this.extractQuotationDestinationTargets({
       destinationId: params.destinationId,
       destinationName: params.destinationName,
+      destinationIds: params.destinationIds,
       routeHubs: params.routeHubs,
       items: params.items
     });
 
-    if (isPackageDestinationSync) {
-      // Ensure explicit multi-destination IDs from the source package are included at destination level
-      const destTargetsSeen = new Set<string>();
-      const destLevelTargets: ResolvedTargetDescriptor[] = [];
-
-      const pushDestTarget = (rawId?: string, rawName?: string) => {
-        if (!rawId && !rawName) return;
-        const resolved = this.resolveCanonicalTarget({
-          targetId: rawId || rawName,
-          targetName: rawName || rawId,
-          targetType: 'DESTINATION'
-        });
-        if (!resolved.targetId || destTargetsSeen.has(resolved.targetId)) return;
-        destTargetsSeen.add(resolved.targetId);
-        destLevelTargets.push({
-          targetId: resolved.targetId,
-          targetType: 'DESTINATION',
-          targetName: resolved.targetName || rawName || resolved.targetId
-        });
-      };
-
-      if (Array.isArray(params.destinationIds)) {
-        params.destinationIds.forEach((did) => pushDestTarget(did));
-      }
-
-      // Check if any hub has its own published hub-specific config; otherwise map cleanly to its parent Destination
-      targets.forEach((t) => {
-        if (t.targetType === 'DESTINATION') {
-          pushDestTarget(t.targetId, t.targetName);
-          return;
-        }
-        const ownHubCfg = this.getCachedConfigByTargetId(t.targetId);
-        const hasOwnPublishedHubCfg = Boolean(
-          ownHubCfg &&
-          ownHubCfg.status === 'PUBLISHED' &&
-          ownHubCfg.isActive === true &&
-          (ownHubCfg.sections || []).some((s) => s.isActive !== false && (s.heading?.trim() || s.htmlContent?.trim()))
-        );
-        if (hasOwnPublishedHubCfg) {
-          if (!destTargetsSeen.has(t.targetId)) {
-            destTargetsSeen.add(t.targetId);
-            destLevelTargets.push(t);
-          }
-        } else if (t.parentDestinationId) {
-          pushDestTarget(t.parentDestinationId, t.parentDestinationName);
-        } else {
-          pushDestTarget(params.destinationId || t.targetId, params.destinationName || t.targetName);
-        }
-      });
-
-      if (destLevelTargets.length === 0 && (params.destinationId || params.destinationName)) {
-        pushDestTarget(params.destinationId, params.destinationName);
-      }
-
-      if (destLevelTargets.length > 0) {
-        targets = destLevelTargets;
-      }
-    }
-
     const missingTargets: ResolvedTargetDescriptor[] = [];
-    const rawResolved: Array<{
-      target: ResolvedTargetDescriptor;
-      config: DestinationCommercialTermsConfig;
-      activeSections: DestinationTermsSection[];
-      contentHash: string;
-      inheritedFromParentId?: string;
-      inheritedFromParentName?: string;
-    }> = [];
+    const destinationEntries: QuotationDestinationTermsEntry[] = [];
 
     targets.forEach((target) => {
-      const resolution = this.resolvePublishedConfigForTarget(target, {
-        allowParentDestinationFallback: isPackageDestinationSync
-      });
+      const resolution = this.resolvePublishedConfigForTarget(target);
       if (!resolution.config) {
         missingTargets.push(target);
         return;
@@ -1049,58 +1097,29 @@ class DestinationCommercialTermsService {
       }
 
       const contentHash = resolution.config.contentHash || computeSectionsContentHash(activeSections);
-      rawResolved.push({
-        target,
-        config: resolution.config,
-        activeSections,
+      const htmlText = renderDestinationSectionsToHtml(activeSections);
+      const plainText = renderDestinationSectionsToPlainText(activeSections);
+      const whatsAppText = renderDestinationSectionsToWhatsApp(activeSections);
+
+      destinationEntries.push({
+        targetId: target.targetId,
+        targetType: 'DESTINATION',
+        targetName: target.targetName,
+        configId: resolution.config.id,
+        version: resolution.config.version || 1,
+        publishedAt: resolution.config.publishedAt,
+        publishedBy: resolution.config.publishedBy,
+        consolidatedTargetIds: [target.targetId],
+        consolidatedTargetNames: [target.targetName],
         contentHash,
-        inheritedFromParentId: resolution.inheritedFromParentId,
-        inheritedFromParentName: resolution.inheritedFromParentName
-      });
-    });
-
-    // Safe Multi-Destination Consolidation:
-    // Group only when consecutive or multiple destinations have identical active section hashes.
-    const consolidatedEntries: QuotationDestinationTermsEntry[] = [];
-    const hashToEntryIndex = new Map<string, number>();
-
-    rawResolved.forEach((item) => {
-      const existingIdx = hashToEntryIndex.get(item.contentHash);
-      if (existingIdx !== undefined) {
-        const entry = consolidatedEntries[existingIdx];
-        entry.consolidatedTargetIds = [...(entry.consolidatedTargetIds || [entry.targetId]), item.target.targetId];
-        entry.consolidatedTargetNames = [...(entry.consolidatedTargetNames || [entry.targetName]), item.target.targetName];
-        // Update display heading of consolidated entry
-        entry.targetName = entry.consolidatedTargetNames.join(' & ');
-        return;
-      }
-
-      const htmlText = renderDestinationSectionsToHtml(item.activeSections);
-      const plainText = renderDestinationSectionsToPlainText(item.activeSections);
-      const whatsAppText = renderDestinationSectionsToWhatsApp(item.activeSections);
-
-      const newEntry: QuotationDestinationTermsEntry = {
-        targetId: item.target.targetId,
-        targetType: item.target.targetType,
-        targetName: item.target.targetName,
-        configId: item.config.id,
-        version: item.config.version || 1,
-        inheritedFromParentId: item.inheritedFromParentId,
-        inheritedFromParentName: item.inheritedFromParentName,
-        consolidatedTargetIds: [item.target.targetId],
-        consolidatedTargetNames: [item.target.targetName],
-        contentHash: item.contentHash,
-        sections: item.activeSections.map((s) => ({ ...s })),
+        sections: activeSections.map((s) => ({ ...s })),
         htmlText,
         plainText,
         whatsAppText
-      };
-
-      hashToEntryIndex.set(item.contentHash, consolidatedEntries.length);
-      consolidatedEntries.push(newEntry);
+      });
     });
 
-    // Check exception approval validity (must cover every currently missing target ID)
+    // Check exception approval validity (must cover every currently missing destination ID)
     const approval = params.termsExceptionApproval;
     const isExceptionApproved = Boolean(
       approval &&
@@ -1114,7 +1133,7 @@ class DestinationCommercialTermsService {
       termsStatus = 'DRAFT_UNCHECKED';
     } else if (missingTargets.length > 0) {
       termsStatus = isExceptionApproved ? 'TERMS_APPROVED' : 'TERMS_MISSING';
-    } else if (consolidatedEntries.length > 0) {
+    } else if (destinationEntries.length > 0) {
       termsStatus = params.isFinalised ? 'QUOTATION_FINALISED' : 'TERMS_CONFIGURED';
     }
 
@@ -1123,25 +1142,22 @@ class DestinationCommercialTermsService {
       termsStatus === 'TERMS_APPROVED' ||
       termsStatus === 'QUOTATION_FINALISED';
 
-    // Build combined formatted outputs across all resolved destination groups
-    const isMultiGroup = consolidatedEntries.length > 1;
-    const combinedHtml = consolidatedEntries
+    // Build combined formatted outputs keeping each destination cleanly separated under its own heading
+    const combinedHtml = destinationEntries
       .map((entry) => {
-        const groupHeader = isMultiGroup || consolidatedEntries.length === 1
-          ? `<div style="margin: 8px 0 4px 0; padding: 4px 8px; background: #f8fafc; border-left: 3px solid #0f172a; font-size: 10.5px; font-weight: 800; color: #0f172a; text-transform: uppercase; letter-spacing: 0.04em;">${entry.targetName} — Commercial Quotation Terms <span style="font-weight: 600; color: #64748b; text-transform: none;">(v${entry.version}${entry.inheritedFromParentName ? ` • Inherited from ${entry.inheritedFromParentName}` : ''})</span></div>`
-          : '';
+        const groupHeader = `<div style="margin: 8px 0 4px 0; padding: 4px 8px; background: #f8fafc; border-left: 3px solid #0f172a; font-size: 10.5px; font-weight: 800; color: #0f172a; text-transform: uppercase; letter-spacing: 0.04em;">${entry.targetName} — Commercial Quotation Terms <span style="font-weight: 600; color: #64748b; text-transform: none;">(v${entry.version})</span></div>`;
         return `<div style="margin-bottom: 10px;">${groupHeader}${entry.htmlText}</div>`;
       })
       .join('');
 
-    const combinedPlainText = consolidatedEntries
+    const combinedPlainText = destinationEntries
       .map((entry) => {
         const header = `${entry.targetName.toUpperCase()} — COMMERCIAL QUOTATION TERMS (v${entry.version})`;
         return `${header}\n${entry.plainText}`;
       })
       .join('\n\n----------------------------------------\n\n');
 
-    const combinedWhatsAppText = consolidatedEntries
+    const combinedWhatsAppText = destinationEntries
       .map((entry) => {
         const header = `📍 *${entry.targetName.toUpperCase()} — COMMERCIAL QUOTATION TERMS (v${entry.version})*`;
         return `${header}\n\n${entry.whatsAppText}`;
@@ -1155,14 +1171,14 @@ class DestinationCommercialTermsService {
       quoteVersion: params.quoteVersion || 1,
       destinationIds: targets.map((t) => t.targetId),
       destinationNames: targets.map((t) => t.targetName),
-      entries: consolidatedEntries,
+      entries: destinationEntries,
       missingDestinationIds: missingTargets.map((t) => t.targetId),
       missingDestinationNames: missingTargets.map((t) => t.targetName),
       termsStatus,
       termsExceptionApproval: isExceptionApproved ? approval : undefined,
       combinedHeading:
-        consolidatedEntries.length === 1
-          ? `${COMMERCIAL_QUOTATION_TERMS_HEADING} — ${consolidatedEntries[0].targetName}`
+        destinationEntries.length === 1
+          ? `${COMMERCIAL_QUOTATION_TERMS_HEADING} — ${destinationEntries[0].targetName}`
           : COMMERCIAL_QUOTATION_TERMS_HEADING,
       combinedHtml,
       combinedPlainText,
@@ -1174,7 +1190,7 @@ class DestinationCommercialTermsService {
       canFinalise,
       canExportCompleteQuote: canFinalise,
       missingTargets,
-      resolvedEntries: consolidatedEntries,
+      resolvedEntries: destinationEntries,
       snapshot
     };
   }
@@ -1270,7 +1286,8 @@ class DestinationCommercialTermsService {
   }
 
   /**
-   * Saves a draft OR publishes a new version for a single destination/region/hub independently.
+   * Saves a draft OR publishes a new version strictly at the Destination level.
+   * Regions, Hubs, Cities, Prefectures, and sub-areas are NOT permitted to have separate Commercial Quotation Terms.
    * When saving a Draft on an already-published config, `sections` remains the live published version
    * while `draftSections` holds the pending unpublished draft edits so B2B quotes never display unpublished drafts!
    */
@@ -1294,8 +1311,18 @@ class DestinationCommercialTermsService {
   }): Promise<DestinationCommercialTermsConfig> {
     this.assertAdminOrContentPermission(params.user);
 
-    const canonical = this.resolveCanonicalTarget(params.target);
-    const existing = this.memoryConfigs.get(canonical.targetId);
+    if (params.target.targetType === 'HUB' || params.target.targetType === 'REGION') {
+      throw new Error(
+        `Commercial Quotation Terms must be configured at the Destination level only. Separate terms for ${params.target.targetType} ("${params.target.targetName || params.target.targetId}") are not permitted.`
+      );
+    }
+
+    const canonical = this.resolveCanonicalDestinationTarget({
+      targetId: params.target.targetId,
+      targetName: params.target.targetName,
+      targetType: 'DESTINATION'
+    });
+    const existing = this.getCachedDestinationConfig(canonical.targetId);
     const now = new Date().toISOString();
     const docId = existing?.id || getCanonicalTermsDocId(canonical.targetId);
     const actorName = params.user?.name || params.user?.email || 'Admin CMS';
@@ -1313,14 +1340,14 @@ class DestinationCommercialTermsService {
       nextConfig = {
         id: docId,
         targetId: canonical.targetId,
-        targetType: canonical.targetType,
+        targetType: 'DESTINATION',
         targetName: canonical.targetName,
-        parentDestinationId: canonical.parentDestinationId,
-        parentDestinationName: canonical.parentDestinationName,
+        parentDestinationId: undefined,
+        parentDestinationName: undefined,
         version: nextVersion,
         status: 'PUBLISHED',
         isActive: params.isActive !== false,
-        allowParentInheritance: Boolean(params.allowParentInheritance),
+        allowParentInheritance: false,
         sections: sanitizedSections,
         draftSections: undefined,
         hasUnpublishedDraft: false,
@@ -1376,17 +1403,14 @@ class DestinationCommercialTermsService {
       nextConfig = {
         id: docId,
         targetId: canonical.targetId,
-        targetType: canonical.targetType,
+        targetType: 'DESTINATION',
         targetName: canonical.targetName,
-        parentDestinationId: canonical.parentDestinationId,
-        parentDestinationName: canonical.parentDestinationName,
+        parentDestinationId: undefined,
+        parentDestinationName: undefined,
         version: nextVersion,
         status: isAlreadyPublished ? 'PUBLISHED' : 'DRAFT',
         isActive: isAlreadyPublished ? existing!.isActive : (params.isActive !== false),
-        allowParentInheritance:
-          params.allowParentInheritance !== undefined
-            ? Boolean(params.allowParentInheritance)
-            : Boolean(existing?.allowParentInheritance),
+        allowParentInheritance: false,
         sections: isAlreadyPublished ? existing!.sections : sanitizedSections,
         draftSections: isAlreadyPublished ? sanitizedSections : undefined,
         hasUnpublishedDraft: isAlreadyPublished ? true : false,
@@ -1452,6 +1476,11 @@ class DestinationCommercialTermsService {
     user?: Partial<User> | null;
   }): Promise<DestinationCommercialTermsConfig> {
     this.assertAdminOrContentPermission(params.user);
+    if (params.target.targetType === 'HUB' || params.target.targetType === 'REGION') {
+      throw new Error(
+        `Commercial Quotation Terms must be configured at the Destination level only. Separate terms for ${params.target.targetType} ("${params.target.targetName || params.target.targetId}") are not permitted.`
+      );
+    }
     const now = new Date().toISOString();
     let sections: DestinationTermsSection[] = [];
     let copiedFromTargetId: string | undefined;
@@ -1460,11 +1489,9 @@ class DestinationCommercialTermsService {
     if (params.mode === 'TEMPLATE_16') {
       sections = buildInitial16SectionsClone();
     } else if (params.mode === 'COPY_FROM' && params.sourceTargetId) {
-      const sourceCanonical = this.resolveCanonicalTarget({ targetId: params.sourceTargetId });
-      const sourceConfig =
-        this.memoryConfigs.get(sourceCanonical.targetId) || this.memoryConfigs.get(params.sourceTargetId);
+      const sourceConfig = this.getCachedDestinationConfig(params.sourceTargetId);
       if (!sourceConfig) {
-        throw new Error(`Source destination "${params.sourceTargetId}" does not have configured terms to copy.`);
+        throw new Error(`Source destination "${params.sourceTargetId}" does not have configured Destination-level terms to copy.`);
       }
       const sourceSections =
         sourceConfig.draftSections && sourceConfig.draftSections.length > 0
@@ -1599,6 +1626,249 @@ class DestinationCommercialTermsService {
     } catch (err) {
       console.warn('[DestinationTermsService] Failed to record admin missing terms notification:', err);
     }
+  }
+
+  // ==========================================================================
+  // LEGACY REGION / HUB TERMS AUDIT & SAFE NON-DESTRUCTIVE MIGRATION HELPERS
+  // ==========================================================================
+
+  /**
+   * Returns any legacy HUB or REGION Commercial Quotation Terms records currently in cache/Firestore.
+   * These records are NEVER applied to quotations; they are surfaced strictly for Admin review & safe consolidation.
+   */
+  public getLegacySubDestinationConfigs(destinationId?: string): DestinationCommercialTermsConfig[] {
+    const canonicalFilterDestId = destinationId
+      ? this.resolveCanonicalDestinationTarget({ targetId: destinationId, targetType: 'DESTINATION' }).targetId
+      : null;
+
+    return Array.from(this.memoryConfigs.values()).filter((cfg) => {
+      if (cfg.targetType !== 'HUB' && cfg.targetType !== 'REGION') return false;
+      if (!canonicalFilterDestId) return true;
+      const parentDesc = this.resolveCanonicalDestinationTarget({
+        targetId: cfg.targetId,
+        targetName: cfg.targetName,
+        targetType: cfg.targetType,
+        parentDestinationId: cfg.parentDestinationId,
+        parentDestinationName: cfg.parentDestinationName
+      });
+      return parentDesc.targetId === canonicalFilterDestId;
+    });
+  }
+
+  /**
+   * Audits all legacy HUB/REGION Commercial Quotation Terms records, mapping each to its parent
+   * Master Destination and classifying whether it is:
+   * - DUPLICATE_OF_DESTINATION (identical hash to existing destination-level terms)
+   * - SAFE_CONSOLIDATABLE (no destination-level terms yet AND all active legacy children have identical hash)
+   * - CONFLICTING_REVIEW_REQUIRED (differs from destination-level terms OR sibling legacy children conflict — NEVER auto-chosen)
+   * - ARCHIVED (already archived/deactivated)
+   */
+  public auditLegacySubDestinationTerms(destinationId?: string): DestinationLegacyMigrationAudit[] {
+    const legacyList = this.getLegacySubDestinationConfigs(destinationId);
+    const grouped = new Map<string, { destinationName: string; records: DestinationCommercialTermsConfig[] }>();
+
+    legacyList.forEach((cfg) => {
+      const parentDesc = this.resolveCanonicalDestinationTarget({
+        targetId: cfg.targetId,
+        targetName: cfg.targetName,
+        targetType: cfg.targetType,
+        parentDestinationId: cfg.parentDestinationId,
+        parentDestinationName: cfg.parentDestinationName
+      });
+      const existingGroup = grouped.get(parentDesc.targetId);
+      if (existingGroup) {
+        existingGroup.records.push(cfg);
+      } else {
+        grouped.set(parentDesc.targetId, {
+          destinationName: parentDesc.targetName || cfg.parentDestinationName || parentDesc.targetId,
+          records: [cfg]
+        });
+      }
+    });
+
+    const audits: DestinationLegacyMigrationAudit[] = [];
+
+    grouped.forEach((group, destId) => {
+      const destConfig = this.getCachedDestinationConfig(destId);
+      const destSections = destConfig
+        ? (destConfig.sections || []).filter((s) => s.isActive !== false && (s.heading?.trim() || s.htmlContent?.trim()))
+        : [];
+      const destHash = destConfig ? (destConfig.contentHash || computeSectionsContentHash(destSections)) : undefined;
+
+      const activeLegacyHashes = new Set<string>();
+      const prepared = group.records.map((cfg) => {
+        const activeSecs = (cfg.sections || []).filter(
+          (s) => s.isActive !== false && (s.heading?.trim() || s.htmlContent?.trim())
+        );
+        const hash = cfg.contentHash || computeSectionsContentHash(activeSecs);
+        const isArchived = (cfg.status as string) === 'ARCHIVED' || cfg.isActive === false;
+        if (!isArchived && activeSecs.length > 0) {
+          activeLegacyHashes.add(hash);
+        }
+        return { cfg, activeSecs, hash, isArchived };
+      });
+
+      let duplicateCount = 0;
+      let safeConsolidatableCount = 0;
+      let conflictCount = 0;
+      let unambiguousSourceTargetId: string | undefined;
+
+      const legacyRecords: LegacySubDestinationTermsRecord[] = prepared.map(({ cfg, activeSecs, hash, isArchived }) => {
+        let status: LegacyTermsAuditStatus;
+        let reason: string;
+
+        if (isArchived) {
+          status = 'ARCHIVED';
+          reason = 'Archived legacy record; ignored by quotations and preserved for historical audit.';
+        } else if (destConfig && destHash) {
+          if (hash === destHash) {
+            status = 'DUPLICATE_OF_DESTINATION';
+            reason = `Matches ${group.destinationName}'s authoritative Destination-level terms (v${destConfig.version}). Safe to archive after verification.`;
+            duplicateCount += 1;
+          } else {
+            status = 'CONFLICTING_REVIEW_REQUIRED';
+            reason = `Differs from ${group.destinationName}'s authoritative Destination-level terms (v${destConfig.version}). Admin review required — never auto-applied.`;
+            conflictCount += 1;
+          }
+        } else if (activeSecs.length === 0) {
+          status = 'ARCHIVED';
+          reason = 'Legacy record contains no active sections.';
+        } else if (activeLegacyHashes.size === 1) {
+          status = 'SAFE_CONSOLIDATABLE';
+          reason = `Unambiguous candidate for ${group.destinationName} (no conflicting legacy hub/region variants).`;
+          safeConsolidatableCount += 1;
+          if (!unambiguousSourceTargetId) {
+            unambiguousSourceTargetId = cfg.targetId;
+          }
+        } else {
+          status = 'CONFLICTING_REVIEW_REQUIRED';
+          reason = `Multiple conflicting legacy hub/region term versions exist for ${group.destinationName}. Admin must review and explicitly select or merge into Destination-level terms.`;
+          conflictCount += 1;
+        }
+
+        return {
+          config: cfg,
+          parentDestinationId: destId,
+          parentDestinationName: group.destinationName,
+          contentHash: hash,
+          activeSectionCount: activeSecs.length,
+          status,
+          reason
+        };
+      });
+
+      audits.push({
+        destinationId: destId,
+        destinationName: group.destinationName,
+        hasDestinationConfig: Boolean(destConfig),
+        destinationConfigVersion: destConfig?.version,
+        destinationContentHash: destHash,
+        legacyRecords,
+        duplicateCount,
+        safeConsolidatableCount,
+        conflictCount,
+        canAutoConsolidateUnambiguously: !destConfig && conflictCount === 0 && safeConsolidatableCount > 0,
+        unambiguousSourceTargetId: !destConfig && conflictCount === 0 ? unambiguousSourceTargetId : undefined
+      });
+    });
+
+    return audits;
+  }
+
+  /**
+   * Explicitly promotes a verified legacy HUB/REGION Commercial Quotation Terms record
+   * into the authoritative Destination-level configuration.
+   * Non-destructive: preserves the legacy source record and audit trail until Admin explicitly archives it.
+   */
+  public async consolidateLegacyTermsToDestinationAsync(params: {
+    destinationId: string;
+    destinationName?: string;
+    sourceLegacyTargetId: string;
+    publish: boolean;
+    user?: Partial<User> | null;
+  }): Promise<DestinationCommercialTermsConfig> {
+    this.assertAdminOrContentPermission(params.user);
+    const legacyConfig = this.memoryConfigs.get(params.sourceLegacyTargetId);
+    if (!legacyConfig || (legacyConfig.targetType !== 'HUB' && legacyConfig.targetType !== 'REGION')) {
+      throw new Error(`Legacy hub/region terms record "${params.sourceLegacyTargetId}" was not found.`);
+    }
+
+    const destTarget = this.resolveCanonicalDestinationTarget({
+      targetId: params.destinationId,
+      targetName: params.destinationName || legacyConfig.parentDestinationName,
+      targetType: 'DESTINATION'
+    });
+
+    const sourceSections =
+      legacyConfig.sections && legacyConfig.sections.length > 0
+        ? legacyConfig.sections
+        : (legacyConfig.draftSections || []);
+
+    const clonedSections = sourceSections.map((s, idx) => ({
+      ...s,
+      sectionId: `sec-${idx + 1}-${Math.random().toString(36).slice(2, 6)}`,
+      displayOrder: idx + 1
+    }));
+
+    return this.saveDestinationTermsAsync({
+      target: {
+        targetId: destTarget.targetId,
+        targetName: destTarget.targetName,
+        targetType: 'DESTINATION'
+      },
+      sections: clonedSections,
+      publish: params.publish,
+      isActive: true,
+      sourceTemplateType: 'COPIED',
+      copiedFromTargetId: legacyConfig.targetId,
+      copiedFromTargetName: `${legacyConfig.targetName} (Legacy ${legacyConfig.targetType})`,
+      changeSummary: `Consolidated from legacy ${legacyConfig.targetType} terms (${legacyConfig.targetName} / ${legacyConfig.targetId}) to Destination-level configuration`,
+      user: params.user
+    });
+  }
+
+  /**
+   * Non-destructive post-verification archive of a legacy HUB/REGION terms record.
+   * Preserves the source Firestore document and version history for audit/rollback while marking it inactive.
+   */
+  public async archiveLegacySubDestinationRecordAsync(
+    legacyTargetId: string,
+    user?: Partial<User> | null
+  ): Promise<DestinationCommercialTermsConfig> {
+    this.assertAdminOrContentPermission(user);
+    const legacyConfig = this.memoryConfigs.get(legacyTargetId);
+    if (!legacyConfig || (legacyConfig.targetType !== 'HUB' && legacyConfig.targetType !== 'REGION')) {
+      throw new Error(`Legacy hub/region terms record "${legacyTargetId}" was not found.`);
+    }
+    const now = new Date().toISOString();
+    const actorName = user?.name || user?.email || 'Admin CMS';
+    const archived: DestinationCommercialTermsConfig = {
+      ...legacyConfig,
+      status: 'ARCHIVED',
+      isActive: false,
+      updatedAt: now,
+      updatedBy: actorName
+    };
+    this.memoryConfigs.set(legacyConfig.targetId, archived);
+    this.saveToLocalCache();
+    this.notifyListeners();
+
+    if (firestore) {
+      try {
+        await setDoc(doc(firestore, COLLECTION_TERMS, archived.id), cleanFirestorePayload(archived));
+      } catch (err) {
+        console.warn('[DestinationTermsService] Firestore archive sync warning:', err);
+      }
+    }
+    return archived;
+  }
+
+  /**
+   * Test-only helper to seed a pre-existing legacy HUB or REGION terms record into cache
+   * to verify migration detection, conflict handling, and strict exclusion from quotation resolution.
+   */
+  public seedLegacyConfigForMigrationTests(config: DestinationCommercialTermsConfig): void {
+    this.memoryConfigs.set(config.targetId, { ...config });
   }
 }
 

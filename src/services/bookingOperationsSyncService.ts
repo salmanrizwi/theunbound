@@ -1,5 +1,6 @@
 import {
   Booking,
+  BookingDayNarrativeAuditRecord,
   BookingInvoice,
   BookingItem,
   CurrencyCode,
@@ -27,6 +28,15 @@ import {
   sortItemsByQuotationSequence
 } from './supplierAllocationEngine';
 import { resolveStrictProductCategory } from './productCategorySyncService';
+import {
+  hasBookingOperationsPermission,
+  isInternalStaff
+} from './permissionEngine';
+import {
+  convertPlainTextToSemanticHtml,
+  isHtmlContent,
+  sanitizeRichText
+} from '../utils/richTextFormatter';
 
 // ============================================================================
 // AUTHORITATIVE BOOKING OPERATIONS SYNCHRONISATION & VALIDATION ENGINE
@@ -75,6 +85,7 @@ export interface HydratedBookingServiceItem extends BookingItem {
   resolvedQuotationVersionId?: string;
   resolvedQuotationItemId?: string;
   resolvedDayNarrativeOverview: string;
+  resolvedDayNarrativeHtml?: string;
   resolvedQuotationNarrativeOverview: string;
   narrativeReviewRequired?: boolean;
   narrativeReviewReason?: string;
@@ -162,6 +173,8 @@ export interface ChronologicalDayGroup {
   displayDateLabel: string;
   /** Authoritative Daywise Narrative & Overview resolved ONCE at the Itinerary Day level (never repeated per activity) */
   dayNarrativeOverview: string;
+  /** Sanitized rich-text HTML for Daywise Narrative & Overview when formatted with rich text */
+  dayNarrativeHtml?: string;
   items: HydratedBookingServiceItem[];
 }
 
@@ -513,6 +526,15 @@ export function formatRichContentForDisplay(raw?: string | null): string {
   if (!raw || typeof raw !== 'string') return '';
   let text = raw;
   if (/<[a-z][\s\S]*>/i.test(text)) {
+    // Preserve ordered list numbering (1., 2., 3.) cleanly before converting unordered <li> to "- "
+    text = text.replace(/<\s*ol[^>]*>([\s\S]*?)<\/\s*ol\s*>/gi, (_match, inner: string) => {
+      let idx = 0;
+      const numbered = inner.replace(/<\s*li[^>]*>([\s\S]*?)<\/\s*li\s*>/gi, (_m, itemBody: string) => {
+        idx += 1;
+        return `\n${idx}. ${itemBody.trim()}`;
+      });
+      return `\n${numbered}\n`;
+    });
     text = text
       .replace(/<\s*br\s*\/?>/gi, '\n')
       .replace(/<\/\s*(p|div|h1|h2|h3|h4|h5|h6|tr)\s*>/gi, '\n\n')
@@ -745,11 +767,17 @@ export function hydrateBookingServiceItem(
     (!formattedAuthoritativeDayRecordText || formattedAuthoritativeDayRecordText !== formattedLegacyItemQuoteNarrative);
 
   const hasAuthoritativeDayRecord = Boolean(matchedItineraryDay);
-  const resolvedDayNarrativeOverview = formatRichContentForDisplay(
+  const rawDayNarrativeSource =
     (!isAuthoritativeDayJourneyLeak ? authoritativeDayRecordText : '') ||
-      (!hasAuthoritativeDayRecord && !isExplicitDayJourneyLeak ? explicitDayNarrative : '') ||
-      (!hasAuthoritativeDayRecord && !isLegacyJourneyLeak ? legacyItemQuoteNarrative : '')
-  );
+    (!hasAuthoritativeDayRecord && !isExplicitDayJourneyLeak ? explicitDayNarrative : '') ||
+    (!hasAuthoritativeDayRecord && !isLegacyJourneyLeak ? legacyItemQuoteNarrative : '');
+  const resolvedDayNarrativeOverview = formatRichContentForDisplay(rawDayNarrativeSource);
+  const resolvedDayNarrativeHtml =
+    matchedItineraryDay?.narrativeOverviewHtml
+      ? sanitizeRichText(matchedItineraryDay.narrativeOverviewHtml)
+      : rawDayNarrativeSource && isHtmlContent(rawDayNarrativeSource)
+      ? sanitizeRichText(rawDayNarrativeSource)
+      : undefined;
   const resolvedQuotationNarrativeOverview = resolvedDayNarrativeOverview;
 
   const productHighlights: string[] | undefined = (productRecord as any)?.highlights;
@@ -1037,6 +1065,7 @@ export function hydrateBookingServiceItem(
     resolvedQuotationVersionId: item.quotationVersionId || booking?.sourceQuoteVersionId,
     resolvedQuotationItemId: item.quotationItemId || item.sourceQuoteItemId || item.id,
     resolvedDayNarrativeOverview,
+    ...(resolvedDayNarrativeHtml ? { resolvedDayNarrativeHtml } : {}),
     resolvedQuotationNarrativeOverview,
     narrativeReviewRequired: item.narrativeReviewRequired,
     narrativeReviewReason: item.narrativeReviewReason,
@@ -1118,6 +1147,7 @@ export interface ResolvedItineraryDayDisplay {
   dayTitleLabel: string;
   displayDateLabel: string;
   dayNarrativeOverview: string;
+  dayNarrativeHtml?: string;
 }
 
 function buildVoucherDayTitleLabel(params: {
@@ -1270,6 +1300,14 @@ export function resolveAuthoritativeDayNarrative(params: {
     resolvedDate ||
     'UNSCHEDULED';
 
+  const formattedNarrative = rawNarrative ? formatRichContentForDisplay(rawNarrative) : '';
+  const resolvedNarrativeHtml =
+    matchedDay?.narrativeOverviewHtml
+      ? sanitizeRichText(matchedDay.narrativeOverviewHtml)
+      : rawNarrative && isHtmlContent(rawNarrative)
+      ? sanitizeRichText(rawNarrative)
+      : undefined;
+
   return {
     dayKey,
     itineraryDayId: resolvedItineraryDayId,
@@ -1286,7 +1324,8 @@ export function resolveAuthoritativeDayNarrative(params: {
       dayTheme: resolvedTheme
     }),
     displayDateLabel: resolvedDate ? formatReadableDate(resolvedDate) : 'Date To Be Confirmed',
-    dayNarrativeOverview: rawNarrative ? formatRichContentForDisplay(rawNarrative) : ''
+    dayNarrativeOverview: formattedNarrative,
+    ...(resolvedNarrativeHtml ? { dayNarrativeHtml: resolvedNarrativeHtml } : {})
   };
 }
 
@@ -1331,7 +1370,8 @@ export function buildVoucherItineraryDaysSnapshot(
       ...(resolved.dayNarrativeOverview
         ? {
             narrativeOverview: resolved.dayNarrativeOverview,
-            overview: resolved.dayNarrativeOverview
+            overview: resolved.dayNarrativeOverview,
+            ...(resolved.dayNarrativeHtml ? { narrativeOverviewHtml: resolved.dayNarrativeHtml } : {})
           }
         : {})
     });
@@ -1791,6 +1831,7 @@ export function groupBookingItemsByDay(
       dayTitleLabel: dayInfo.dayTitleLabel,
       displayDateLabel: dayInfo.displayDateLabel,
       dayNarrativeOverview: dayInfo.dayNarrativeOverview,
+      ...(dayInfo.dayNarrativeHtml ? { dayNarrativeHtml: dayInfo.dayNarrativeHtml } : {}),
       items: orderedItems
     };
   });
@@ -3628,7 +3669,8 @@ export function resolveBookingItineraryDays(booking: Booking | null | undefined)
       destinationName: firstNonEmpty(existing?.destinationName, day.destinationName) || undefined,
       theme: firstNonEmpty(existing?.theme, day.theme) || undefined,
       narrativeOverview: firstNonEmpty(existing?.narrativeOverview, day.narrativeOverview, existing?.overview, day.overview) || undefined,
-      overview: firstNonEmpty(existing?.overview, day.overview, existing?.narrativeOverview, day.narrativeOverview) || undefined
+      overview: firstNonEmpty(existing?.overview, day.overview, existing?.narrativeOverview, day.narrativeOverview) || undefined,
+      narrativeOverviewHtml: firstNonEmpty(existing?.narrativeOverviewHtml, day.narrativeOverviewHtml) || undefined
     };
     byId.set(merged.itineraryDayId, merged);
     if (merged.dayId) byId.set(merged.dayId, merged);
@@ -4469,4 +4511,355 @@ export function applyBookingServiceItemArrangement(
     affectedVoucherIds
   };
 }
+
+// ============================================================================
+// DAY-WISE NARRATIVE & OVERVIEW — ADMIN EDITING, OVERRIDE & AUDIT ENGINE
+// ============================================================================
+
+export const MAX_DAY_NARRATIVE_HTML_LENGTH = 35000;
+
+/**
+ * Authoritative permission check for editing booking Day-Wise Narrative & Overview.
+ * Strictly restricted to approved internal Admin / operations staff with `manage_service_items`.
+ * NEVER grants access to B2B Agents, Buyers, Viewers, or unauthenticated users.
+ */
+export function canEditBookingDayNarrative(user: User | null | undefined): boolean {
+  if (!user) return false;
+  if (
+    user.role === 'B2B_AGENT' ||
+    user.role === 'BUYER' ||
+    (user as any).role === 'AGENT' ||
+    user.userType === 'B2B_AGENT' ||
+    user.userType === 'BUYER'
+  ) {
+    return false;
+  }
+  return isInternalStaff(user) && hasBookingOperationsPermission(user, 'manage_service_items');
+}
+
+export interface UpdateBookingDayNarrativeParams {
+  itineraryDayId: string;
+  dayNumber?: number;
+  /** Rich-text HTML or plain text entered by Admin in the Day-Wise Narrative & Overview editor */
+  narrativeHtml: string;
+  editReason?: string;
+}
+
+export interface BookingDayNarrativeUpdateResult {
+  success: boolean;
+  changed: boolean;
+  updatedBooking?: Booking;
+  targetDay?: ItineraryDayMetadata;
+  auditRecord?: BookingDayNarrativeAuditRecord;
+  affectedVoucherIds: string[];
+  affectedServiceItemIds: string[];
+  code?: 'UNAUTHORIZED' | 'VALIDATION_ERROR' | 'NOT_FOUND' | 'NO_CHANGES';
+  error?: string;
+}
+
+/**
+ * Normalizes and validates rich-text content for an itinerary day's Narrative & Overview.
+ * Returns both sanitized rich HTML (preserving paragraphs, headings, lists, bold, italic, breaks)
+ * and clean plain text for PDF / Excel / plain-text outputs.
+ */
+export function normalizeBookingDayNarrativeContent(rawInput: string | null | undefined): {
+  sanitizedHtml: string;
+  plainText: string;
+  isEmpty: boolean;
+  error?: string;
+} {
+  const input = typeof rawInput === 'string' ? rawInput.trim() : '';
+  if (input.length > MAX_DAY_NARRATIVE_HTML_LENGTH) {
+    return {
+      sanitizedHtml: '',
+      plainText: '',
+      isEmpty: true,
+      error: `Day-Wise Narrative & Overview exceeds maximum length of ${MAX_DAY_NARRATIVE_HTML_LENGTH.toLocaleString()} characters.`
+    };
+  }
+  if (!input) {
+    return { sanitizedHtml: '', plainText: '', isEmpty: true };
+  }
+
+  const sanitizedHtml = isHtmlContent(input)
+    ? sanitizeRichText(input)
+    : sanitizeRichText(convertPlainTextToSemanticHtml(input));
+  const plainText = formatRichContentForDisplay(sanitizedHtml || input);
+
+  if (!plainText) {
+    return { sanitizedHtml: '', plainText: '', isEmpty: true };
+  }
+
+  return {
+    sanitizedHtml,
+    plainText,
+    isEmpty: false
+  };
+}
+
+/**
+ * Pure, deterministic engine that updates ONLY the target itinerary day's Narrative & Overview
+ * on a Booking record:
+ * - Strictly belongs to the Itinerary Day (`itineraryDayId`), NEVER duplicated per service item.
+ * - Preserves original quotation narrative (`originalQuotationNarrativeOverview`) when first overridden.
+ * - Never modifies other itinerary days, service item IDs, sequence, supplier allocations,
+ *   booking pricing, or original quotation records.
+ * - Preserves historical snapshots on previously issued vouchers (`itineraryDaysSnapshot` / `serviceItemsSnapshot`)
+ *   and marks affected active issued vouchers as `isOutdated: true` so revised documents pull the new narrative.
+ * - Records a complete audit entry in `booking.dayNarrativeAuditLog`.
+ */
+export function applyBookingDayNarrativeUpdate(
+  booking: Booking,
+  params: UpdateBookingDayNarrativeParams,
+  actor: User | null | undefined,
+  options?: { timestamp?: string }
+): BookingDayNarrativeUpdateResult {
+  if (!canEditBookingDayNarrative(actor) || !actor) {
+    return {
+      success: false,
+      changed: false,
+      affectedVoucherIds: [],
+      affectedServiceItemIds: [],
+      code: 'UNAUTHORIZED',
+      error: 'Only authorized internal Admin staff with booking edit permissions can edit Day-Wise Narrative & Overview.'
+    };
+  }
+
+  const targetDayId = (params.itineraryDayId || '').trim();
+  const explicitDayNum =
+    typeof params.dayNumber === 'number' && Number.isInteger(params.dayNumber) && params.dayNumber >= 1
+      ? params.dayNumber
+      : undefined;
+
+  if (!targetDayId && explicitDayNum === undefined) {
+    return {
+      success: false,
+      changed: false,
+      affectedVoucherIds: [],
+      affectedServiceItemIds: [],
+      code: 'VALIDATION_ERROR',
+      error: 'A valid itineraryDayId or dayNumber is required to update Day-Wise Narrative & Overview.'
+    };
+  }
+
+  const normalized = normalizeBookingDayNarrativeContent(params.narrativeHtml);
+  if (normalized.error) {
+    return {
+      success: false,
+      changed: false,
+      affectedVoucherIds: [],
+      affectedServiceItemIds: [],
+      code: 'VALIDATION_ERROR',
+      error: normalized.error
+    };
+  }
+
+  const resolvedDays = resolveBookingItineraryDays(booking);
+  let targetIdx = targetDayId
+    ? resolvedDays.findIndex(
+        d => d.itineraryDayId === targetDayId || d.dayId === targetDayId || d.id === targetDayId
+      )
+    : -1;
+  if (targetIdx < 0 && explicitDayNum !== undefined) {
+    targetIdx = resolvedDays.findIndex(d => d.dayNumber === explicitDayNum);
+  }
+
+  if (targetIdx < 0) {
+    return {
+      success: false,
+      changed: false,
+      affectedVoucherIds: [],
+      affectedServiceItemIds: [],
+      code: 'NOT_FOUND',
+      error: `Itinerary day "${targetDayId || `day-${explicitDayNum}`}" was not found on this booking.`
+    };
+  }
+
+  const existingDay = resolvedDays[targetIdx];
+  const dayNumber = existingDay.dayNumber;
+  const canonicalDayId = existingDay.itineraryDayId || existingDay.dayId || existingDay.id || `day-${dayNumber}`;
+
+  const previousRaw =
+    firstNonEmpty(
+      existingDay.narrativeOverview,
+      existingDay.overview,
+      booking.dayOverviews?.[dayNumber],
+      booking.dayDescriptions?.[dayNumber]
+    ) || '';
+  const previousPlain = formatRichContentForDisplay(previousRaw);
+  const previousHtml = existingDay.narrativeOverviewHtml
+    ? sanitizeRichText(existingDay.narrativeOverviewHtml)
+    : previousRaw && isHtmlContent(previousRaw)
+    ? sanitizeRichText(previousRaw)
+    : previousPlain
+    ? sanitizeRichText(convertPlainTextToSemanticHtml(previousPlain))
+    : '';
+
+  // Check if content actually changed
+  if (previousPlain === normalized.plainText && previousHtml === normalized.sanitizedHtml) {
+    return {
+      success: true,
+      changed: false,
+      updatedBooking: booking,
+      targetDay: existingDay,
+      affectedVoucherIds: [],
+      affectedServiceItemIds: [],
+      code: 'NO_CHANGES'
+    };
+  }
+
+  const nowIso = options?.timestamp || new Date().toISOString();
+  const nextRevisionVersion = (existingDay.narrativeRevisionVersion || (previousPlain ? 1 : 0)) + 1;
+  const adminName = actor.name || actor.email || actor.id;
+
+  // Preserve original quotation narrative on the first Admin override
+  const preservedOriginalNarrative =
+    existingDay.originalQuotationNarrativeOverview !== undefined
+      ? existingDay.originalQuotationNarrativeOverview
+      : previousPlain || undefined;
+  const preservedOriginalNarrativeHtml =
+    existingDay.originalQuotationNarrativeOverviewHtml !== undefined
+      ? existingDay.originalQuotationNarrativeOverviewHtml
+      : previousHtml || undefined;
+
+  const updatedDay: ItineraryDayMetadata = {
+    ...existingDay,
+    id: existingDay.id || canonicalDayId,
+    dayId: existingDay.dayId || canonicalDayId,
+    itineraryDayId: canonicalDayId,
+    dayNumber,
+    daySequence: existingDay.daySequence ?? dayNumber,
+    isAdminNarrativeOverride: true,
+    narrativeRevisionVersion: nextRevisionVersion,
+    narrativeUpdatedAt: nowIso,
+    narrativeUpdatedByUid: actor.id,
+    narrativeUpdatedByName: adminName,
+    ...(preservedOriginalNarrative !== undefined
+      ? { originalQuotationNarrativeOverview: preservedOriginalNarrative }
+      : {}),
+    ...(preservedOriginalNarrativeHtml !== undefined
+      ? { originalQuotationNarrativeOverviewHtml: preservedOriginalNarrativeHtml }
+      : {})
+  };
+
+  if (normalized.isEmpty) {
+    delete updatedDay.narrativeOverview;
+    delete updatedDay.overview;
+    delete updatedDay.narrativeOverviewHtml;
+  } else {
+    updatedDay.narrativeOverview = normalized.plainText;
+    updatedDay.overview = normalized.plainText;
+    updatedDay.narrativeOverviewHtml = normalized.sanitizedHtml;
+  }
+
+  const nextItineraryDays = resolvedDays.map((d, idx) => (idx === targetIdx ? updatedDay : d));
+
+  // Update dayOverviews map ONLY for this dayNumber; leave all other days strictly untouched
+  const nextDayOverviews: Record<number, string> = { ...(booking.dayOverviews || {}) };
+  const nextDayDescriptions: Record<number, string> = { ...(booking.dayDescriptions || {}) };
+  if (normalized.isEmpty) {
+    delete nextDayOverviews[dayNumber];
+    delete nextDayDescriptions[dayNumber];
+  } else {
+    nextDayOverviews[dayNumber] = normalized.plainText;
+    // Remove stale legacy dayDescriptions entry for this day if it differed, so dayOverviews + itineraryDays stay authoritative
+    if (nextDayDescriptions[dayNumber] !== undefined) {
+      nextDayDescriptions[dayNumber] = normalized.plainText;
+    }
+  }
+
+  // Identify service items belonging to this itinerary day and clear any stale legacy item-level
+  // dayNarrativeOverview copies ONLY on items in this day (never touching IDs, sequence, allocations, or prices)
+  const affectedServiceItemIds: string[] = [];
+  const nextItems = (booking.items || []).map(item => {
+    const itemDayId = firstNonEmpty(item.itineraryDayId, item.dayId);
+    const matchesById =
+      Boolean(itemDayId) &&
+      (itemDayId === canonicalDayId || itemDayId === existingDay.dayId || itemDayId === existingDay.id);
+    const matchesByNumber = !itemDayId && item.dayNumber === dayNumber;
+    if (!matchesById && !matchesByNumber) {
+      return item;
+    }
+    affectedServiceItemIds.push(item.id);
+    if (item.dayNarrativeOverview !== undefined || item.quotationNarrativeOverview !== undefined) {
+      const cleaned = { ...item };
+      delete cleaned.dayNarrativeOverview;
+      delete cleaned.quotationNarrativeOverview;
+      return cleaned;
+    }
+    return item;
+  });
+
+  const affectedItemIdSet = new Set(affectedServiceItemIds);
+
+  // Preserve historical snapshots on all previously issued vouchers; mark active affected vouchers outdated
+  const affectedVoucherIds: string[] = [];
+  const nextVouchersList = (booking.vouchersList || []).map(v => {
+    if (v.status === 'CANCELLED' || v.status === 'SUPERSEDED') return v;
+    const snapItemIds = Array.isArray(v.serviceItemsSnapshot)
+      ? v.serviceItemsSnapshot.map((s: any) => s.itemId || s.id).filter(Boolean)
+      : [];
+    const snapDayIds = Array.isArray(v.itineraryDaysSnapshot)
+      ? v.itineraryDaysSnapshot
+          .map(d => d.itineraryDayId || d.dayId || d.id)
+          .filter((x): x is string => Boolean(x))
+      : [];
+    const affectsVoucher =
+      Boolean(v.isCompleteBookingVoucher) ||
+      snapDayIds.includes(canonicalDayId) ||
+      (v.serviceItemId ? affectedItemIdSet.has(v.serviceItemId) : false) ||
+      snapItemIds.some(id => affectedItemIdSet.has(id));
+
+    if (!affectsVoucher) return v;
+
+    affectedVoucherIds.push(v.id);
+    return {
+      ...v,
+      isOutdated: true,
+      outdatedReason: `Day ${dayNumber} Narrative & Overview was updated by ${adminName} (v${nextRevisionVersion}). Previously issued document remains preserved; reissue to include the updated day narrative.`
+    };
+  });
+
+  const auditRecord: BookingDayNarrativeAuditRecord = {
+    id: `dn-audit-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+    bookingId: booking.id,
+    itineraryDayId: canonicalDayId,
+    dayNumber,
+    ...(updatedDay.date ? { dayDate: updatedDay.date } : {}),
+    ...(updatedDay.destinationName ? { destinationName: updatedDay.destinationName } : {}),
+    ...(updatedDay.hubName ? { hubName: updatedDay.hubName } : {}),
+    previousNarrative: previousPlain,
+    updatedNarrative: normalized.plainText,
+    ...(previousHtml ? { previousNarrativeHtml: previousHtml } : {}),
+    ...(normalized.sanitizedHtml ? { updatedNarrativeHtml: normalized.sanitizedHtml } : {}),
+    editedByUid: actor.id,
+    editedByName: adminName,
+    editedByRole: actor.role,
+    timestamp: nowIso,
+    revisionVersion: nextRevisionVersion,
+    ...(params.editReason?.trim() ? { editReason: params.editReason.trim() } : {})
+  };
+
+  const updatedBooking: Booking = {
+    ...booking,
+    items: nextItems,
+    itineraryDays: nextItineraryDays,
+    dayOverviews: nextDayOverviews,
+    ...(Object.keys(nextDayDescriptions).length > 0 ? { dayDescriptions: nextDayDescriptions } : {}),
+    vouchersList: nextVouchersList,
+    dayNarrativeAuditLog: [auditRecord, ...(booking.dayNarrativeAuditLog || [])],
+    updatedAt: nowIso
+  };
+
+  return {
+    success: true,
+    changed: true,
+    updatedBooking,
+    targetDay: updatedDay,
+    auditRecord,
+    affectedVoucherIds,
+    affectedServiceItemIds
+  };
+}
+
 

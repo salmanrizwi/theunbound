@@ -931,6 +931,34 @@ export interface ItineraryDayMetadata {
   theme?: string;
   overview?: string;
   narrativeOverview?: string;
+  narrativeOverviewHtml?: string;
+  originalQuotationNarrativeOverview?: string;
+  originalQuotationNarrativeOverviewHtml?: string;
+  narrativeRevisionVersion?: number;
+  narrativeUpdatedAt?: string;
+  narrativeUpdatedByUid?: string;
+  narrativeUpdatedByName?: string;
+  isAdminNarrativeOverride?: boolean;
+}
+
+export interface BookingDayNarrativeAuditRecord {
+  id: string;
+  bookingId: string;
+  itineraryDayId: string;
+  dayNumber: number;
+  dayDate?: string;
+  destinationName?: string;
+  hubName?: string;
+  previousNarrative: string;
+  updatedNarrative: string;
+  previousNarrativeHtml?: string;
+  updatedNarrativeHtml?: string;
+  editedByUid: string;
+  editedByName?: string;
+  editedByRole?: string;
+  timestamp: string;
+  revisionVersion: number;
+  editReason?: string;
 }
 
 export interface ConsolidatedAllocationItemDistribution {
@@ -1085,6 +1113,7 @@ export interface BookingOrderItem {
   dayItemSequence?: number;
   dayTheme?: string;
   dayNarrativeOverview?: string;
+  dayNarrativeOverviewHtml?: string;
   productDescription?: string;
   narrativeOverview?: string;
   operationalOverview?: string;
@@ -1221,6 +1250,9 @@ export interface BookingOrder {
   versionHistory: BookingOrderVersionEntry[];
   documents: BookingOrderDocumentArtifact[];
   emailHistory: BookingOrderEmailRecord[];
+  isOutdated?: boolean;
+  outdatedReason?: string;
+  outdatedAt?: string;
   idempotencyKey?: string;
   createdBy: string;
   createdByName: string;
@@ -3629,6 +3661,8 @@ export interface QuotationDestinationTermsEntry {
   targetName: string;
   configId: string;
   version: number;
+  publishedAt?: string;
+  publishedBy?: string;
   inheritedFromParentId?: string;
   inheritedFromParentName?: string;
   consolidatedTargetIds?: string[];
@@ -4022,6 +4056,7 @@ export type BookingActivityEventType =
   | 'BOOKING_QUOTATION_CONTENT_SYNCED'
   | 'SERVICE_ITEM_REORDERED'
   | 'SERVICE_ITEM_MOVED_DAY'
+  | 'DAY_NARRATIVE_UPDATED'
   | 'SERVICE_ITEM_TICKET_UPLOADED'
   | 'SERVICE_ITEM_TICKET_PREVIEWED'
   | 'SERVICE_ITEM_TICKET_DOWNLOADED'
@@ -4788,6 +4823,7 @@ export interface Booking {
   dayThemes?: Record<number, string>;
   dayNotes?: Record<number, string>;
   serviceItemSequenceAuditLog?: ServiceItemItineraryChangeRecord[];
+  dayNarrativeAuditLog?: BookingDayNarrativeAuditRecord[];
   
   // Customer-Facing 15-Stage Workflow & Tracking
   customerProgressStage?: BookingProgressStage;
@@ -5832,6 +5868,7 @@ export type AuditAction =
   | 'ADMIN_REMOVED_AGENT_CART_ITEM'
   | 'SERVICE_ITEM_REORDERED'
   | 'SERVICE_ITEM_MOVED_DAY'
+  | 'DAY_NARRATIVE_UPDATED'
   | 'SERVICE_ITEM_TICKET_UPLOADED'
   | 'SERVICE_ITEM_TICKET_PREVIEWED'
   | 'SERVICE_ITEM_TICKET_DOWNLOADED'

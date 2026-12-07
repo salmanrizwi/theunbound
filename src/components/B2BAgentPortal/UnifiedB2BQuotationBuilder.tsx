@@ -4315,6 +4315,7 @@ const UnifiedB2BQuotationBuilderBase: React.FC<UnifiedB2BQuotationBuilderProps> 
     const baseTargets = destinationTermsService.extractQuotationDestinationTargets({
       destinationId: currentDestination?.id,
       destinationName: currentDestination?.name,
+      destinationIds: sourcePackageRecord?.destinationIds,
       routeHubs,
       items
     });

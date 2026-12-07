@@ -3567,7 +3567,7 @@ export function renderOption2CompleteFormattedHtmlEmail(
         if (!entryBodyHtml) return '';
 
         const entryTitle = termsEntries.length > 1 || entry.targetName
-          ? `<div style="font-family: ${palette.font}; font-size: 13px; font-weight: bold; color: ${palette.brandDarkText}; border-bottom: 1px solid ${palette.borderOuter}; padding-bottom: 5px; margin: 0 0 10px 0; text-transform: uppercase; letter-spacing: 0.3px;">${cleanInlineFormattedText(entry.targetName)} &mdash; Commercial Terms</div>`
+          ? `<div style="font-family: ${palette.font}; font-size: 13px; font-weight: bold; color: ${palette.brandDarkText}; border-bottom: 1px solid ${palette.borderOuter}; padding-bottom: 5px; margin: 0 0 10px 0; text-transform: uppercase; letter-spacing: 0.3px;">${cleanInlineFormattedText(entry.targetName)} &mdash; Commercial Quotation Terms</div>`
           : '';
 
         return `${entryTitle}${entryBodyHtml}`;

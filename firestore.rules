@@ -1838,7 +1838,11 @@ service cloud.firestore {
             'deletionReason',
             'deletionType',
             'restoredFromDeleteAt',
-            'restoredFromDeleteBy'
+            'restoredFromDeleteBy',
+            'itineraryDays',
+            'dayOverviews',
+            'dayDescriptions',
+            'dayNarrativeAuditLog'
           ]) && (
             !(
               resource.data.status in ['SUBMITTED', 'CONFIRMED', 'PROCESSING', 'IN_PROGRESS', 'COMPLETED', 'CANCELLED'] ||

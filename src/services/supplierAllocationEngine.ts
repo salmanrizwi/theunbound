@@ -368,6 +368,13 @@ export interface ItineraryDayGroup<T> {
   hubName?: string;
   destinationName?: string;
   theme?: string;
+  narrativeOverview?: string;
+  narrativeOverviewHtml?: string;
+  originalQuotationNarrativeOverview?: string;
+  narrativeRevisionVersion?: number;
+  narrativeUpdatedAt?: string;
+  narrativeUpdatedByName?: string;
+  isAdminNarrativeOverride?: boolean;
   isUnassigned: boolean;
   items: T[];
 }
@@ -435,6 +442,13 @@ export function groupItemsByItineraryDay<T extends DayWiseSequenceableItem>(
         hubName: canonicalMeta?.hubName || item.hub || item.city,
         destinationName: canonicalMeta?.destinationName || item.destination || item.destinationName,
         theme: canonicalMeta?.theme || item.dayTheme,
+        narrativeOverview: canonicalMeta?.narrativeOverview || canonicalMeta?.overview || undefined,
+        narrativeOverviewHtml: canonicalMeta?.narrativeOverviewHtml || undefined,
+        originalQuotationNarrativeOverview: canonicalMeta?.originalQuotationNarrativeOverview || undefined,
+        narrativeRevisionVersion: canonicalMeta?.narrativeRevisionVersion,
+        narrativeUpdatedAt: canonicalMeta?.narrativeUpdatedAt,
+        narrativeUpdatedByName: canonicalMeta?.narrativeUpdatedByName,
+        isAdminNarrativeOverride: canonicalMeta?.isAdminNarrativeOverride,
         isUnassigned,
         items: []
       };

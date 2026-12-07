@@ -19,6 +19,7 @@ import {
   roundOrderMoney
 } from '../../services/bookingOrderEngine';
 import { groupItemsByItineraryDay, sortItemsByQuotationSequence } from '../../services/supplierAllocationEngine';
+import { resolveAuthoritativeDayNarrative } from '../../services/bookingOperationsSyncService';
 import {
   triggerBrowserFileDownload,
   uploadBookingOrderArtifact
@@ -704,6 +705,71 @@ export const BookingOrderModal: React.FC<BookingOrderModalProps> = ({
                   <X className="w-3.5 h-3.5" />
                 </button>
               </div>
+            </div>
+          )}
+
+          {(draft?.isOutdated || existingOrder?.isOutdated) && (
+            <div className="px-4 py-3 rounded-2xl border border-amber-300 bg-amber-50 text-amber-950 text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="flex items-start gap-2">
+                <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                <div>
+                  <div className="font-black">Previously Issued Order Preserved — Revision Available</div>
+                  <p className="text-[11px] text-amber-900 mt-0.5 leading-relaxed">
+                    {draft?.outdatedReason ||
+                      existingOrder?.outdatedReason ||
+                      'Day-Wise Narrative & Overview was updated on this booking after this order was issued.'}
+                  </p>
+                </div>
+              </div>
+              {perms.canEdit && draft && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setDraft(prev => {
+                      if (!prev) return prev;
+                      const syncedItems = (prev.items || []).map(it => {
+                        const resolved = resolveAuthoritativeDayNarrative({
+                          itineraryDayId: it.itineraryDayId,
+                          dayId: it.dayId,
+                          dayNumber: it.dayNumber ?? null,
+                          date: it.serviceDate,
+                          fallbackDestination: it.destination,
+                          fallbackHub: it.cityHub,
+                          fallbackTheme: it.dayTheme,
+                          booking
+                        });
+                        const nextIt: BookingOrderItem = { ...it };
+                        if (resolved.dayNarrativeOverview) {
+                          nextIt.dayNarrativeOverview = resolved.dayNarrativeOverview;
+                        } else {
+                          delete nextIt.dayNarrativeOverview;
+                        }
+                        if (resolved.dayNarrativeHtml) {
+                          nextIt.dayNarrativeOverviewHtml = resolved.dayNarrativeHtml;
+                        } else {
+                          delete nextIt.dayNarrativeOverviewHtml;
+                        }
+                        return nextIt;
+                      });
+                      return {
+                        ...prev,
+                        items: syncedItems,
+                        isOutdated: false,
+                        outdatedReason: undefined
+                      };
+                    });
+                    setEditReason(prev => prev || 'Synced updated booking Day-Wise Narrative & Overview into revised Booking Order');
+                    setFeedback({
+                      type: 'success',
+                      message: 'Loaded latest Day-Wise Narrative & Overview into this draft. Save Changes to issue a revised version while keeping previous versions in history.'
+                    });
+                  }}
+                  className="px-3 py-1.5 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-[11px] font-bold inline-flex items-center gap-1.5 shrink-0 cursor-pointer"
+                >
+                  <RefreshCw className="w-3.5 h-3.5" />
+                  <span>Load Updated Day Narratives</span>
+                </button>
+              )}
             </div>
           )}
 

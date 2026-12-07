@@ -29,6 +29,7 @@ import {
   groupItemsByItineraryDay,
   sortItemsByQuotationSequence
 } from './supplierAllocationEngine';
+import { sanitizeRichText } from '../utils/richTextFormatter';
 
 // ============================================================================
 // AUTHORITATIVE SUPPLIER BOOKING ORDER ENGINE
@@ -335,6 +336,9 @@ function buildOrderItemFromHydrated(params: {
     ...(hydrated.resolvedDayTheme ? { dayTheme: hydrated.resolvedDayTheme } : {}),
     ...(hydrated.resolvedDayNarrativeOverview
       ? { dayNarrativeOverview: hydrated.resolvedDayNarrativeOverview }
+      : {}),
+    ...(hydrated.resolvedDayNarrativeHtml
+      ? { dayNarrativeOverviewHtml: hydrated.resolvedDayNarrativeHtml }
       : {}),
     productDescription: hydrated.resolvedDescription || undefined,
     narrativeOverview: hydrated.resolvedNarrative || undefined,
@@ -1321,6 +1325,26 @@ export function buildBookingOrderEmailContent(
         </tr>
       `;
 
+      // Resolve Day-Wise Narrative & Overview STRICTLY ONCE per itinerary day from this order version's items
+      // (preserving frozen snapshots on previously issued Booking Orders; never duplicated per service row)
+      const orderDayNarrativeItem = group.items.find(it => it.dayNarrativeOverview && it.dayNarrativeOverview.trim());
+      const groupDayNarrativePlain = orderDayNarrativeItem?.dayNarrativeOverview?.trim() || '';
+      const groupDayNarrativeHtml = orderDayNarrativeItem?.dayNarrativeOverviewHtml?.trim()
+        ? sanitizeRichText(orderDayNarrativeItem.dayNarrativeOverviewHtml)
+        : '';
+      const dayNarrativeRow = !group.isUnassigned && (groupDayNarrativeHtml || groupDayNarrativePlain)
+        ? `
+        <tr data-order-day-narrative="${escapeHtml(group.itineraryDayId || group.groupKey)}" style="background:#f8fffe;">
+          <td colspan="10" style="border:1px solid #cbd5e1;padding:9px 12px;border-left:4px solid #008972;font-size:12px;color:#0f172a;line-height:1.55;">
+            <div style="font-size:10px;font-weight:800;text-transform:uppercase;letter-spacing:0.5px;color:#0f766e;margin-bottom:4px;">
+              ${escapeHtml(group.dayNumber ? `Day ${group.dayNumber} Narrative & Overview` : 'Day-Wise Narrative & Overview')}
+            </div>
+            <div>${groupDayNarrativeHtml || escapeHtml(groupDayNarrativePlain).replace(/\n/g, '<br/>')}</div>
+          </td>
+        </tr>
+      `
+        : '';
+
       const itemRows = group.items
         .map((it, withinIdx) => {
           runningEmailIdx += 1;
@@ -1376,11 +1400,10 @@ export function buildBookingOrderEmailContent(
             <div style="font-size:10px;color:#64748b;font-family:monospace;">Item ID: ${escapeHtml(it.serviceItemId)}</div>
           </td>
           <td style="border:1px solid #cbd5e1;padding:8px;vertical-align:top;font-size:12px;color:#334155;">
-            ${it.dayNarrativeOverview ? `<div style="margin-bottom:6px;padding:6px 8px;background:#f0fdfa;border-left:3px solid #008972;border-radius:4px;color:#0f172a;"><div style="font-size:10px;font-weight:800;text-transform:uppercase;color:#0f766e;margin-bottom:2px;">${escapeHtml(dayLabel ? `${dayLabel} Narrative & Overview` : 'Day-wise Narrative & Overview')}</div>${escapeHtml(it.dayNarrativeOverview).replace(/\n/g, '<br/>')}</div>` : ''}
             ${it.productDescription ? `<div style="margin-bottom:4px;">${escapeHtml(it.productDescription).replace(/\n/g, '<br/>')}</div>` : ''}
-            ${it.narrativeOverview && it.narrativeOverview !== it.dayNarrativeOverview ? `<div style="margin-bottom:4px;color:#0f172a;"><strong>Activity Narrative:</strong> ${escapeHtml(it.narrativeOverview).replace(/\n/g, '<br/>')}</div>` : ''}
-            ${it.operationalOverview && it.operationalOverview !== it.dayNarrativeOverview ? `<div style="color:#475569;"><strong>Overview:</strong> ${escapeHtml(it.operationalOverview).replace(/\n/g, '<br/>')}</div>` : ''}
-            ${!it.dayNarrativeOverview && !it.productDescription && !it.narrativeOverview && !it.operationalOverview ? '<span style="color:#94a3b8;">—</span>' : ''}
+            ${it.narrativeOverview && it.narrativeOverview !== groupDayNarrativePlain ? `<div style="margin-bottom:4px;color:#0f172a;"><strong>Activity Narrative:</strong> ${escapeHtml(it.narrativeOverview).replace(/\n/g, '<br/>')}</div>` : ''}
+            ${it.operationalOverview && it.operationalOverview !== groupDayNarrativePlain ? `<div style="color:#475569;"><strong>Overview:</strong> ${escapeHtml(it.operationalOverview).replace(/\n/g, '<br/>')}</div>` : ''}
+            ${!it.productDescription && (!it.narrativeOverview || it.narrativeOverview === groupDayNarrativePlain) && (!it.operationalOverview || it.operationalOverview === groupDayNarrativePlain) ? '<span style="color:#94a3b8;">—</span>' : ''}
           </td>
           <td style="border:1px solid #cbd5e1;padding:8px;vertical-align:top;white-space:nowrap;font-size:12px;">
             ${dayLabel ? `<div style="font-size:10px;font-weight:800;color:#0f766e;">${escapeHtml(dayLabel)}</div>` : ''}
@@ -1407,7 +1430,7 @@ export function buildBookingOrderEmailContent(
         })
         .join('');
 
-      return `${dayHeaderRow}${itemRows}`;
+      return `${dayHeaderRow}${dayNarrativeRow}${itemRows}`;
     })
     .join('');
 
@@ -1533,6 +1556,15 @@ export function buildBookingOrderEmailContent(
   dayGroups.forEach(group => {
     const metaStr = [group.date, group.hubName, group.theme].filter(Boolean).join(' | ');
     textLines.push('', `${group.label}${metaStr ? ` — ${metaStr}` : ''}`);
+    const orderDayNarrative =
+      !group.isUnassigned
+        ? (group.items.find(it => it.dayNarrativeOverview && it.dayNarrativeOverview.trim())?.dayNarrativeOverview?.trim() || '')
+        : '';
+    if (orderDayNarrative) {
+      textLines.push(
+        `  ${group.dayNumber ? `Day ${group.dayNumber} Narrative & Overview` : 'Day-Wise Narrative & Overview'}: ${orderDayNarrative}`
+      );
+    }
     group.items.forEach((it, withinIdx) => {
       const dayPrefix = it.dayNumber ? `[Day ${it.dayNumber}] ` : '';
       const costStr = it.isPendingSupplierCost
@@ -1546,12 +1578,9 @@ export function buildBookingOrderEmailContent(
         `  ${withinIdx + 1}. ${dayPrefix}${it.productName} [${it.categoryLabel}]`,
         `     Date: ${it.serviceDate || 'TBD'}${it.serviceTime ? ` | Time: ${it.serviceTime}` : ''}${it.reportingTime ? ` | Reporting: ${it.reportingTime}` : ''}`,
         `     PAX: ${it.totalPax} (A:${it.adults} C:${it.children} I:${it.infants}) | Nett Cost: ${costStr}`,
-        ...(it.dayNarrativeOverview
-          ? [`     ${it.dayNumber ? `Day ${it.dayNumber} Narrative & Overview` : 'Day-wise Narrative & Overview'}: ${it.dayNarrativeOverview}`]
-          : []),
         ...(it.productDescription ? [`     Description: ${it.productDescription}`] : []),
-        ...(it.narrativeOverview && it.narrativeOverview !== it.dayNarrativeOverview ? [`     Activity Narrative: ${it.narrativeOverview}`] : []),
-        ...(it.operationalOverview && it.operationalOverview !== it.dayNarrativeOverview ? [`     Overview: ${it.operationalOverview}`] : []),
+        ...(it.narrativeOverview && it.narrativeOverview !== orderDayNarrative ? [`     Activity Narrative: ${it.narrativeOverview}`] : []),
+        ...(it.operationalOverview && it.operationalOverview !== orderDayNarrative ? [`     Overview: ${it.operationalOverview}`] : []),
         ...(it.vehicleType ? [`     Vehicle: ${it.vehicleType}${it.vehicleCount ? ` x${it.vehicleCount}` : ''}`] : []),
         ...(it.ticketTierName ? [`     Ticket Tier: ${it.ticketTierName}`] : []),
         ...(it.meetingPoint ? [`     Meeting Point: ${it.meetingPoint}`] : []),

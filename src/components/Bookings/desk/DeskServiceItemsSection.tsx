@@ -6,6 +6,7 @@ import {
   BookingVoucher,
   CurrencyCode,
   Hotel,
+  ItineraryDayMetadata,
   Product,
   ServiceItemTicketDocument,
   Supplier,
@@ -54,7 +55,8 @@ import {
   Save,
   Loader2,
   Info,
-  Paperclip
+  Paperclip,
+  BookOpen
 } from 'lucide-react';
 import {
   EditServiceItemModal,
@@ -64,10 +66,13 @@ import { ConsolidatedSupplierAllocationModal } from '../ConsolidatedSupplierAllo
 import { BookingOrderModal } from '../BookingOrderModal';
 import { VoucherPreviewModal } from '../VoucherDocumentView';
 import { ServiceItemTicketsPanel } from '../ServiceItemTicketsPanel';
+import { EditDayNarrativeModal } from '../EditDayNarrativeModal';
+import { RichTextRenderer } from '../../common/RichTextRenderer';
 import { GlobalConfiguratorRouter } from '../../Configurators/GlobalConfiguratorRouter';
 import {
   CANONICAL_ALLOCATION_STATUSES,
   CanonicalAllocationStatus,
+  canEditBookingDayNarrative,
   computeServiceItemArrangementDiffs,
   evaluateServiceItemDayMoveWarnings,
   formatItineraryDayOptionLabel,
@@ -162,10 +167,14 @@ export const DeskServiceItemsSection: React.FC<DeskServiceItemsSectionProps> = (
   const canAllocate = hasBookingOperationsPermission(currentUser, 'allocate_supplier');
   const canManagePrices = hasBookingOperationsPermission(currentUser, 'manage_supplier_prices');
   const canReorderItems = isInternal && hasBookingOperationsPermission(currentUser, 'manage_service_items');
+  const canEditDayNarrative = canEditBookingDayNarrative(currentUser);
   const bookingOrderPerms = useMemo(() => resolveBookingOrderPermissions(currentUser), [currentUser]);
   const ticketPerms = useMemo(() => resolveServiceItemTicketPermissions(currentUser, booking), [currentUser, booking]);
   const canAddItems = isInternal;
   const canSelectRows = isInternal && (canAllocate || bookingOrderPerms.canCreate);
+
+  // Day-Wise Narrative & Overview Edit Modal State
+  const [editingNarrativeDay, setEditingNarrativeDay] = useState<ItineraryDayMetadata | null>(null);
 
   // Batch working state for Service Items reordering & moving between itinerary days
   const [draftItems, setDraftItems] = useState<BookingItem[]>(() =>
@@ -506,8 +515,60 @@ export const DeskServiceItemsSection: React.FC<DeskServiceItemsSectionProps> = (
   // Authoritative day-wise itinerary grouping (DAY 1, DAY 2, DAY 3..., Unassigned at bottom)
   // Preserves exact original quotation within-day sequence; repeated hubs on different days stay separate.
   const dayGroups = useMemo(() => {
-    return groupItemsByItineraryDay(paginatedItems, booking.itineraryDays);
-  }, [paginatedItems, booking.itineraryDays]);
+    return groupItemsByItineraryDay(paginatedItems, availableItineraryDays);
+  }, [paginatedItems, availableItineraryDays]);
+
+  const handleOpenEditDayNarrative = (group: {
+    itineraryDayId?: string;
+    dayNumber?: number;
+    daySequence?: number;
+    date?: string;
+    hubName?: string;
+    destinationName?: string;
+    theme?: string;
+    narrativeOverview?: string;
+    narrativeOverviewHtml?: string;
+    originalQuotationNarrativeOverview?: string;
+    narrativeRevisionVersion?: number;
+    narrativeUpdatedAt?: string;
+    narrativeUpdatedByName?: string;
+    isAdminNarrativeOverride?: boolean;
+  }) => {
+    if (!canEditDayNarrative) return;
+    const matched = availableItineraryDays.find(
+      d =>
+        (group.itineraryDayId &&
+          (d.itineraryDayId === group.itineraryDayId ||
+            d.dayId === group.itineraryDayId ||
+            d.id === group.itineraryDayId)) ||
+        (group.dayNumber !== undefined && d.dayNumber === group.dayNumber)
+    );
+    if (matched) {
+      setEditingNarrativeDay(matched);
+      return;
+    }
+    const dayNum = group.dayNumber ?? group.daySequence ?? 1;
+    const fallbackId = group.itineraryDayId || `day-${dayNum}`;
+    setEditingNarrativeDay({
+      itineraryDayId: fallbackId,
+      dayId: fallbackId,
+      id: fallbackId,
+      dayNumber: dayNum,
+      daySequence: group.daySequence ?? dayNum,
+      date: group.date,
+      hubName: group.hubName,
+      destinationName: group.destinationName,
+      theme: group.theme,
+      narrativeOverview: group.narrativeOverview,
+      overview: group.narrativeOverview,
+      narrativeOverviewHtml: group.narrativeOverviewHtml,
+      originalQuotationNarrativeOverview: group.originalQuotationNarrativeOverview,
+      narrativeRevisionVersion: group.narrativeRevisionVersion,
+      narrativeUpdatedAt: group.narrativeUpdatedAt,
+      narrativeUpdatedByName: group.narrativeUpdatedByName,
+      isAdminNarrativeOverride: group.isAdminNarrativeOverride
+    });
+  };
 
   const toggleDayCollapsed = (groupKey: string) => {
     setCollapsedDayKeys(prev => ({ ...prev, [groupKey]: !prev[groupKey] }));
@@ -2047,7 +2108,19 @@ export const DeskServiceItemsSection: React.FC<DeskServiceItemsSectionProps> = (
                                   </span>
                                 )}
                               </button>
-                              <div className="flex items-center gap-2">
+                              <div className="flex items-center gap-2 flex-wrap">
+                                {!group.isUnassigned && canEditDayNarrative && (
+                                  <button
+                                    id={`btn-edit-day-narrative-${group.itineraryDayId || group.groupKey}`}
+                                    type="button"
+                                    onClick={() => handleOpenEditDayNarrative(group)}
+                                    className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] font-bold bg-white border border-teal-300 text-[#008972] hover:bg-[#00C6A6] hover:text-slate-950 hover:border-[#00C6A6] shadow-2xs transition-all cursor-pointer"
+                                    title={`Edit Day-Wise Narrative & Overview for ${group.label}`}
+                                  >
+                                    <Edit3 className="w-3 h-3" />
+                                    <span>Edit Narrative &amp; Overview</span>
+                                  </button>
+                                )}
                                 <span className="text-[10px] font-black uppercase tracking-wider text-slate-600 bg-white px-2 py-0.5 rounded-full border border-slate-200">
                                   {group.items.length} Service{group.items.length === 1 ? '' : 's'}
                                 </span>
@@ -2061,6 +2134,56 @@ export const DeskServiceItemsSection: React.FC<DeskServiceItemsSectionProps> = (
                           </td>
                         </tr>
 
+                        {/* Dedicated Day-Wise Narrative & Overview Row — rendered STRICTLY ONCE per itinerary day (never duplicated per service item) */}
+                        {!isDayCollapsed && !group.isUnassigned && (group.narrativeOverviewHtml || group.narrativeOverview || canEditDayNarrative) && (
+                          <tr
+                            data-day-narrative-row={group.itineraryDayId || group.groupKey}
+                            className="bg-gradient-to-r from-teal-50/40 via-white to-slate-50/40 border-b border-teal-100/90"
+                          >
+                            <td colSpan={totalColSpan} className="px-4 sm:px-5 py-3">
+                              <div className="rounded-xl border border-teal-200/80 bg-white/95 px-4 py-3 shadow-2xs space-y-2">
+                                <div className="flex flex-wrap items-center justify-between gap-2">
+                                  <div className="flex items-center flex-wrap gap-2">
+                                    <span className="inline-flex items-center gap-1.5 text-[10px] font-black uppercase tracking-wider text-[#008972]">
+                                      <BookOpen className="w-3.5 h-3.5" />
+                                      <span>
+                                        {group.label} — Day-Wise Narrative &amp; Overview
+                                      </span>
+                                    </span>
+                                    {group.isAdminNarrativeOverride && (
+                                      <span className="px-2 py-0.5 rounded-md bg-teal-50 border border-teal-200 text-[#008972] text-[10px] font-bold">
+                                        Revised v{group.narrativeRevisionVersion || 2}
+                                        {group.narrativeUpdatedByName ? ` • ${group.narrativeUpdatedByName}` : ''}
+                                      </span>
+                                    )}
+                                  </div>
+                                  {canEditDayNarrative && !group.narrativeOverviewHtml && !group.narrativeOverview && (
+                                    <button
+                                      type="button"
+                                      onClick={() => handleOpenEditDayNarrative(group)}
+                                      className="inline-flex items-center gap-1 text-[11px] font-bold text-[#008972] hover:text-teal-800 hover:underline cursor-pointer"
+                                    >
+                                      <Edit3 className="w-3 h-3" />
+                                      <span>Add Narrative &amp; Overview</span>
+                                    </button>
+                                  )}
+                                </div>
+
+                                {group.narrativeOverviewHtml || group.narrativeOverview ? (
+                                  <RichTextRenderer
+                                    content={group.narrativeOverviewHtml || group.narrativeOverview}
+                                    className="text-xs text-slate-700 leading-relaxed"
+                                  />
+                                ) : (
+                                  <p className="text-xs text-slate-400 italic">
+                                    No Day-Wise Narrative &amp; Overview has been added for {group.label} yet.
+                                  </p>
+                                )}
+                              </div>
+                            </td>
+                          </tr>
+                        )}
+
                         {!isDayCollapsed &&
                           group.items.map((item, withinDayIdx) => {
                             const isAllocated = Boolean(item.supplierId || item.supplierName);
@@ -2069,8 +2192,7 @@ export const DeskServiceItemsSection: React.FC<DeskServiceItemsSectionProps> = (
                             const isSelected = selectedItemIds.includes(item.id);
                             const linkedOrders = bookingOrdersByItemId.get(item.id) || [];
                             const hasContent = Boolean(
-                              item.resolvedQuotationNarrativeOverview ||
-                                item.resolvedDescription ||
+                              item.resolvedDescription ||
                                 item.resolvedNarrative ||
                                 item.resolvedOverview
                             );
@@ -2313,9 +2435,6 @@ export const DeskServiceItemsSection: React.FC<DeskServiceItemsSectionProps> = (
                                     {isContentOpen ? <ChevronUp className="w-3 h-3" /> : <ChevronDown className="w-3 h-3" />}
                                     <span>
                                       {[
-                                        item.resolvedDayNarrativeOverview
-                                          ? (item.resolvedDayNumber ? `Day ${item.resolvedDayNumber} Narrative` : 'Day Narrative')
-                                          : null,
                                         item.resolvedDescription ? 'Description' : null,
                                         item.resolvedNarrative ? 'Narrative' : null,
                                         item.resolvedOverview ? 'Overview' : null
@@ -2642,22 +2761,10 @@ export const DeskServiceItemsSection: React.FC<DeskServiceItemsSectionProps> = (
                           </td>
                         </tr>
 
-                        {/* Expandable Product Content Row (Quotation Narrative & Overview, Description, Narrative, Overview — empty fields omitted) */}
+                        {/* Expandable Product Content Row (Item-Specific Description, Narrative, Overview — Day-Wise Narrative is displayed once at the Day Header level above) */}
                         {isContentOpen && hasContent && (
                           <tr className="bg-slate-50/70">
                             <td colSpan={isInternal ? 10 : 6} className="px-5 py-3.5 space-y-3">
-                              {item.resolvedDayNarrativeOverview && (
-                                <div className="p-3 rounded-xl bg-teal-50/50 border border-teal-200 text-[11px]">
-                                  <div className="text-[9px] font-black uppercase tracking-wider text-[#008f77] mb-1">
-                                    {item.resolvedDayNumber
-                                      ? `Day ${item.resolvedDayNumber}${item.resolvedDayTheme ? ` — ${item.resolvedDayTheme}` : ''} Narrative & Overview`
-                                      : 'Day-wise Narrative & Overview'}
-                                  </div>
-                                  <div className="text-slate-800 leading-relaxed whitespace-pre-line">
-                                    {item.resolvedDayNarrativeOverview}
-                                  </div>
-                                </div>
-                              )}
                               {(item.resolvedDescription || item.resolvedNarrative || item.resolvedOverview) && (
                                 <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-[11px]">
                                   {item.resolvedDescription && (
@@ -3385,6 +3492,35 @@ export const DeskServiceItemsSection: React.FC<DeskServiceItemsSectionProps> = (
             </div>
           </div>
         </div>
+      )}
+
+      {/* Day-Wise Narrative & Overview Rich-Text Editor Modal (Admin / Authorized Internal Staff Only) */}
+      {editingNarrativeDay && canEditDayNarrative && (
+        <EditDayNarrativeModal
+          booking={booking}
+          day={editingNarrativeDay}
+          currentUser={currentUser}
+          onClose={() => setEditingNarrativeDay(null)}
+          onSaved={res => {
+            setEditingNarrativeDay(null);
+            const docsNoticeParts: string[] = [];
+            if (res.affectedVoucherIds.length > 0) {
+              docsNoticeParts.push(`${res.affectedVoucherIds.length} issued voucher(s) flagged for revision`);
+            }
+            if (res.affectedBookingOrderIds.length > 0) {
+              docsNoticeParts.push(`${res.affectedBookingOrderIds.length} active Booking Order(s) flagged for revision`);
+            }
+            setFeedbackBanner({
+              type: 'success',
+              message: `Day ${String(res.dayNumber).padStart(2, '0')} Narrative & Overview saved (v${res.revisionVersion}).${
+                docsNoticeParts.length > 0
+                  ? ` Historical snapshots preserved; ${docsNoticeParts.join(' and ')}.`
+                  : ''
+              }`
+            });
+            onRefresh();
+          }}
+        />
       )}
     </div>
   );

@@ -790,11 +790,11 @@ export function runOption2ExcelSpreadsheetEmailAudit() {
   const sec5Html = sec5Start > -1 ? html.slice(sec5Start) : '';
 
   assert(
-    sec5Html.includes('Japan &mdash; Commercial Terms') && sec5Html.includes('South Korea &mdash; Commercial Terms'),
+    sec5Html.includes('Japan &mdash; Commercial Quotation Terms') && sec5Html.includes('South Korea &mdash; Commercial Quotation Terms'),
     'Preserves both destination headings in Commercial Quotation Terms'
   );
   assert(
-    sec5Html.indexOf('Japan &mdash; Commercial Terms') < sec5Html.indexOf('South Korea &mdash; Commercial Terms') &&
+    sec5Html.indexOf('Japan &mdash; Commercial Quotation Terms') < sec5Html.indexOf('South Korea &mdash; Commercial Quotation Terms') &&
       sec5Html.includes('border-top: 2px solid #CBD5E1'),
     'Preserves destination order and visual separation between multiple destinations'
   );

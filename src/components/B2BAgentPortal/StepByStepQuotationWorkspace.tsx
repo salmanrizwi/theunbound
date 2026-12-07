@@ -2392,7 +2392,7 @@ const StepByStepQuotationWorkspaceBase: React.FC<StepByStepQuotationWorkspacePro
                 )}
               </div>
               <p className="text-[11px] text-slate-500 mt-0.5">
-                Destination-specific quotation terms resolved automatically from selected itinerary destinations &amp; hubs. Synchronized across Preview, PDF, Email, and WhatsApp.
+                Destination-specific Commercial Quotation Terms resolved automatically per unique itinerary destination. Synchronized across Preview, PDF, Email, WhatsApp, and Booking conversion.
               </p>
             </div>
           </div>
@@ -2434,9 +2434,9 @@ const StepByStepQuotationWorkspaceBase: React.FC<StepByStepQuotationWorkspacePro
                   Commercial Quotation Terms are not configured for selected destination(s)
                 </div>
                 <p className="text-xs text-rose-900 leading-relaxed">
-                  Missing terms for:{' '}
-                  <strong>{missingTargets.map((m) => `${m.targetName} (${m.targetType})`).join(', ')}</strong>.
-                  Another destination&apos;s terms will never be substituted. Quotation finalisation, complete PDF export, Email dispatch, WhatsApp sharing, and Booking Conversion are blocked until resolved.
+                  Missing Destination-level terms for:{' '}
+                  <strong>{missingTargets.map((m) => m.targetName).join(', ')}</strong>.
+                  Another destination&apos;s, region&apos;s, or hub&apos;s terms will never be substituted. Quotation finalisation, complete PDF export, Email dispatch, WhatsApp sharing, and Booking Conversion are blocked until resolved.
                 </p>
               </div>
             </div>

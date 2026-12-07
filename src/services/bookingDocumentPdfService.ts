@@ -1850,6 +1850,18 @@ export function generateBookingOrderPDF(
     engine.recordBlock(dayBannerY, dayBannerY + 8.5, `BODayBanner:${groupIdx + 1}`);
     engine.cursorY = dayBannerY + 10.5;
 
+    // Render Day-Wise Narrative & Overview STRICTLY ONCE per itinerary day from this order version's snapshot
+    const orderDayNarrative = !group.isUnassigned
+      ? (group.items.find((it: BookingOrderItem) => it.dayNarrativeOverview && it.dayNarrativeOverview.trim())?.dayNarrativeOverview?.trim() || '')
+      : '';
+    if (orderDayNarrative) {
+      engine.drawParagraphBlock(
+        group.dayNumber ? `Day ${group.dayNumber} Narrative & Overview` : 'Day-Wise Narrative & Overview',
+        orderDayNarrative,
+        { highlight: true }
+      );
+    }
+
     group.items.forEach((it: BookingOrderItem, withinIdx: number) => {
       runningCardIdx += 1;
       const idx = runningCardIdx - 1;
@@ -1924,13 +1936,6 @@ export function generateBookingOrderPDF(
 
     engine.drawKeyValueGrid(itemGrid, 3);
 
-    if (it.dayNarrativeOverview && it.dayNarrativeOverview.trim()) {
-      engine.drawParagraphBlock(
-        dayTag ? `${dayTag} Narrative & Overview` : 'Day-wise Narrative & Overview',
-        it.dayNarrativeOverview,
-        { highlight: true }
-      );
-    }
     if (it.productDescription) {
       engine.drawParagraphBlock('Activity Description', it.productDescription);
     }

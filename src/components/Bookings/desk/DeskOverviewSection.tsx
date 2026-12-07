@@ -47,9 +47,12 @@ import {
   Archive,
   RotateCcw,
   Trash2,
-  ShieldAlert
+  ShieldAlert,
+  BookOpen
 } from 'lucide-react';
 import { BookingStatusHistoryItem } from '../../../types';
+import { resolveBookingItineraryDays } from '../../../services/bookingOperationsSyncService';
+import { RichTextRenderer } from '../../common/RichTextRenderer';
 
 interface DeskOverviewSectionProps {
   booking: Booking;
@@ -1352,6 +1355,91 @@ export const DeskOverviewSection: React.FC<DeskOverviewSectionProps> = ({
           </div>
         </div>
       )}
+
+      {/* 4b. DAY-WISE ITINERARY NARRATIVE & OVERVIEW SUMMARY (SYNCHRONISED PER ITINERARY DAY) */}
+      {(() => {
+        const overviewDays = resolveBookingItineraryDays(booking).filter(
+          d => Boolean(d.narrativeOverviewHtml || d.narrativeOverview || d.overview)
+        );
+        if (overviewDays.length === 0) return null;
+        return (
+          <div
+            id="booking-overview-day-narratives"
+            className="bg-white rounded-3xl p-6 border border-slate-200 shadow-xs space-y-4"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-slate-100">
+              <div className="flex items-center gap-2">
+                <div className="p-1.5 rounded-xl bg-teal-50 text-[#008f77]">
+                  <BookOpen className="w-4 h-4" />
+                </div>
+                <div>
+                  <h3 className="text-xs font-black uppercase tracking-wider text-slate-900">
+                    Day-Wise Itinerary Narrative &amp; Overview
+                  </h3>
+                  <p className="text-[11px] text-slate-500">
+                    Authoritative day-level overview synchronised with Service &amp; Product, Booking Orders, and Vouchers
+                  </p>
+                </div>
+              </div>
+              {isInternal && (
+                <button
+                  type="button"
+                  onClick={() => onNavigateToSection('SERVICES')}
+                  className="text-[11px] font-bold text-[#008f77] hover:underline cursor-pointer inline-flex items-center gap-1"
+                >
+                  <span>Manage in Service &amp; Product</span>
+                  <ArrowRight className="w-3.5 h-3.5" />
+                </button>
+              )}
+            </div>
+
+            <div className="space-y-3">
+              {overviewDays.map(day => {
+                const loc = [day.hubName, day.destinationName]
+                  .filter((v, idx, arr) => Boolean(v) && arr.findIndex(x => x?.toLowerCase() === v?.toLowerCase()) === idx)
+                  .join(', ');
+                return (
+                  <div
+                    key={day.itineraryDayId}
+                    data-overview-day-id={day.itineraryDayId}
+                    className="p-4 rounded-2xl bg-slate-50/70 border border-slate-200/80 space-y-2"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center flex-wrap gap-2">
+                        <span className="px-2 py-0.5 rounded-md bg-slate-900 text-white text-[10px] font-black uppercase tracking-wider">
+                          Day {String(day.dayNumber).padStart(2, '0')}
+                        </span>
+                        {loc && (
+                          <span className="text-xs font-bold text-slate-800">{loc}</span>
+                        )}
+                        {day.theme && (
+                          <span className="text-[11px] font-semibold text-[#008972]">
+                            • {day.theme}
+                          </span>
+                        )}
+                        {day.isAdminNarrativeOverride && (
+                          <span className="px-1.5 py-0.5 rounded bg-teal-50 border border-teal-200 text-[#008972] text-[10px] font-bold">
+                            Revised v{day.narrativeRevisionVersion || 2}
+                          </span>
+                        )}
+                      </div>
+                      {day.date && (
+                        <span className="text-[11px] font-mono text-slate-500">
+                          {day.date}
+                        </span>
+                      )}
+                    </div>
+                    <RichTextRenderer
+                      content={day.narrativeOverviewHtml || day.narrativeOverview || day.overview}
+                      className="text-xs text-slate-700 leading-relaxed"
+                    />
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        );
+      })()}
 
       {/* 5. MODAL: EDIT TRAVEL DATES */}
       {isDatesModalOpen && (

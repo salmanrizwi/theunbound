@@ -517,7 +517,12 @@ export const DestinationCMSManager: React.FC<DestinationCMSManagerProps> = ({
                       targetName: dest.name,
                       targetType: 'DESTINATION'
                     });
-                    const destTermsCfg = termsConfigs.find((c) => c.targetId === destCanonical.targetId);
+                    const destTermsCfg = termsConfigs.find(
+                      (c) =>
+                        c.targetId === destCanonical.targetId &&
+                        c.targetType !== 'HUB' &&
+                        c.targetType !== 'REGION'
+                    );
                     const hasPublished = destTermsCfg?.status === 'PUBLISHED' && destTermsCfg?.isActive;
                     return (
                       <button
