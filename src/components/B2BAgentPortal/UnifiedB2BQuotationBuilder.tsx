@@ -95,6 +95,10 @@ import { sanitizeImageUrl } from '../../utils/imageUtils';
 import { isRailProduct, isRailQuoteItem } from '../../services/rail/JapanRailJourneyDataService';
 import { japanRailJourneyService } from '../../services/rail/JapanRailJourneyService';
 import { resolveQuoteItemDayNumber, parseDayNumberFromDayId } from '../../utils/quoteDayResolution';
+import {
+  reorderQuoteItemInList,
+  type QuoteItemMoveDirection
+} from '../../services/quotationItemOrderService';
 import { 
   AUTHORITATIVE_PRODUCT_CATEGORIES, 
   AuthoritativeProductCategory, 
@@ -2865,6 +2869,27 @@ const UnifiedB2BQuotationBuilderBase: React.FC<UnifiedB2BQuotationBuilderProps> 
     return list;
   }, [startDate, endDate]);
 
+  // Move an added product/service one position up or down within its ordering group.
+  // Strictly updates working state only — marks Unsaved Changes, never autosaves or creates a version.
+  const handleReorderQuoteItem = useCallback(
+    (
+      itemId: string,
+      direction: QuoteItemMoveDirection,
+      options?: { scopeItemIds?: string[]; enforceSameDay?: boolean }
+    ) => {
+      if (isReadOnlyHistoricalMode) return;
+      setItems(prev => {
+        const result = reorderQuoteItemInList(prev, itemId, direction, {
+          scopeItemIds: options?.scopeItemIds,
+          calendarDays,
+          enforceSameDay: options?.enforceSameDay
+        });
+        return result.changed ? result.items : prev;
+      });
+    },
+    [isReadOnlyHistoricalMode, setItems, calendarDays]
+  );
+
   // Map Days to Route Hubs
   const daySlots = useMemo(() => {
     if (calendarDays.length === 0) return [];
@@ -3469,7 +3494,7 @@ const UnifiedB2BQuotationBuilderBase: React.FC<UnifiedB2BQuotationBuilderProps> 
     const itemSig = items
       .map(
         it =>
-          `${it.id}:${it.product?.id}:${it.ticketTierId || (it.calculation as any)?.selectedTicketTierId || ''}:${it.ticketTierName || (it.calculation as any)?.selectedTicketTierName || ''}:${it.travelDate || ''}:${it.pax?.adults || 0}:${it.pax?.children || 0}:${it.pax?.infants || 0}:${it.calculation?.finalTotalSellingPrice || 0}:${it.agentAdditionalMarkupType || ''}:${it.agentAdditionalMarkupValue || 0}:${(it.selectedAddonIds || []).join(',')}:${it.serviceDurationHours || ''}:${it.meal || ''}:${it.tripType || ''}:${it.quantity || ''}:${it.vehicleId || ''}:${it.serviceTime || ''}:${it.notes || ''}`
+          `${it.id}:${it.product?.id}:${it.dayItemSequence ?? ''}:${it.quotationSequence ?? ''}:${it.builderDisplayOrder ?? ''}:${it.ticketTierId || (it.calculation as any)?.selectedTicketTierId || ''}:${it.ticketTierName || (it.calculation as any)?.selectedTicketTierName || ''}:${it.travelDate || ''}:${it.pax?.adults || 0}:${it.pax?.children || 0}:${it.pax?.infants || 0}:${it.calculation?.finalTotalSellingPrice || 0}:${it.agentAdditionalMarkupType || ''}:${it.agentAdditionalMarkupValue || 0}:${(it.selectedAddonIds || []).join(',')}:${it.serviceDurationHours || ''}:${it.meal || ''}:${it.tripType || ''}:${it.quantity || ''}:${it.vehicleId || ''}:${it.serviceTime || ''}:${it.notes || ''}`
       )
       .join('|');
     const hubSig = routeHubs
@@ -6335,7 +6360,8 @@ const UnifiedB2BQuotationBuilderBase: React.FC<UnifiedB2BQuotationBuilderProps> 
     handleSelectHotelForHub,
     handleRemoveHotelForHub,
     handleOpenEditManualHotel,
-    handleRemoveManualHotel
+    handleRemoveManualHotel,
+    handleReorderQuoteItem
   });
   stepHandlersRef.current = {
     handleDestinationChange,
@@ -6360,7 +6386,8 @@ const UnifiedB2BQuotationBuilderBase: React.FC<UnifiedB2BQuotationBuilderProps> 
     handleSelectHotelForHub,
     handleRemoveHotelForHub,
     handleOpenEditManualHotel,
-    handleRemoveManualHotel
+    handleRemoveManualHotel,
+    handleReorderQuoteItem
   };
 
   const stableSelectDestination = useCallback((d: Destination) => stepHandlersRef.current.handleDestinationChange(d), []);
@@ -6387,6 +6414,14 @@ const UnifiedB2BQuotationBuilderBase: React.FC<UnifiedB2BQuotationBuilderProps> 
   const stableRemoveHotelForHub = useCallback((hubId: string) => stepHandlersRef.current.handleRemoveHotelForHub(hubId), []);
   const stableOpenEditManualHotel = useCallback((hubId: string) => stepHandlersRef.current.handleOpenEditManualHotel(hubId), []);
   const stableRemoveManualHotel = useCallback((hubId: string) => stepHandlersRef.current.handleRemoveManualHotel(hubId), []);
+  const stableReorderQuoteItem = useCallback(
+    (
+      itemId: string,
+      direction: QuoteItemMoveDirection,
+      options?: { scopeItemIds?: string[]; enforceSameDay?: boolean }
+    ) => stepHandlersRef.current.handleReorderQuoteItem(itemId, direction, options),
+    []
+  );
 
   return (
     <div 
@@ -6945,6 +6980,7 @@ const UnifiedB2BQuotationBuilderBase: React.FC<UnifiedB2BQuotationBuilderProps> 
               items={items}
               addProductToQuote={handleAddProductToQuoteSilently}
               removeProductFromQuote={removeProductFromQuote}
+              onReorderQuoteItem={stableReorderQuoteItem}
               updateItemPax={updateItemPax}
               updateItemTravelDate={updateItemTravelDate}
               updateItemServiceTime={updateItemServiceTime}

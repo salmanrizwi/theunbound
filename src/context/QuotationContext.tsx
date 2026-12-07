@@ -14,6 +14,11 @@ import { COMMERCIAL_QUOTATION_TERMS_PLAIN_TEXT } from '../constants/commercialQu
 import { shouldExcludeHotelItemByNoAccommodation } from '../utils/hubStayMatching';
 import { parseDayNumberFromDayId } from '../utils/quoteDayResolution';
 import {
+  reorderQuoteItemInList,
+  type QuoteItemMoveDirection,
+  type QuoteOrderCalendarDay
+} from '../services/quotationItemOrderService';
+import {
   buildDestinationVisibilityIndex,
   resolveDestinationIdToken,
   resolveHubParentDestinationId,
@@ -149,6 +154,15 @@ interface QuotationContextType {
   ) => void;
   removeProductFromQuote: (itemId: string) => void;
   removeProductsByIds: (itemIds: string[]) => void;
+  reorderQuoteItem: (
+    itemId: string,
+    direction: QuoteItemMoveDirection,
+    options?: {
+      scopeItemIds?: string[];
+      calendarDays?: QuoteOrderCalendarDay[];
+      enforceSameDay?: boolean;
+    }
+  ) => void;
   updateItemPax: (itemId: string, pax: { adults: number; children: number; infants: number }) => void;
   updateItemTravelDate: (itemId: string, date: string) => void;
   updateItemServiceTime: (itemId: string, time: string) => void;
@@ -309,6 +323,7 @@ export type QuotationActionsContextType = Pick<
   | 'addProductToQuote'
   | 'removeProductFromQuote'
   | 'removeProductsByIds'
+  | 'reorderQuoteItem'
   | 'updateItemPax'
   | 'updateItemTravelDate'
   | 'updateItemServiceTime'
@@ -1541,6 +1556,28 @@ export const QuotationProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       return next.length === prev.length ? prev : next;
     });
   }, []);
+
+  /**
+   * Moves an added product/service one position up or down strictly inside the Quote Builder
+   * working state (`items`). Never mutates the persistent UID cart and never autosaves.
+   */
+  const reorderQuoteItem = useCallback(
+    (
+      itemId: string,
+      direction: QuoteItemMoveDirection,
+      options?: {
+        scopeItemIds?: string[];
+        calendarDays?: QuoteOrderCalendarDay[];
+        enforceSameDay?: boolean;
+      }
+    ) => {
+      setItems(prev => {
+        const result = reorderQuoteItemInList(prev, itemId, direction, options);
+        return result.changed ? result.items : prev;
+      });
+    },
+    []
+  );
 
   const persistUpdatedStandaloneCartItem = useCallback((updatedItem: QuoteItem, prevItemSnapshot?: QuoteItem) => {
     if (!authenticatedCartUid || !user) return;
@@ -2845,6 +2882,7 @@ export const QuotationProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     addProductToQuote,
     removeProductFromQuote,
     removeProductsByIds,
+    reorderQuoteItem,
     updateItemPax,
     updateItemTravelDate,
     updateItemServiceTime,
@@ -2943,6 +2981,7 @@ export const QuotationProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     addProductToQuote,
     removeProductFromQuote,
     removeProductsByIds,
+    reorderQuoteItem,
     updateItemPax,
     updateItemTravelDate,
     updateItemServiceTime,
@@ -3009,6 +3048,7 @@ export const QuotationProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     addProductToQuote,
     removeProductFromQuote,
     removeProductsByIds,
+    reorderQuoteItem,
     updateItemPax,
     updateItemTravelDate,
     updateItemServiceTime,
@@ -3062,6 +3102,7 @@ export const QuotationProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     addProductToQuote,
     removeProductFromQuote,
     removeProductsByIds,
+    reorderQuoteItem,
     updateItemPax,
     updateItemTravelDate,
     updateItemServiceTime,

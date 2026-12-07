@@ -9,6 +9,7 @@ import { Quotation, Product, Hotel, CurrencyCode, SUPPORTED_CURRENCIES, Booking 
 import { db } from '../services/db';
 import { lazyWithRetry } from '../utils/lazyWithRetry';
 import { isRailQuoteItem, isRailProduct } from '../services/rail/JapanRailJourneyDataService';
+import { getQuoteItemMoveBounds, sortQuoteItemsByBuilderOrder } from '../services/quotationItemOrderService';
 
 const GlobalConfiguratorRouter = lazyWithRetry(() => import('./Configurators/GlobalConfiguratorRouter').then(m => ({ default: m.GlobalConfiguratorRouter })));
 const BookingSubmissionModal = lazyWithRetry(() => import('./B2BAgentPortal/BookingSubmissionModal').then(m => ({ default: m.BookingSubmissionModal })));
@@ -21,6 +22,8 @@ import {
   ShieldCheck, 
   Check, 
   ArrowRight,
+  ArrowUp,
+  ArrowDown,
   Globe2,
   FileText, 
   CalendarX, 
@@ -63,6 +66,7 @@ export const QuoteBuilderDrawer: React.FC<QuoteBuilderDrawerProps> = ({
     isQuoteDrawerOpen,
     setIsQuoteDrawerOpen,
     removeProductFromQuote,
+    reorderQuoteItem,
     removeFromCart,
     updateItemPax,
     updateItemTravelDate,
@@ -220,10 +224,11 @@ export const QuoteBuilderDrawer: React.FC<QuoteBuilderDrawerProps> = ({
     return { hotels, products, visas, packages };
   }, [items]);
 
-  // Filtered items based on active category filter
+  // Filtered items based on active category filter (preserving manual Quote Builder order)
   const filteredItems = useMemo(() => {
-    if (categoryFilter === 'ALL') return items;
-    return items.filter(item => {
+    const orderedItems = isInsideQuoteBuilder ? sortQuoteItemsByBuilderOrder(items) : items;
+    if (categoryFilter === 'ALL') return orderedItems;
+    return orderedItems.filter(item => {
       const cat = item.product.category?.toUpperCase() || '';
       const code = item.product.supplierProductCode || '';
       const sku = item.product.sku || '';
@@ -245,7 +250,7 @@ export const QuoteBuilderDrawer: React.FC<QuoteBuilderDrawerProps> = ({
       }
       return true;
     });
-  }, [items, categoryFilter]);
+  }, [items, categoryFilter, isInsideQuoteBuilder]);
 
   // Auto-resolve all blocked dates in 1 click
   const handleAutoResolveAllConflicts = () => {
@@ -699,7 +704,9 @@ export const QuoteBuilderDrawer: React.FC<QuoteBuilderDrawerProps> = ({
                       </span>
                     </div>
 
-                    {filteredItems.map((item, idx) => {
+                    {(() => {
+                      const drawerScopeIds = filteredItems.map(i => i.id);
+                      return filteredItems.map((item, idx) => {
                       const availability = checkDateAvailability(
                         item.product.id,
                         item.travelDate,
@@ -710,6 +717,7 @@ export const QuoteBuilderDrawer: React.FC<QuoteBuilderDrawerProps> = ({
                       const isHotel = cat === 'ACCOMMODATION' || cat === 'HOTELS' || item.product.supplierProductCode?.startsWith('SUP-HTL-') || item.metadata?.hotelId;
                       const isVisa = cat === 'VISA' || cat === 'VISA SERVICE' || item.product.sku?.startsWith('VSA-') || item.metadata?.visaProductId;
                       const isRail = isRailQuoteItem(item) || isRailProduct(item.product);
+                      const moveBounds = getQuoteItemMoveBounds(filteredItems, item.id);
                       const isOutsideQuoteDates = Boolean(
                         travelStartDate &&
                         travelEndDate &&
@@ -721,6 +729,7 @@ export const QuoteBuilderDrawer: React.FC<QuoteBuilderDrawerProps> = ({
                       return (
                         <div
                           key={item.id}
+                          data-quote-item-id={item.id}
                           className={`p-4 rounded-2xl bg-white border transition-all space-y-3 ${
                             !availability.isAvailable
                               ? 'border-rose-400 ring-2 ring-rose-200 bg-rose-50/30'
@@ -846,7 +855,49 @@ export const QuoteBuilderDrawer: React.FC<QuoteBuilderDrawerProps> = ({
                               </div>
                             </div>
 
-                            <div className="flex items-center space-x-1 shrink-0">
+                            <div className="flex flex-wrap items-center justify-end gap-1.5 shrink-0">
+                              {isInsideQuoteBuilder && (
+                                <div
+                                  className="inline-flex items-center rounded-lg border border-slate-300 bg-white overflow-hidden divide-x divide-slate-200 shadow-2xs"
+                                  role="group"
+                                  aria-label={`Reorder ${item.customTitle || item.title || item.product.name}`}
+                                >
+                                  <button
+                                    type="button"
+                                    disabled={!moveBounds.canMoveUp}
+                                    onClick={() =>
+                                      reorderQuoteItem(item.id, 'UP', {
+                                        scopeItemIds: drawerScopeIds,
+                                        enforceSameDay: false
+                                      })
+                                    }
+                                    className="px-2 py-1 bg-white hover:bg-[#00C6A6]/15 text-slate-700 hover:text-[#007a66] text-[11px] font-bold transition-colors cursor-pointer inline-flex items-center gap-1 whitespace-nowrap disabled:opacity-50 disabled:bg-slate-100 disabled:text-slate-400 disabled:cursor-not-allowed disabled:hover:bg-slate-100 disabled:hover:text-slate-400"
+                                    title="Move Up"
+                                    aria-label="Move Up"
+                                    data-action="move-item-up"
+                                  >
+                                    <ArrowUp className="w-3.5 h-3.5" />
+                                    <span>Move Up</span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={!moveBounds.canMoveDown}
+                                    onClick={() =>
+                                      reorderQuoteItem(item.id, 'DOWN', {
+                                        scopeItemIds: drawerScopeIds,
+                                        enforceSameDay: false
+                                      })
+                                    }
+                                    className="px-2 py-1 bg-white hover:bg-[#00C6A6]/15 text-slate-700 hover:text-[#007a66] text-[11px] font-bold transition-colors cursor-pointer inline-flex items-center gap-1 whitespace-nowrap disabled:opacity-50 disabled:bg-slate-100 disabled:text-slate-400 disabled:cursor-not-allowed disabled:hover:bg-slate-100 disabled:hover:text-slate-400"
+                                    title="Move Down"
+                                    aria-label="Move Down"
+                                    data-action="move-item-down"
+                                  >
+                                    <ArrowDown className="w-3.5 h-3.5" />
+                                    <span>Move Down</span>
+                                  </button>
+                                </div>
+                              )}
                               {!isInsideQuoteBuilder && !isRail && (
                                 <button
                                   type="button"
@@ -1001,7 +1052,8 @@ export const QuoteBuilderDrawer: React.FC<QuoteBuilderDrawerProps> = ({
                           </div>
                         </div>
                       );
-                    })}
+                    });
+                    })()}
                   </div>
                 </>
               )}

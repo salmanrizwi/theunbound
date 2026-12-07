@@ -2787,6 +2787,7 @@ export interface QuoteItem {
   dayTheme?: string;
   dayNarrativeOverview?: string;
   quotationSequence?: number;
+  builderDisplayOrder?: number;
   notes?: string;
   selectedAddonIds?: string[];
   selectedUpsellIds?: string[]; // Selected Master Upsell IDs

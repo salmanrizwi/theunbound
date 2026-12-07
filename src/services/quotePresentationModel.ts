@@ -1224,7 +1224,21 @@ export function buildQuotePresentationModel(
       }
     }
 
-    const dayItems = nonVisaItems.filter(it => resolveQuoteItemDayNumber(it, calDays) === calDay.dayNumber);
+    const rawDayItems = nonVisaItems.filter(it => resolveQuoteItemDayNumber(it, calDays) === calDay.dayNumber);
+    const hasCompleteDaySeq =
+      rawDayItems.length > 1 &&
+      rawDayItems.every(
+        it => typeof it.dayItemSequence === 'number' && Number.isFinite(it.dayItemSequence) && it.dayItemSequence >= 1
+      );
+    const dayItems = hasCompleteDaySeq
+      ? rawDayItems
+          .map((it, idx) => ({ it, idx }))
+          .sort((a, b) => {
+            const diff = (a.it.dayItemSequence as number) - (b.it.dayItemSequence as number);
+            return diff !== 0 ? diff : a.idx - b.idx;
+          })
+          .map(e => e.it)
+      : rawDayItems;
 
     const dayServices = dayItems.map(it => transformQuoteItemToPresentation(it, effectiveCurrency));
 

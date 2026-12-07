@@ -12,6 +12,8 @@ import {
   Clock, 
   ArrowRight, 
   ArrowLeft, 
+  ArrowUp,
+  ArrowDown,
   Loader2, 
   Calendar, 
   Users, 
@@ -58,6 +60,7 @@ import {
 import { useQuotation } from '../../context/QuotationContext';
 import { isRailQuoteItem, isRailProduct } from '../../services/rail/JapanRailJourneyDataService';
 import { resolveQuoteItemDayNumber } from '../../utils/quoteDayResolution';
+import { getQuoteItemMoveBounds, sortQuoteItemsByBuilderOrder, type QuoteItemMoveDirection } from '../../services/quotationItemOrderService';
 import { getInventoryDisplayName, getInventoryConfigurationSummary } from '../../utils/inventoryDisplayHelpers';
 import { 
   QuoteItem, 
@@ -246,6 +249,11 @@ export interface StepByStepQuotationWorkspaceProps {
   items: QuoteItem[];
   addProductToQuote: (product: Product, options?: any) => void;
   removeProductFromQuote: (itemId: string) => void;
+  onReorderQuoteItem?: (
+    itemId: string,
+    direction: QuoteItemMoveDirection,
+    options?: { scopeItemIds?: string[]; enforceSameDay?: boolean }
+  ) => void;
   updateItemPax: (itemId: string, adults: number, children: number, infants: number) => void;
   updateItemTravelDate: (itemId: string, travelDate: string) => void;
   updateItemServiceTime: (itemId: string, time: string) => void;
@@ -479,6 +487,11 @@ interface Step4DayCardProps {
   onOpenProductDetails: (product: Product) => void;
   onOpenEditItem?: (item: QuoteItem) => void;
   removeProductFromQuote: (itemId: string) => void;
+  onReorderQuoteItem?: (
+    itemId: string,
+    direction: QuoteItemMoveDirection,
+    options?: { scopeItemIds?: string[]; enforceSameDay?: boolean }
+  ) => void;
   onGoToStep2: () => void;
   onConfigureAndAddRec: (product: Product, dateString: string) => void;
   isReadOnlyHistoricalMode?: boolean;
@@ -504,6 +517,7 @@ const Step4DayCard: React.FC<Step4DayCardProps> = React.memo(({
   onOpenProductDetails,
   onOpenEditItem,
   removeProductFromQuote,
+  onReorderQuoteItem,
   onGoToStep2,
   onConfigureAndAddRec,
   isReadOnlyHistoricalMode = false,
@@ -722,15 +736,24 @@ const Step4DayCard: React.FC<Step4DayCardProps> = React.memo(({
           </div>
         ) : (
           <div className="space-y-2.5">
-            {slot.productItems.map((item) => {
-              const isExpanded = Boolean(expandedItems[item.id]);
-              return (
-                <div
-                  key={item.id}
-                  className="bg-slate-50 rounded-xl p-3.5 border border-slate-200 hover:border-slate-300 hover:bg-white transition-colors shadow-2xs space-y-3"
-                >
+            {(() => {
+              const dayProductScopeIds = slot.productItems.map(i => i.id);
+              return slot.productItems.map((item, itemIdx) => {
+                const isExpanded = Boolean(expandedItems[item.id]);
+                const moveBounds = getQuoteItemMoveBounds(slot.productItems, item.id);
+                const canMoveUp = Boolean(onReorderQuoteItem) && !isReadOnlyHistoricalMode && moveBounds.canMoveUp;
+                const canMoveDown = Boolean(onReorderQuoteItem) && !isReadOnlyHistoricalMode && moveBounds.canMoveDown;
+                return (
+                  <div
+                    key={item.id}
+                    data-quote-item-id={item.id}
+                    className="bg-slate-50 rounded-xl p-3.5 border border-slate-200 hover:border-slate-300 hover:bg-white transition-colors shadow-2xs space-y-3"
+                  >
                   <div className="flex flex-wrap items-center justify-between gap-3">
                     <div className="flex items-center space-x-3 min-w-0 flex-1">
+                      <span className="w-6 h-6 rounded-md bg-slate-900 text-[#00E5C0] font-mono text-[11px] font-black flex items-center justify-center shrink-0">
+                        {String(itemIdx + 1).padStart(2, '0')}
+                      </span>
                       <div className={`w-8 h-8 rounded-lg flex items-center justify-center shrink-0 ${
                         isRailQuoteItem(item)
                           ? 'bg-indigo-50 border border-indigo-200 text-indigo-700'
@@ -909,11 +932,53 @@ const Step4DayCard: React.FC<Step4DayCardProps> = React.memo(({
                       </div>
                     </div>
 
-                    {/* Price & Actions: View, Edit/Customise, Delete */}
-                    <div className="flex items-center space-x-2 shrink-0">
+                    {/* Price & Actions: Reorder (Move Up / Move Down), View, Edit/Customise, Delete */}
+                    <div className="flex flex-wrap items-center justify-end gap-1.5 shrink-0">
                       <span className="text-xs sm:text-sm font-bold text-slate-900 font-mono mr-1">
                         {formatCurrency(item.calculation?.finalTotalSellingPrice || 0, currency)}
                       </span>
+                      {onReorderQuoteItem && (
+                        <div
+                          className="inline-flex items-center rounded-lg border border-slate-300 bg-white overflow-hidden divide-x divide-slate-200 shadow-2xs"
+                          role="group"
+                          aria-label={`Reorder ${item.customTitle || item.title || item.product.name}`}
+                        >
+                          <button
+                            type="button"
+                            disabled={!canMoveUp}
+                            onClick={() =>
+                              onReorderQuoteItem(item.id, 'UP', {
+                                scopeItemIds: dayProductScopeIds,
+                                enforceSameDay: true
+                              })
+                            }
+                            className="px-2 py-1 bg-white hover:bg-[#00C6A6]/15 text-slate-700 hover:text-[#007a66] text-[11px] font-bold transition-colors cursor-pointer inline-flex items-center gap-1 whitespace-nowrap disabled:opacity-50 disabled:bg-slate-100 disabled:text-slate-400 disabled:cursor-not-allowed disabled:hover:bg-slate-100 disabled:hover:text-slate-400"
+                            title="Move Up"
+                            aria-label="Move Up"
+                            data-action="move-item-up"
+                          >
+                            <ArrowUp className="w-3.5 h-3.5" />
+                            <span>Move Up</span>
+                          </button>
+                          <button
+                            type="button"
+                            disabled={!canMoveDown}
+                            onClick={() =>
+                              onReorderQuoteItem(item.id, 'DOWN', {
+                                scopeItemIds: dayProductScopeIds,
+                                enforceSameDay: true
+                              })
+                            }
+                            className="px-2 py-1 bg-white hover:bg-[#00C6A6]/15 text-slate-700 hover:text-[#007a66] text-[11px] font-bold transition-colors cursor-pointer inline-flex items-center gap-1 whitespace-nowrap disabled:opacity-50 disabled:bg-slate-100 disabled:text-slate-400 disabled:cursor-not-allowed disabled:hover:bg-slate-100 disabled:hover:text-slate-400"
+                            title="Move Down"
+                            aria-label="Move Down"
+                            data-action="move-item-down"
+                          >
+                            <ArrowDown className="w-3.5 h-3.5" />
+                            <span>Move Down</span>
+                          </button>
+                        </div>
+                      )}
                       <button
                         type="button"
                         onClick={() => onOpenProductDetails(item.product)}
@@ -984,9 +1049,10 @@ const Step4DayCard: React.FC<Step4DayCardProps> = React.memo(({
                       )}
                     </div>
                   )}
-                </div>
-              );
-            })}
+                  </div>
+                );
+              });
+            })()}
           </div>
         )}
 
@@ -1143,6 +1209,7 @@ const StepByStepQuotationWorkspaceBase: React.FC<StepByStepQuotationWorkspacePro
   items,
   addProductToQuote,
   removeProductFromQuote,
+  onReorderQuoteItem,
   updateItemPax,
   updateItemTravelDate,
   updateItemServiceTime,
@@ -3358,6 +3425,12 @@ const StepByStepQuotationWorkspaceBase: React.FC<StepByStepQuotationWorkspacePro
       };
     });
   }, [calendarDays, routeHubs, itemsByDayNumberMap, quotationScope]);
+
+  const hotelItemIdSet = useMemo(() => new Set(hotelItems.map(h => h.id)), [hotelItems]);
+  const allAddedProductsAndServices = useMemo(() => {
+    const nonHotelItems = items.filter(it => !hotelItemIdSet.has(it.id));
+    return sortQuoteItemsByBuilderOrder(nonHotelItems);
+  }, [items, hotelItemIdSet]);
 
   const hubRecommendationsByDay = useMemo(() => {
     const map: Record<number, Product[]> = {};
@@ -5751,9 +5824,170 @@ const StepByStepQuotationWorkspaceBase: React.FC<StepByStepQuotationWorkspacePro
                 </div>
 
                 <div className="text-xs text-slate-500 font-medium">
-                  {activityItems.length} Activities & Experiences Scheduled
+                  {allAddedProductsAndServices.length} Added Products &amp; Services
                 </div>
               </div>
+
+              {/* Always-Visible Added Products & Services Panel (All Categories: Activities, Tours, Transfers, Rail, Guides, Visa & Ancillary) */}
+              {allAddedProductsAndServices.length > 0 && (
+                <div
+                  id="quote-builder-added-products-list"
+                  className="bg-slate-50/90 rounded-2xl border border-slate-200 p-4 space-y-3"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-slate-200/80">
+                    <div className="flex items-center space-x-2">
+                      <div className="w-7 h-7 rounded-xl bg-slate-900 text-[#00E5C0] flex items-center justify-center shrink-0">
+                        <Layers className="w-3.5 h-3.5" />
+                      </div>
+                      <div>
+                        <h3 className="text-xs font-black uppercase tracking-wider text-slate-900">
+                          Added Products &amp; Services ({allAddedProductsAndServices.length})
+                        </h3>
+                        <p className="text-[11px] text-slate-500">
+                          Arrange the display sequence of added activities, tours, transfers, rail, guides, and visa services using Move Up / Move Down. Click Save Draft to persist changes.
+                        </p>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="space-y-2">
+                    {(() => {
+                      const addedProductScopeIds = allAddedProductsAndServices.map(i => i.id);
+                      return allAddedProductsAndServices.map((item, idx) => {
+                        const resolvedDayNum = resolveQuoteItemDayNumber(item, calendarDays);
+                        const moveBounds = getQuoteItemMoveBounds(allAddedProductsAndServices, item.id);
+                        const canMoveUp = Boolean(onReorderQuoteItem) && !isReadOnlyHistoricalMode && moveBounds.canMoveUp;
+                        const canMoveDown = Boolean(onReorderQuoteItem) && !isReadOnlyHistoricalMode && moveBounds.canMoveDown;
+                        const isRail = isRailQuoteItem(item);
+                        const isVisa = visaItemIdSet.has(item.id);
+                        const isAddon = addonItemIdSet.has(item.id);
+                        const categoryLabel = isRail
+                          ? 'Shinkansen Rail'
+                          : isVisa
+                            ? 'Visa Service'
+                            : isAddon
+                              ? 'Ancillary'
+                              : item.product?.category || item.category || 'Service';
+
+                        return (
+                          <div
+                            key={item.id}
+                            data-added-product-id={item.id}
+                            className="bg-white rounded-xl p-3 border border-slate-200 hover:border-slate-300 shadow-2xs flex flex-wrap items-center justify-between gap-3"
+                          >
+                            <div className="flex items-center space-x-3 min-w-0 flex-1">
+                              <span className="w-6 h-6 rounded-md bg-slate-900 text-[#00E5C0] font-mono text-[11px] font-black flex items-center justify-center shrink-0">
+                                {String(idx + 1).padStart(2, '0')}
+                              </span>
+                              <div className="min-w-0 flex-1">
+                                <div className="flex items-center flex-wrap gap-1.5">
+                                  <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-teal-50 text-teal-800 border border-teal-200 whitespace-nowrap">
+                                    {resolvedDayNum ? `Day ${resolvedDayNum}` : 'Flexible / Unassigned'}
+                                  </span>
+                                  <span className={`px-2 py-0.5 rounded text-[10px] font-bold border whitespace-nowrap ${
+                                    isRail
+                                      ? 'bg-indigo-50 text-indigo-700 border-indigo-200'
+                                      : isVisa
+                                        ? 'bg-blue-50 text-blue-800 border-blue-200'
+                                        : 'bg-slate-50 text-slate-700 border-slate-200'
+                                  }`}>
+                                    {categoryLabel}
+                                  </span>
+                                  {(item.product?.city || item.product?.destinationName) && (
+                                    <span className="text-[10px] font-semibold text-slate-500 whitespace-nowrap">
+                                      {item.product.city || item.product.destinationName}
+                                    </span>
+                                  )}
+                                  {item.travelDate && (
+                                    <span className="text-[10px] font-mono text-slate-400 whitespace-nowrap">
+                                      • {item.travelDate}
+                                    </span>
+                                  )}
+                                </div>
+                                <h4 className="text-xs sm:text-sm font-bold text-slate-900 truncate mt-0.5">
+                                  {item.customTitle || item.title || item.product.name}
+                                </h4>
+                              </div>
+                            </div>
+
+                            <div className="flex flex-wrap items-center justify-end gap-1.5 shrink-0">
+                              <span className="text-xs sm:text-sm font-bold text-slate-900 font-mono mr-1">
+                                {formatCurrency(item.calculation?.finalTotalSellingPrice || 0, currency)}
+                              </span>
+                              {onReorderQuoteItem && (
+                                <div
+                                  className="inline-flex items-center rounded-lg border border-slate-300 bg-white overflow-hidden divide-x divide-slate-200 shadow-2xs"
+                                  role="group"
+                                  aria-label={`Reorder ${item.customTitle || item.title || item.product.name}`}
+                                >
+                                  <button
+                                    type="button"
+                                    disabled={!canMoveUp}
+                                    onClick={() =>
+                                      onReorderQuoteItem(item.id, 'UP', {
+                                        scopeItemIds: addedProductScopeIds,
+                                        enforceSameDay: false
+                                      })
+                                    }
+                                    className="px-2 py-1 bg-white hover:bg-[#00C6A6]/15 text-slate-700 hover:text-[#007a66] text-[11px] font-bold transition-colors cursor-pointer inline-flex items-center gap-1 whitespace-nowrap disabled:opacity-50 disabled:bg-slate-100 disabled:text-slate-400 disabled:cursor-not-allowed disabled:hover:bg-slate-100 disabled:hover:text-slate-400"
+                                    title="Move Up"
+                                    aria-label="Move Up"
+                                    data-action="move-item-up"
+                                  >
+                                    <ArrowUp className="w-3.5 h-3.5" />
+                                    <span>Move Up</span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={!canMoveDown}
+                                    onClick={() =>
+                                      onReorderQuoteItem(item.id, 'DOWN', {
+                                        scopeItemIds: addedProductScopeIds,
+                                        enforceSameDay: false
+                                      })
+                                    }
+                                    className="px-2 py-1 bg-white hover:bg-[#00C6A6]/15 text-slate-700 hover:text-[#007a66] text-[11px] font-bold transition-colors cursor-pointer inline-flex items-center gap-1 whitespace-nowrap disabled:opacity-50 disabled:bg-slate-100 disabled:text-slate-400 disabled:cursor-not-allowed disabled:hover:bg-slate-100 disabled:hover:text-slate-400"
+                                    title="Move Down"
+                                    aria-label="Move Down"
+                                    data-action="move-item-down"
+                                  >
+                                    <ArrowDown className="w-3.5 h-3.5" />
+                                    <span>Move Down</span>
+                                  </button>
+                                </div>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => onOpenProductDetails(item.product)}
+                                className="p-1.5 rounded-lg bg-white hover:bg-teal-50 text-slate-600 hover:text-teal-700 border border-slate-200 transition-colors cursor-pointer"
+                                title="View Product Details"
+                              >
+                                <Eye className="w-3.5 h-3.5" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => onOpenEditItem ? onOpenEditItem(item) : undefined}
+                                className="p-1.5 rounded-lg bg-white hover:bg-slate-100 text-slate-600 border border-slate-200 transition-colors cursor-pointer"
+                                title="Edit Service Time / Pax / Notes"
+                              >
+                                <Sliders className="w-3.5 h-3.5" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => removeProductFromQuote(item.id)}
+                                className="p-1.5 rounded-lg bg-white hover:bg-rose-50 text-slate-400 hover:text-rose-600 border border-slate-200 transition-colors cursor-pointer"
+                                title="Remove Service"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      });
+                    })()}
+                  </div>
+                </div>
+              )}
 
               {/* Journey Narrative & Overview Editor Card */}
               <div className="bg-white rounded-2xl border border-slate-200/90 shadow-xs p-4 sm:p-5 space-y-3">
@@ -5850,6 +6084,7 @@ const StepByStepQuotationWorkspaceBase: React.FC<StepByStepQuotationWorkspacePro
                       onOpenProductDetails={onOpenProductDetails}
                       onOpenEditItem={onOpenEditItem}
                       removeProductFromQuote={removeProductFromQuote}
+                      onReorderQuoteItem={onReorderQuoteItem}
                       onGoToStep2={handleGoToStep2}
                       onConfigureAndAddRec={handleConfigureAndAddRec}
                       isReadOnlyHistoricalMode={isReadOnlyHistoricalMode}
@@ -5890,6 +6125,8 @@ const StepByStepQuotationWorkspaceBase: React.FC<StepByStepQuotationWorkspacePro
                 startDate={startDate}
                 onAddProduct={addProductToQuote}
                 onRemoveProduct={removeProductFromQuote}
+                onReorderItem={onReorderQuoteItem}
+                isReadOnlyHistoricalMode={isReadOnlyHistoricalMode}
                 onOpenVisaPickerModal={onOpenVisaPickerModal}
                 onOpenAddonModal={onOpenAddonModal}
                 onOpenEditItem={onOpenEditItem}
@@ -6161,41 +6398,91 @@ const StepByStepQuotationWorkspaceBase: React.FC<StepByStepQuotationWorkspacePro
                                   </span>
                                 </div>
                               ))}
-                              {dayOrderedServices.map((it, idx) => {
-                                const catLower = (it.product.category || '').toLowerCase();
-                                const isRail = isRailQuoteItem(it);
-                                const isTransfer = !isRail && (Boolean((it.product as any).isTransfer) || catLower.includes('transfer') || catLower.includes('transport'));
-                                const isAncillary = visaItemIdSet.has(it.id) || addonItemIdSet.has(it.id);
-                                const tierName =
-                                  it.ticketTierName ||
-                                  (it.calculation as any)?.selectedTicketTierName ||
-                                  it.selected_options?.ticketTierName ||
-                                  it.configuration_snapshot?.ticketTierName;
-                                return (
-                                  <div key={it.id || `day-${slot.dayNumber}-svc-${idx}`} className="p-2.5 rounded-xl bg-white border border-slate-200 flex items-center justify-between gap-2">
-                                    <div className="flex items-center space-x-2 min-w-0">
-                                      {isRail ? (
-                                        <Train className="w-4 h-4 text-indigo-600 shrink-0" />
-                                      ) : isTransfer ? (
-                                        <Car className="w-4 h-4 text-teal-600 shrink-0" />
-                                      ) : isAncillary ? (
-                                        <ShieldCheck className="w-4 h-4 text-teal-600 shrink-0" />
-                                      ) : (
-                                        <Compass className="w-4 h-4 text-teal-600 shrink-0" />
-                                      )}
-                                      <span className="font-bold text-slate-900 truncate">{getInventoryDisplayName(it)}</span>
-                                      {tierName && (
-                                        <span className="px-1.5 py-0.5 rounded bg-purple-50 text-purple-700 border border-purple-200 text-[10px] font-bold shrink-0">
-                                          {tierName}
+                              {(() => {
+                                const dayServiceScopeIds = dayOrderedServices.map(s => s.id);
+                                return dayOrderedServices.map((it) => {
+                                  const catLower = (it.product.category || '').toLowerCase();
+                                  const isRail = isRailQuoteItem(it);
+                                  const isTransfer = !isRail && (Boolean((it.product as any).isTransfer) || catLower.includes('transfer') || catLower.includes('transport'));
+                                  const isAncillary = visaItemIdSet.has(it.id) || addonItemIdSet.has(it.id);
+                                  const tierName =
+                                    it.ticketTierName ||
+                                    (it.calculation as any)?.selectedTicketTierName ||
+                                    it.selected_options?.ticketTierName ||
+                                    it.configuration_snapshot?.ticketTierName;
+                                  const moveBounds = getQuoteItemMoveBounds(dayOrderedServices, it.id);
+                                  const canMoveUp = Boolean(onReorderQuoteItem) && !isReadOnlyHistoricalMode && moveBounds.canMoveUp;
+                                  const canMoveDown = Boolean(onReorderQuoteItem) && !isReadOnlyHistoricalMode && moveBounds.canMoveDown;
+                                  return (
+                                    <div key={it.id} data-quote-item-id={it.id} className="p-2.5 rounded-xl bg-white border border-slate-200 flex items-center justify-between gap-2">
+                                      <div className="flex items-center space-x-2 min-w-0">
+                                        {isRail ? (
+                                          <Train className="w-4 h-4 text-indigo-600 shrink-0" />
+                                        ) : isTransfer ? (
+                                          <Car className="w-4 h-4 text-teal-600 shrink-0" />
+                                        ) : isAncillary ? (
+                                          <ShieldCheck className="w-4 h-4 text-teal-600 shrink-0" />
+                                        ) : (
+                                          <Compass className="w-4 h-4 text-teal-600 shrink-0" />
+                                        )}
+                                        <span className="font-bold text-slate-900 truncate">{getInventoryDisplayName(it)}</span>
+                                        {tierName && (
+                                          <span className="px-1.5 py-0.5 rounded bg-purple-50 text-purple-700 border border-purple-200 text-[10px] font-bold shrink-0">
+                                            {tierName}
+                                          </span>
+                                        )}
+                                      </div>
+                                      <div className="flex flex-wrap items-center justify-end gap-1.5 shrink-0 ml-2">
+                                        <span className="text-[10px] font-mono text-slate-500">
+                                          {formatCurrency(it.calculation?.finalTotalSellingPrice || 0, currency)}
                                         </span>
-                                      )}
+                                        {onReorderQuoteItem && (
+                                          <div
+                                            className="inline-flex items-center rounded-lg border border-slate-300 bg-white overflow-hidden divide-x divide-slate-200 shadow-2xs"
+                                            role="group"
+                                            aria-label={`Reorder ${getInventoryDisplayName(it)}`}
+                                          >
+                                            <button
+                                              type="button"
+                                              disabled={!canMoveUp}
+                                              onClick={() =>
+                                                onReorderQuoteItem(it.id, 'UP', {
+                                                  scopeItemIds: dayServiceScopeIds,
+                                                  enforceSameDay: true
+                                                })
+                                              }
+                                              className="px-2 py-0.5 bg-white hover:bg-[#00C6A6]/15 text-slate-700 hover:text-[#007a66] text-[10px] font-bold transition-colors cursor-pointer inline-flex items-center gap-1 whitespace-nowrap disabled:opacity-50 disabled:bg-slate-100 disabled:text-slate-400 disabled:cursor-not-allowed disabled:hover:bg-slate-100 disabled:hover:text-slate-400"
+                                              title="Move Up"
+                                              aria-label="Move Up"
+                                              data-action="move-item-up"
+                                            >
+                                              <ArrowUp className="w-3 h-3" />
+                                              <span>Move Up</span>
+                                            </button>
+                                            <button
+                                              type="button"
+                                              disabled={!canMoveDown}
+                                              onClick={() =>
+                                                onReorderQuoteItem(it.id, 'DOWN', {
+                                                  scopeItemIds: dayServiceScopeIds,
+                                                  enforceSameDay: true
+                                                })
+                                              }
+                                              className="px-2 py-0.5 bg-white hover:bg-[#00C6A6]/15 text-slate-700 hover:text-[#007a66] text-[10px] font-bold transition-colors cursor-pointer inline-flex items-center gap-1 whitespace-nowrap disabled:opacity-50 disabled:bg-slate-100 disabled:text-slate-400 disabled:cursor-not-allowed disabled:hover:bg-slate-100 disabled:hover:text-slate-400"
+                                              title="Move Down"
+                                              aria-label="Move Down"
+                                              data-action="move-item-down"
+                                            >
+                                              <ArrowDown className="w-3 h-3" />
+                                              <span>Move Down</span>
+                                            </button>
+                                          </div>
+                                        )}
+                                      </div>
                                     </div>
-                                    <span className="text-[10px] font-mono text-slate-500 shrink-0 ml-2">
-                                      {formatCurrency(it.calculation?.finalTotalSellingPrice || 0, currency)}
-                                    </span>
-                                  </div>
-                                );
-                              })}
+                                  );
+                                });
+                              })()}
                             </div>
                           )}
                         </div>

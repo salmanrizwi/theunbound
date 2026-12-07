@@ -13,6 +13,8 @@ import {
   FileCheck, 
   ChevronDown, 
   ChevronUp, 
+  ArrowUp,
+  ArrowDown,
   Sliders, 
   DollarSign,
   Luggage,
@@ -50,6 +52,10 @@ import {
   resolveQuoteItemInclusions,
   resolveQuoteItemExclusions
 } from '../../utils/b2bQuotationHelpers';
+import {
+  getQuoteItemMoveBounds,
+  type QuoteItemMoveDirection
+} from '../../services/quotationItemOrderService';
 
 export interface VisaServicesAndFacilitationSectionProps {
   currentDestination: Destination;
@@ -62,6 +68,12 @@ export interface VisaServicesAndFacilitationSectionProps {
   startDate: string;
   onAddProduct: (product: Product, options?: any) => void;
   onRemoveProduct: (itemId: string) => void;
+  onReorderItem?: (
+    itemId: string,
+    direction: QuoteItemMoveDirection,
+    options?: { scopeItemIds?: string[]; enforceSameDay?: boolean }
+  ) => void;
+  isReadOnlyHistoricalMode?: boolean;
   onOpenVisaPickerModal: () => void;
   onOpenEditItem?: (item: QuoteItem) => void;
   activeOptionNumber?: number;
@@ -79,6 +91,8 @@ export const VisaServicesAndFacilitationSection: React.FC<VisaServicesAndFacilit
   startDate,
   onAddProduct,
   onRemoveProduct,
+  onReorderItem,
+  isReadOnlyHistoricalMode = false,
   onOpenVisaPickerModal,
   onOpenEditItem,
   activeOptionNumber = 1,
@@ -202,13 +216,16 @@ export const VisaServicesAndFacilitationSection: React.FC<VisaServicesAndFacilit
   }, [items, visaItemsInQuote, protectionItemsInQuote, groundServicesInQuote, connectivityItemsInQuote]);
 
   const allSectionItemsInQuote = useMemo(() => {
-    // Unique by item id
-    const map = new Map<string, QuoteItem>();
-    [...visaItemsInQuote, ...protectionItemsInQuote, ...groundServicesInQuote, ...connectivityItemsInQuote, ...otherAncillaryItemsInQuote].forEach(it => {
-      map.set(it.id, it);
-    });
-    return Array.from(map.values());
-  }, [visaItemsInQuote, protectionItemsInQuote, groundServicesInQuote, connectivityItemsInQuote, otherAncillaryItemsInQuote]);
+    // Preserve exact quotation items order while deduplicating across visa/ancillary sub-buckets
+    const sectionIds = new Set<string>([
+      ...visaItemsInQuote.map(it => it.id),
+      ...protectionItemsInQuote.map(it => it.id),
+      ...groundServicesInQuote.map(it => it.id),
+      ...connectivityItemsInQuote.map(it => it.id),
+      ...otherAncillaryItemsInQuote.map(it => it.id)
+    ]);
+    return items.filter(it => sectionIds.has(it.id));
+  }, [items, visaItemsInQuote, protectionItemsInQuote, groundServicesInQuote, connectivityItemsInQuote, otherAncillaryItemsInQuote]);
 
   const sectionTotalSelling = useMemo(() => {
     return allSectionItemsInQuote.reduce((sum, it) => sum + (it.calculation?.finalTotalSellingPrice || 0), 0);
@@ -1045,17 +1062,23 @@ export const VisaServicesAndFacilitationSection: React.FC<VisaServicesAndFacilit
               </div>
 
               <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                {allSectionItemsInQuote.map((item) => {
-                  const pNameLower = (item.product.name || '').toLowerCase();
-                  const isVisa = item.service_type === 'VISA' || item.product.sku?.startsWith('VSA-') || item.product.sku?.startsWith('VISA-') || pNameLower.includes('visa');
-                  const isInsurance = item.service_type === 'TRAVEL_PROTECTION' || item.product.subcategory === 'Travel Insurance' || pNameLower.includes('insurance');
-                  const isEsim = item.service_type === 'CONNECTIVITY' || item.product.subcategory === 'eSIM Connectivity';
+                {(() => {
+                  const sectionScopeIds = allSectionItemsInQuote.map(i => i.id);
+                  return allSectionItemsInQuote.map((item) => {
+                    const pNameLower = (item.product.name || '').toLowerCase();
+                    const isVisa = item.service_type === 'VISA' || item.product.sku?.startsWith('VSA-') || item.product.sku?.startsWith('VISA-') || pNameLower.includes('visa');
+                    const isInsurance = item.service_type === 'TRAVEL_PROTECTION' || item.product.subcategory === 'Travel Insurance' || pNameLower.includes('insurance');
+                    const isEsim = item.service_type === 'CONNECTIVITY' || item.product.subcategory === 'eSIM Connectivity';
+                    const moveBounds = getQuoteItemMoveBounds(allSectionItemsInQuote, item.id);
+                    const canMoveUp = Boolean(onReorderItem) && !isReadOnlyHistoricalMode && moveBounds.canMoveUp;
+                    const canMoveDown = Boolean(onReorderItem) && !isReadOnlyHistoricalMode && moveBounds.canMoveDown;
 
-                  return (
-                    <div
-                      key={item.id}
-                      className="bg-white rounded-2xl p-4 border border-slate-200 hover:border-slate-300 transition-all shadow-2xs flex flex-col justify-between space-y-3"
-                    >
+                    return (
+                      <div
+                        key={item.id}
+                        data-quote-item-id={item.id}
+                        className="bg-white rounded-2xl p-4 border border-slate-200 hover:border-slate-300 transition-all shadow-2xs flex flex-col justify-between space-y-3"
+                      >
                       <div className="flex items-start justify-between gap-3">
                         <div className="flex items-start space-x-3 min-w-0">
                           <div className={`w-9 h-9 rounded-xl flex items-center justify-center shrink-0 ${
@@ -1135,12 +1158,54 @@ export const VisaServicesAndFacilitationSection: React.FC<VisaServicesAndFacilit
                         );
                       })()}
 
-                      <div className="flex items-center justify-between pt-2 border-t border-slate-100 text-xs">
+                      <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-100 text-xs">
                         <span className="text-slate-500 font-medium">
                           Coverage: <strong className="text-slate-800">{item.pax.adults} Adults{item.pax.children > 0 ? `, ${item.pax.children} Children` : ''}</strong>
                         </span>
 
-                        <div className="flex items-center space-x-2">
+                        <div className="flex flex-wrap items-center gap-2">
+                          {onReorderItem && (
+                            <div
+                              className="inline-flex items-center rounded-lg border border-slate-300 bg-white overflow-hidden divide-x divide-slate-200 shadow-2xs"
+                              role="group"
+                              aria-label={`Reorder ${item.product.name}`}
+                            >
+                              <button
+                                type="button"
+                                disabled={!canMoveUp}
+                                onClick={() =>
+                                  onReorderItem(item.id, 'UP', {
+                                    scopeItemIds: sectionScopeIds,
+                                    enforceSameDay: false
+                                  })
+                                }
+                                className="px-2 py-1 bg-white hover:bg-[#00C6A6]/15 text-slate-700 hover:text-[#007a66] text-[11px] font-bold transition-colors cursor-pointer inline-flex items-center gap-1 whitespace-nowrap disabled:opacity-50 disabled:bg-slate-100 disabled:text-slate-400 disabled:cursor-not-allowed disabled:hover:bg-slate-100 disabled:hover:text-slate-400"
+                                title="Move Up"
+                                aria-label="Move Up"
+                                data-action="move-item-up"
+                              >
+                                <ArrowUp className="w-3.5 h-3.5" />
+                                <span>Move Up</span>
+                              </button>
+                              <button
+                                type="button"
+                                disabled={!canMoveDown}
+                                onClick={() =>
+                                  onReorderItem(item.id, 'DOWN', {
+                                    scopeItemIds: sectionScopeIds,
+                                    enforceSameDay: false
+                                  })
+                                }
+                                className="px-2 py-1 bg-white hover:bg-[#00C6A6]/15 text-slate-700 hover:text-[#007a66] text-[11px] font-bold transition-colors cursor-pointer inline-flex items-center gap-1 whitespace-nowrap disabled:opacity-50 disabled:bg-slate-100 disabled:text-slate-400 disabled:cursor-not-allowed disabled:hover:bg-slate-100 disabled:hover:text-slate-400"
+                                title="Move Down"
+                                aria-label="Move Down"
+                                data-action="move-item-down"
+                              >
+                                <ArrowDown className="w-3.5 h-3.5" />
+                                <span>Move Down</span>
+                              </button>
+                            </div>
+                          )}
                           <button
                             type="button"
                             onClick={() => handleEditQuoteItem(item)}
@@ -1160,7 +1225,8 @@ export const VisaServicesAndFacilitationSection: React.FC<VisaServicesAndFacilit
                       </div>
                     </div>
                   );
-                })}
+                });
+                })()}
               </div>
             </div>
           )}
