@@ -227,18 +227,24 @@ export function validateAndSanitizeTeamMemberInput(
 
   const imageUrl = (input.imageUrl || '').trim();
   const imageStoragePath = (input.imageStoragePath || '').trim();
-  if (!imageUrl) {
-    throw new Error('Profile Photograph is required.');
+  if (!imageUrl || !imageStoragePath) {
+    throw new Error('Please upload a profile photograph to Firebase Storage before saving.');
   }
-  const isSafeImageUrl =
-    imageUrl.startsWith('https://') ||
-    imageUrl.startsWith('http://') ||
-    imageUrl.startsWith('data:image/');
+  if (imageUrl.startsWith('data:') || imageUrl.startsWith('blob:')) {
+    throw new Error('Temporary preview or inline Base64 image URLs cannot be saved. Please upload the photograph to Firebase Storage.');
+  }
+  if (/^(inline\/|data:|blob:)/i.test(imageStoragePath)) {
+    throw new Error('Invalid photograph storage path. Profile photographs must be stored in Firebase Storage.');
+  }
+  const isSafeImageUrl = imageUrl.startsWith('https://') || imageUrl.startsWith('http://');
   if (!isSafeImageUrl) {
-    throw new Error('Invalid photograph URL.');
+    throw new Error('Invalid photograph URL. Expected an authorised HTTPS download URL from Firebase Storage.');
   }
-  if (imageUrl.length > 400000) {
-    throw new Error('Photograph payload exceeds safe storage size. Please upload a compressed image.');
+  if (imageUrl.length > 2048) {
+    throw new Error('Photograph URL exceeds maximum allowed length (2,048 characters).');
+  }
+  if (imageStoragePath.length > 400) {
+    throw new Error('Photograph storage path exceeds maximum allowed length (400 characters).');
   }
 
   const status: TeamMemberStatus = input.status === 'INACTIVE' ? 'INACTIVE' : 'ACTIVE';
@@ -252,18 +258,20 @@ export function validateAndSanitizeTeamMemberInput(
     fullName,
     designation,
     introduction,
-    imageStoragePath: imageStoragePath || `external/${Date.now()}`,
+    imageStoragePath,
     imageUrl,
     socialLinks,
     displayOrder,
     status
   };
 
-  if (input.thumbnailStoragePath) {
-    payload.thumbnailStoragePath = input.thumbnailStoragePath.trim().slice(0, 400);
+  const thumbPath = (input.thumbnailStoragePath || '').trim();
+  if (thumbPath && !/^(inline\/|data:|blob:)/i.test(thumbPath)) {
+    payload.thumbnailStoragePath = thumbPath.slice(0, 400);
   }
-  if (input.thumbnailUrl && input.thumbnailUrl.length <= 400000) {
-    payload.thumbnailUrl = input.thumbnailUrl.trim();
+  const thumbUrl = (input.thumbnailUrl || '').trim();
+  if (thumbUrl && (thumbUrl.startsWith('https://') || thumbUrl.startsWith('http://')) && thumbUrl.length <= 2048) {
+    payload.thumbnailUrl = thumbUrl;
   }
   if (typeof input.imageWidth === 'number' && Number.isFinite(input.imageWidth) && input.imageWidth > 0) {
     payload.imageWidth = Math.round(input.imageWidth);

@@ -62,6 +62,7 @@ import {
   updateTeamMember
 } from '../../services/teamGalleryService';
 import {
+  deleteTeamPhotoAssetsIfUnreferenced,
   isTeamPhotoReferencedByOthers,
   uploadTeamMemberPhoto,
   validateTeamPhotoFile
@@ -76,6 +77,63 @@ export interface AboutUsTeamManagerProps {
 
 type ManagerWorkspaceTab = 'MEMBERS' | 'LAYOUT';
 type MemberFilterStatus = 'ALL' | 'ACTIVE' | 'INACTIVE';
+export type TeamPhotoUploadStatus = 'empty' | 'selected' | 'uploading' | 'uploaded' | 'failed';
+
+function hasAuthoritativeUploadedPhoto(state: {
+  imageUrl?: string;
+  imageStoragePath?: string;
+}): boolean {
+  const url = (state.imageUrl || '').trim();
+  const path = (state.imageStoragePath || '').trim();
+  return (
+    /^https?:\/\//i.test(url) &&
+    path.length > 0 &&
+    !/^(inline\/|data:|blob:)/i.test(path)
+  );
+}
+
+function extractInitials(fullName: string): string {
+  const parts = (fullName || '').trim().split(/\s+/).filter(Boolean);
+  if (parts.length === 0) return 'TU';
+  if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase();
+  return `${parts[0][0]}${parts[parts.length - 1][0]}`.toUpperCase();
+}
+
+const AdminMemberThumbnail: React.FC<{
+  src?: string;
+  fullName: string;
+  isReplacing?: boolean;
+}> = ({ src, fullName, isReplacing }) => {
+  const [imgFailed, setImgFailed] = useState(false);
+
+  useEffect(() => {
+    setImgFailed(false);
+  }, [src]);
+
+  return (
+    <div className="relative w-16 h-20 rounded-xl overflow-hidden bg-slate-100 border border-slate-200 shrink-0">
+      {!imgFailed && src ? (
+        <img
+          src={src}
+          alt={fullName}
+          loading="lazy"
+          referrerPolicy="no-referrer"
+          onError={() => setImgFailed(true)}
+          className="w-full h-full object-cover object-top"
+        />
+      ) : (
+        <div className="w-full h-full flex items-center justify-center bg-gradient-to-br from-slate-100 to-slate-200 text-slate-600 text-sm font-bold">
+          {extractInitials(fullName)}
+        </div>
+      )}
+      {isReplacing && (
+        <div className="absolute inset-0 bg-slate-900/60 flex items-center justify-center">
+          <Loader2 className="w-4 h-4 text-white animate-spin" />
+        </div>
+      )}
+    </div>
+  );
+};
 
 interface MemberFormState {
   teamMemberId: string;
@@ -168,10 +226,28 @@ export const AboutUsTeamManager: React.FC<AboutUsTeamManagerProps> = ({ currentU
   const [isEditorOpen, setIsEditorOpen] = useState(false);
   const [editingMember, setEditingMember] = useState<TeamMemberRecord | null>(null);
   const [formState, setFormState] = useState<MemberFormState>(() => createEmptyFormState(0));
-  const [isUploadingPhoto, setIsUploadingPhoto] = useState(false);
+  const [photoUploadStatus, setPhotoUploadStatus] = useState<TeamPhotoUploadStatus>('empty');
+  const [selectedFileName, setSelectedFileName] = useState<string | null>(null);
+  const [selectedFileSize, setSelectedFileSize] = useState<number | null>(null);
+  const [localPreviewUrl, setLocalPreviewUrl] = useState<string | null>(null);
+  const [uploadProgress, setUploadProgress] = useState<number>(0);
+  const [uploadStageLabel, setUploadStageLabel] = useState<string>('');
+  const [photoUploadError, setPhotoUploadError] = useState<string | null>(null);
+  const [pendingRetryFile, setPendingRetryFile] = useState<File | null>(null);
+  const [isDraggingPhoto, setIsDraggingPhoto] = useState(false);
+  const [confirmRemovePhoto, setConfirmRemovePhoto] = useState(false);
   const [photoOptimizationMeta, setPhotoOptimizationMeta] = useState<string | null>(null);
   const [formError, setFormError] = useState<string | null>(null);
   const [isSavingMember, setIsSavingMember] = useState(false);
+
+  const isUploadingPhoto = photoUploadStatus === 'uploading';
+  const uploadAttemptIdRef = useRef(0);
+  const uploadAbortControllerRef = useRef<AbortController | null>(null);
+  const localPreviewUrlRef = useRef<string | null>(null);
+  const sessionUploadedAssetsRef = useRef<Array<{ storagePath: string; url: string }>>([]);
+  const photoFileInputRef = useRef<HTMLInputElement | null>(null);
+  const formStateRef = useRef<MemberFormState>(formState);
+  formStateRef.current = formState;
 
   // Quick replace photograph ref (direct from card)
   const quickReplaceInputRef = useRef<HTMLInputElement | null>(null);
@@ -276,37 +352,166 @@ export const AboutUsTeamManager: React.FC<AboutUsTeamManagerProps> = ({ currentU
     setHasUnsavedLayout(true);
   };
 
+  const revokeLocalPreview = () => {
+    if (localPreviewUrlRef.current) {
+      URL.revokeObjectURL(localPreviewUrlRef.current);
+      localPreviewUrlRef.current = null;
+    }
+    setLocalPreviewUrl(null);
+  };
+
+  useEffect(() => {
+    return () => {
+      uploadAbortControllerRef.current?.abort();
+      if (localPreviewUrlRef.current) {
+        URL.revokeObjectURL(localPreviewUrlRef.current);
+        localPreviewUrlRef.current = null;
+      }
+    };
+  }, []);
+
+  const cleanupAbandonedSessionUploads = async (keepPaths: string[] = []) => {
+    const keepSet = new Set(keepPaths.filter(Boolean));
+    const candidates = sessionUploadedAssetsRef.current.filter(
+      (asset) => asset.storagePath && !keepSet.has(asset.storagePath)
+    );
+    sessionUploadedAssetsRef.current = [];
+    if (candidates.length === 0) return;
+
+    // Never delete assets referenced by any existing team member (including the edited profile)
+    const protectedMembers = editingMember
+      ? [...members.filter((m) => m.teamMemberId !== editingMember.teamMemberId), editingMember]
+      : members;
+
+    await deleteTeamPhotoAssetsIfUnreferenced(candidates, protectedMembers).catch(() => {});
+  };
+
+  const resetModalPhotoUiState = (status: TeamPhotoUploadStatus) => {
+    uploadAbortControllerRef.current?.abort();
+    uploadAbortControllerRef.current = null;
+    uploadAttemptIdRef.current += 1;
+    revokeLocalPreview();
+    setPhotoUploadStatus(status);
+    setSelectedFileName(null);
+    setSelectedFileSize(null);
+    setUploadProgress(status === 'uploaded' ? 100 : 0);
+    setUploadStageLabel('');
+    setPhotoUploadError(null);
+    setPendingRetryFile(null);
+    setIsDraggingPhoto(false);
+    setConfirmRemovePhoto(false);
+  };
+
+  const handleCloseEditorModal = () => {
+    if (isSavingMember) return;
+    uploadAbortControllerRef.current?.abort();
+    uploadAbortControllerRef.current = null;
+    uploadAttemptIdRef.current += 1;
+    revokeLocalPreview();
+    void cleanupAbandonedSessionUploads(
+      editingMember
+        ? [editingMember.imageStoragePath, editingMember.thumbnailStoragePath || '']
+        : []
+    );
+    setIsEditorOpen(false);
+  };
+
   const handleOpenAddModal = () => {
+    sessionUploadedAssetsRef.current = [];
     setEditingMember(null);
     setFormState(createEmptyFormState(members.length));
+    resetModalPhotoUiState('empty');
     setPhotoOptimizationMeta(null);
     setFormError(null);
     setIsEditorOpen(true);
   };
 
   const handleOpenEditModal = (member: TeamMemberRecord) => {
+    sessionUploadedAssetsRef.current = [];
+    const nextState = memberToFormState(member);
+    const hasValidExistingPhoto = hasAuthoritativeUploadedPhoto(nextState);
     setEditingMember(member);
-    setFormState(memberToFormState(member));
+    setFormState(nextState);
+    resetModalPhotoUiState(hasValidExistingPhoto ? 'uploaded' : 'empty');
     setPhotoOptimizationMeta(
       member.imageWidth && member.imageHeight
         ? `Current photo: ${member.imageWidth} × ${member.imageHeight}px`
-        : null
+        : hasValidExistingPhoto
+          ? 'Saved Firebase Storage photograph loaded'
+          : null
     );
     setFormError(null);
     setIsEditorOpen(true);
   };
 
   const handlePhotoUploadInModal = async (file: File | null | undefined) => {
+    if (!file) return;
+
+    setConfirmRemovePhoto(false);
+    setSelectedFileName(file.name);
+    setSelectedFileSize(file.size);
+
     const validation = validateTeamPhotoFile(file);
-    if (!validation.valid || !file) {
-      setFormError(validation.error || 'Please select a valid image file.');
+    if (!validation.valid) {
+      const hasExistingValidPhoto = hasAuthoritativeUploadedPhoto(formStateRef.current);
+      setPhotoUploadError(validation.error || 'Please select a valid JPG, PNG, WebP, or AVIF photograph.');
+      setPendingRetryFile(null);
+      if (!hasExistingValidPhoto) {
+        setPhotoUploadStatus('failed');
+      }
       return;
     }
 
-    setFormError(null);
-    setIsUploadingPhoto(true);
+    // Cancel any previous in-flight upload attempt
+    uploadAbortControllerRef.current?.abort();
+    const controller = new AbortController();
+    uploadAbortControllerRef.current = controller;
+    const attemptId = ++uploadAttemptIdRef.current;
+
+    // Generate immediate temporary browser preview (strictly for UI preview; never persisted)
+    revokeLocalPreview();
+    const previewObjectUrl = URL.createObjectURL(file);
+    localPreviewUrlRef.current = previewObjectUrl;
+    setLocalPreviewUrl(previewObjectUrl);
+
+    setPhotoUploadError(null);
+    setPendingRetryFile(file);
+    setPhotoUploadStatus('selected');
+    setUploadProgress(5);
+    setUploadStageLabel('Validating photograph...');
+
+    // Immediately initiate Firebase Storage upload
+    setPhotoUploadStatus('uploading');
+    const targetMemberId = formStateRef.current.teamMemberId;
+
     try {
-      const uploaded = await uploadTeamMemberPhoto(file, formState.teamMemberId);
+      const uploaded = await uploadTeamMemberPhoto(file, targetMemberId, {
+        signal: controller.signal,
+        onProgress: (progress) => {
+          if (attemptId !== uploadAttemptIdRef.current) return;
+          setUploadProgress(progress.percent);
+          setUploadStageLabel(progress.message);
+        }
+      });
+
+      // If a newer upload started or the modal closed while uploading, safely clean up superseded assets
+      if (attemptId !== uploadAttemptIdRef.current) {
+        await deleteTeamPhotoAssetsIfUnreferenced(
+          [
+            { storagePath: uploaded.imageStoragePath, url: uploaded.imageUrl },
+            { storagePath: uploaded.thumbnailStoragePath, url: uploaded.thumbnailUrl }
+          ],
+          members
+        ).catch(() => {});
+        return;
+      }
+
+      sessionUploadedAssetsRef.current.push(
+        { storagePath: uploaded.imageStoragePath, url: uploaded.imageUrl },
+        { storagePath: uploaded.thumbnailStoragePath, url: uploaded.thumbnailUrl }
+      );
+
+      // Update authoritative form state ONLY AFTER Firebase Storage confirms upload & returns HTTPS URLs
       setFormState((prev) => ({
         ...prev,
         imageStoragePath: uploaded.imageStoragePath,
@@ -316,13 +521,83 @@ export const AboutUsTeamManager: React.FC<AboutUsTeamManagerProps> = ({ currentU
         imageWidth: uploaded.imageWidth,
         imageHeight: uploaded.imageHeight
       }));
+
+      revokeLocalPreview();
+      setPhotoUploadStatus('uploaded');
+      setUploadProgress(100);
+      setUploadStageLabel('Uploaded to Firebase Storage');
+      setPhotoUploadError(null);
+      setPendingRetryFile(null);
+      setFormError((prev) =>
+        prev && /photograph|photo|upload/i.test(prev) ? null : prev
+      );
       setPhotoOptimizationMeta(
-        `Optimized ${uploaded.imageWidth} × ${uploaded.imageHeight}px (${formatBytes(uploaded.originalBytes)} → ${formatBytes(uploaded.optimizedBytes)}, thumb ${formatBytes(uploaded.thumbnailBytes)})`
+        `Optimized ${uploaded.imageWidth} × ${uploaded.imageHeight}px (${formatBytes(uploaded.originalBytes)} → ${formatBytes(uploaded.optimizedBytes)})`
       );
     } catch (err: any) {
-      setFormError(err?.message || 'Photograph upload failed. Please try again.');
+      if (attemptId !== uploadAttemptIdRef.current || controller.signal.aborted) {
+        return;
+      }
+
+      const errorMessage =
+        err?.message || 'Photograph upload to Firebase Storage failed. Please click Retry Upload.';
+      const hasExistingValidPhoto = hasAuthoritativeUploadedPhoto(formStateRef.current);
+
+      setPhotoUploadError(errorMessage);
+      setUploadProgress(0);
+      setUploadStageLabel('');
+
+      if (hasExistingValidPhoto) {
+        // Edit mode / replacement failure: preserve the previously uploaded/saved photograph intact
+        revokeLocalPreview();
+        setPhotoUploadStatus('uploaded');
+      } else {
+        // New member without an uploaded photo: keep status failed & block publication
+        setPhotoUploadStatus('failed');
+      }
     } finally {
-      setIsUploadingPhoto(false);
+      if (uploadAbortControllerRef.current === controller) {
+        uploadAbortControllerRef.current = null;
+      }
+    }
+  };
+
+  const handleRetryPhotoUpload = () => {
+    if (!pendingRetryFile || isUploadingPhoto) return;
+    void handlePhotoUploadInModal(pendingRetryFile);
+  };
+
+  const handleConfirmRemovePhoto = () => {
+    if (isUploadingPhoto) return;
+    revokeLocalPreview();
+    setFormState((prev) => ({
+      ...prev,
+      imageStoragePath: '',
+      imageUrl: '',
+      thumbnailStoragePath: '',
+      thumbnailUrl: '',
+      imageWidth: undefined,
+      imageHeight: undefined
+    }));
+    setPhotoUploadStatus('empty');
+    setSelectedFileName(null);
+    setSelectedFileSize(null);
+    setUploadProgress(0);
+    setUploadStageLabel('');
+    setPhotoOptimizationMeta(null);
+    setPhotoUploadError(null);
+    setPendingRetryFile(null);
+    setConfirmRemovePhoto(false);
+  };
+
+  const handlePhotoDropzoneDrop = (e: React.DragEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setIsDraggingPhoto(false);
+    if (isUploadingPhoto) return;
+    const droppedFile = e.dataTransfer?.files?.[0];
+    if (droppedFile) {
+      void handlePhotoUploadInModal(droppedFile);
     }
   };
 
@@ -336,6 +611,7 @@ export const AboutUsTeamManager: React.FC<AboutUsTeamManagerProps> = ({ currentU
 
   const handleQuickReplacePhotoFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
+    e.target.value = '';
     const target = quickReplaceTarget;
     setQuickReplaceTarget(null);
     if (!file || !target) return;
@@ -347,8 +623,9 @@ export const AboutUsTeamManager: React.FC<AboutUsTeamManagerProps> = ({ currentU
     }
 
     setQuickReplacingId(target.teamMemberId);
+    let uploadedResult: Awaited<ReturnType<typeof uploadTeamMemberPhoto>> | null = null;
     try {
-      const uploaded = await uploadTeamMemberPhoto(file, target.teamMemberId);
+      uploadedResult = await uploadTeamMemberPhoto(file, target.teamMemberId);
       await updateTeamMember(
         target.teamMemberId,
         {
@@ -356,12 +633,12 @@ export const AboutUsTeamManager: React.FC<AboutUsTeamManagerProps> = ({ currentU
           fullName: target.fullName,
           designation: target.designation,
           introduction: target.introduction,
-          imageStoragePath: uploaded.imageStoragePath,
-          imageUrl: uploaded.imageUrl,
-          thumbnailStoragePath: uploaded.thumbnailStoragePath,
-          thumbnailUrl: uploaded.thumbnailUrl,
-          imageWidth: uploaded.imageWidth,
-          imageHeight: uploaded.imageHeight,
+          imageStoragePath: uploadedResult.imageStoragePath,
+          imageUrl: uploadedResult.imageUrl,
+          thumbnailStoragePath: uploadedResult.thumbnailStoragePath,
+          thumbnailUrl: uploadedResult.thumbnailUrl,
+          imageWidth: uploadedResult.imageWidth,
+          imageHeight: uploadedResult.imageHeight,
           socialLinks: target.socialLinks,
           displayOrder: target.displayOrder,
           status: target.status
@@ -372,17 +649,43 @@ export const AboutUsTeamManager: React.FC<AboutUsTeamManagerProps> = ({ currentU
       );
       showBanner('success', `Updated profile photograph for ${target.fullName}.`);
     } catch (err: any) {
+      if (uploadedResult) {
+        // Firestore update failed after Storage upload; clean up unreferenced replacement asset
+        await deleteTeamPhotoAssetsIfUnreferenced(
+          [
+            { storagePath: uploadedResult.imageStoragePath, url: uploadedResult.imageUrl },
+            { storagePath: uploadedResult.thumbnailStoragePath, url: uploadedResult.thumbnailUrl }
+          ],
+          members
+        ).catch(() => {});
+      }
       showBanner('error', err?.message || 'Could not replace photograph.');
     } finally {
       setQuickReplacingId(null);
     }
   };
 
+  const canSubmitWithPhoto =
+    photoUploadStatus === 'uploaded' && hasAuthoritativeUploadedPhoto(formState);
+
   const handleSaveMember = async (e: React.FormEvent) => {
     e.preventDefault();
     setFormError(null);
 
-    if (!formState.imageUrl) {
+    if (photoUploadStatus === 'uploading') {
+      setFormError('Please wait for the profile photograph upload to finish before saving.');
+      return;
+    }
+
+    if (photoUploadStatus === 'failed' && !hasAuthoritativeUploadedPhoto(formState)) {
+      setFormError(
+        photoUploadError ||
+          'Profile photograph upload failed. Please retry uploading a valid photograph before saving.'
+      );
+      return;
+    }
+
+    if (!canSubmitWithPhoto) {
       setFormError('Please upload a profile photograph before saving.');
       return;
     }
@@ -425,9 +728,27 @@ export const AboutUsTeamManager: React.FC<AboutUsTeamManagerProps> = ({ currentU
         await createTeamMember(payload, actor);
         showBanner('success', `Added ${payload.fullName.trim()} to Meet Our Team.`);
       }
+
+      // Clean up any superseded uploads from earlier in this modal session, preserving the saved asset
+      await cleanupAbandonedSessionUploads([
+        payload.imageStoragePath,
+        payload.thumbnailStoragePath || ''
+      ]);
+      revokeLocalPreview();
       setIsEditorOpen(false);
     } catch (err: any) {
-      setFormError(err?.message || 'Failed to save team member.');
+      // Preserve the uploaded photograph reference & teamMemberId so Admin can safely retry without re-uploading
+      const rawMessage = err?.message || 'Failed to save team member.';
+      let friendlyMsg = rawMessage;
+      try {
+        const parsed = JSON.parse(rawMessage);
+        if (parsed?.error) {
+          friendlyMsg = `Could not save profile to Firestore (${parsed.error}). Your uploaded photograph has been preserved — click "${editingMember ? 'Save Member Changes' : 'Publish Team Member'}" to retry.`;
+        }
+      } catch {
+        // Not structured JSON; use message as-is
+      }
+      setFormError(friendlyMsg);
     } finally {
       setIsSavingMember(false);
     }
@@ -822,21 +1143,12 @@ export const AboutUsTeamManager: React.FC<AboutUsTeamManagerProps> = ({ currentU
                       </div>
                     </div>
 
-                    {/* Thumbnail Photo */}
-                    <div className="relative w-16 h-20 rounded-xl overflow-hidden bg-slate-100 border border-slate-200 shrink-0">
-                      <img
-                        src={member.thumbnailUrl || member.imageUrl}
-                        alt={member.fullName}
-                        loading="lazy"
-                        referrerPolicy="no-referrer"
-                        className="w-full h-full object-cover object-top"
-                      />
-                      {isReplacing && (
-                        <div className="absolute inset-0 bg-slate-900/60 flex items-center justify-center">
-                          <Loader2 className="w-4 h-4 text-white animate-spin" />
-                        </div>
-                      )}
-                    </div>
+                    {/* Thumbnail Photo with graceful error fallback */}
+                    <AdminMemberThumbnail
+                      src={member.thumbnailUrl || member.imageUrl}
+                      fullName={member.fullName}
+                      isReplacing={isReplacing}
+                    />
 
                     {/* Details */}
                     <div className="flex-1 min-w-0 space-y-1">
@@ -1442,8 +1754,9 @@ export const AboutUsTeamManager: React.FC<AboutUsTeamManagerProps> = ({ currentU
               </div>
               <button
                 type="button"
-                onClick={() => setIsEditorOpen(false)}
-                className="w-8 h-8 rounded-lg border border-slate-200 flex items-center justify-center text-slate-500 hover:bg-slate-50 cursor-pointer"
+                onClick={handleCloseEditorModal}
+                disabled={isSavingMember}
+                className="w-8 h-8 rounded-lg border border-slate-200 flex items-center justify-center text-slate-500 hover:bg-slate-50 cursor-pointer disabled:opacity-50"
                 aria-label="Close modal"
               >
                 <X className="w-4 h-4" />
@@ -1453,7 +1766,10 @@ export const AboutUsTeamManager: React.FC<AboutUsTeamManagerProps> = ({ currentU
             {/* Modal Body */}
             <div className="p-6 overflow-y-auto space-y-6">
               {formError && (
-                <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-rose-800 text-xs font-semibold flex items-center gap-2">
+                <div
+                  role="alert"
+                  className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-rose-800 text-xs font-semibold flex items-center gap-2"
+                >
                   <AlertCircle className="w-4 h-4 shrink-0" />
                   <span>{formError}</span>
                 </div>
@@ -1462,59 +1778,218 @@ export const AboutUsTeamManager: React.FC<AboutUsTeamManagerProps> = ({ currentU
               {/* Photo Upload + Core Identity */}
               <div className="grid grid-cols-1 md:grid-cols-12 gap-6 items-start">
                 <div className="md:col-span-4 space-y-2.5">
-                  <label className="text-xs font-bold text-slate-800 block">
-                    Profile Photograph <span className="text-rose-600">*</span>
-                  </label>
-                  <div className="relative rounded-2xl border-2 border-dashed border-slate-200 bg-slate-50 aspect-[4/5] overflow-hidden flex flex-col items-center justify-center text-center p-3">
-                    {formState.imageUrl ? (
+                  <div className="flex items-center justify-between gap-2">
+                    <label className="text-xs font-bold text-slate-800 block">
+                      Profile Photograph <span className="text-rose-600">*</span>
+                    </label>
+                    {canSubmitWithPhoto && !isUploadingPhoto && (
+                      <span className="inline-flex items-center gap-1 text-[10px] font-bold text-emerald-700">
+                        <CheckCircle2 className="w-3 h-3 text-emerald-600" />
+                        <span>Uploaded</span>
+                      </span>
+                    )}
+                  </div>
+
+                  {/* Single authoritative hidden file input reset on every selection */}
+                  <input
+                    ref={photoFileInputRef}
+                    type="file"
+                    accept="image/jpeg,image/png,image/webp,image/avif,.jpg,.jpeg,.png,.webp,.avif"
+                    className="hidden"
+                    disabled={isUploadingPhoto}
+                    onChange={(e) => {
+                      const selected = e.target.files?.[0];
+                      e.target.value = '';
+                      if (selected) {
+                        void handlePhotoUploadInModal(selected);
+                      }
+                    }}
+                  />
+
+                  <div
+                    onDragEnter={(e) => {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      if (!isUploadingPhoto) setIsDraggingPhoto(true);
+                    }}
+                    onDragOver={(e) => {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      if (!isUploadingPhoto) setIsDraggingPhoto(true);
+                    }}
+                    onDragLeave={(e) => {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      setIsDraggingPhoto(false);
+                    }}
+                    onDrop={handlePhotoDropzoneDrop}
+                    className={`relative rounded-2xl border-2 border-dashed aspect-[4/5] overflow-hidden flex flex-col items-center justify-center text-center p-3 transition-colors ${
+                      isDraggingPhoto
+                        ? 'border-[#00C6A6] bg-teal-50/70'
+                        : photoUploadStatus === 'failed' && !canSubmitWithPhoto
+                          ? 'border-rose-300 bg-rose-50/40'
+                          : canSubmitWithPhoto
+                            ? 'border-emerald-300 bg-slate-50'
+                            : 'border-slate-200 bg-slate-50 hover:border-[#00C6A6]/70'
+                    }`}
+                  >
+                    {localPreviewUrl || formState.imageUrl ? (
                       <>
                         <img
-                          src={formState.imageUrl}
+                          src={localPreviewUrl || formState.imageUrl}
                           alt="Profile preview"
                           referrerPolicy="no-referrer"
                           className="absolute inset-0 w-full h-full object-cover object-top"
                         />
-                        <label className="relative z-10 mt-auto bg-slate-900/85 hover:bg-slate-900 text-white px-3 py-1.5 rounded-lg text-[11px] font-bold inline-flex items-center gap-1.5 cursor-pointer">
-                          <RefreshCw className="w-3.5 h-3.5" />
-                          <span>Replace Photo</span>
-                          <input
-                            type="file"
-                            accept="image/jpeg,image/png,image/webp,image/avif"
-                            className="hidden"
-                            disabled={isUploadingPhoto}
-                            onChange={(e) => handlePhotoUploadInModal(e.target.files?.[0])}
-                          />
-                        </label>
+                        {!isUploadingPhoto && (
+                          <div className="relative z-10 mt-auto w-full flex flex-wrap items-center justify-center gap-1.5 bg-gradient-to-t from-slate-950/80 via-slate-950/45 to-transparent pt-6 pb-1 px-1">
+                            <button
+                              type="button"
+                              onClick={() => photoFileInputRef.current?.click()}
+                              className="bg-slate-900/90 hover:bg-slate-900 text-white px-2.5 py-1.5 rounded-lg text-[11px] font-bold inline-flex items-center gap-1.5 cursor-pointer"
+                            >
+                              <RefreshCw className="w-3 h-3" />
+                              <span>Replace Photo</span>
+                            </button>
+                            {canSubmitWithPhoto && !confirmRemovePhoto && (
+                              <button
+                                type="button"
+                                onClick={() => setConfirmRemovePhoto(true)}
+                                className="bg-white/90 hover:bg-rose-50 text-rose-700 border border-rose-200 px-2 py-1.5 rounded-lg text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer"
+                                title="Remove photograph"
+                              >
+                                <Trash2 className="w-3 h-3" />
+                                <span>Remove</span>
+                              </button>
+                            )}
+                          </div>
+                        )}
                       </>
                     ) : (
-                      <label className="w-full h-full flex flex-col items-center justify-center gap-2 cursor-pointer">
+                      <button
+                        type="button"
+                        disabled={isUploadingPhoto}
+                        onClick={() => photoFileInputRef.current?.click()}
+                        className="w-full h-full flex flex-col items-center justify-center gap-2 cursor-pointer disabled:cursor-not-allowed"
+                      >
                         <div className="w-10 h-10 rounded-xl bg-white border border-slate-200 flex items-center justify-center text-[#008972]">
                           <Upload className="w-5 h-5" />
                         </div>
                         <span className="text-xs font-bold text-slate-700">
-                          Click to upload photograph
+                          {isDraggingPhoto ? 'Drop photograph here' : 'Click or drag photograph'}
                         </span>
                         <span className="text-[10px] text-slate-500">
                           JPG, PNG, WebP or AVIF • Max 10 MB
                         </span>
-                        <input
-                          type="file"
-                          accept="image/jpeg,image/png,image/webp,image/avif"
-                          className="hidden"
-                          disabled={isUploadingPhoto}
-                          onChange={(e) => handlePhotoUploadInModal(e.target.files?.[0])}
-                        />
-                      </label>
+                      </button>
                     )}
 
                     {isUploadingPhoto && (
-                      <div className="absolute inset-0 z-20 bg-slate-950/65 text-white flex flex-col items-center justify-center gap-2 text-xs font-bold">
+                      <div className="absolute inset-0 z-20 bg-slate-950/75 text-white flex flex-col items-center justify-center gap-2.5 px-4 text-xs font-bold">
                         <Loader2 className="w-5 h-5 animate-spin text-[#00C6A6]" />
-                        <span>Optimizing & uploading...</span>
+                        <span className="text-[11px] leading-snug">
+                          {uploadStageLabel || 'Uploading to Firebase Storage...'}
+                        </span>
+                        <div className="w-full max-w-[160px] h-1.5 rounded-full bg-white/20 overflow-hidden">
+                          <div
+                            className="h-full bg-[#00C6A6] transition-all duration-200"
+                            style={{ width: `${Math.max(8, uploadProgress)}%` }}
+                          />
+                        </div>
+                        <span className="text-[10px] font-mono text-teal-200">
+                          {uploadProgress}%
+                        </span>
                       </div>
                     )}
                   </div>
-                  {photoOptimizationMeta && (
+
+                  {/* Inline Remove Photograph Confirmation */}
+                  {confirmRemovePhoto && (
+                    <div className="p-2.5 rounded-xl bg-amber-50 border border-amber-200 space-y-2">
+                      <p className="text-[11px] font-semibold text-amber-900 leading-snug">
+                        Remove this photograph? A profile photograph is required before saving.
+                      </p>
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={handleConfirmRemovePhoto}
+                          className="px-2.5 py-1 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-[11px] font-bold cursor-pointer"
+                        >
+                          Confirm Remove
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setConfirmRemovePhoto(false)}
+                          className="px-2.5 py-1 rounded-lg bg-white border border-slate-200 text-slate-700 text-[11px] font-semibold hover:bg-slate-50 cursor-pointer"
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Selected Filename & Upload Status Feedback */}
+                  {selectedFileName && (
+                    <p
+                      className="text-[10px] text-slate-600 truncate"
+                      title={selectedFileName}
+                    >
+                      File: <span className="font-semibold text-slate-800">{selectedFileName}</span>
+                      {selectedFileSize ? ` (${formatBytes(selectedFileSize)})` : ''}
+                    </p>
+                  )}
+
+                  {photoUploadError && (
+                    <div
+                      role="alert"
+                      className="p-2.5 rounded-xl bg-rose-50 border border-rose-200 space-y-2"
+                    >
+                      <p className="text-[11px] font-semibold text-rose-800 leading-snug flex items-start gap-1.5">
+                        <AlertCircle className="w-3.5 h-3.5 text-rose-600 shrink-0 mt-0.5" />
+                        <span>{photoUploadError}</span>
+                      </p>
+                      {canSubmitWithPhoto && (
+                        <p className="text-[10px] text-rose-700">
+                          Previous saved photograph remains preserved.
+                        </p>
+                      )}
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {pendingRetryFile && (
+                          <button
+                            type="button"
+                            onClick={handleRetryPhotoUpload}
+                            disabled={isUploadingPhoto}
+                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-[11px] font-bold cursor-pointer disabled:opacity-50"
+                          >
+                            <RefreshCw className="w-3 h-3" />
+                            <span>Retry Upload</span>
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => photoFileInputRef.current?.click()}
+                          disabled={isUploadingPhoto}
+                          className="px-2.5 py-1 rounded-lg bg-white border border-slate-200 text-slate-700 text-[11px] font-semibold hover:bg-slate-50 cursor-pointer"
+                        >
+                          Choose Different File
+                        </button>
+                        {canSubmitWithPhoto && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setPhotoUploadError(null);
+                              setPendingRetryFile(null);
+                            }}
+                            className="px-2 py-1 rounded-lg text-[10px] font-semibold text-slate-600 hover:text-slate-900 cursor-pointer"
+                          >
+                            Keep Existing
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  )}
+
+                  {photoOptimizationMeta && !photoUploadError && (
                     <p className="text-[10px] text-slate-500 leading-snug">
                       {photoOptimizationMeta}
                     </p>
@@ -1684,32 +2159,53 @@ export const AboutUsTeamManager: React.FC<AboutUsTeamManagerProps> = ({ currentU
             </div>
 
             {/* Modal Footer */}
-            <div className="px-6 py-4 border-t border-slate-200 bg-slate-50 flex items-center justify-end gap-2">
-              <button
-                type="button"
-                onClick={() => setIsEditorOpen(false)}
-                className="px-4 py-2 rounded-xl border border-slate-200 bg-white text-xs font-bold text-slate-700 hover:bg-slate-50 cursor-pointer"
-              >
-                Cancel
-              </button>
-              <button
-                type="submit"
-                disabled={isSavingMember || isUploadingPhoto}
-                className="inline-flex items-center gap-2 px-5 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold cursor-pointer disabled:opacity-60"
-              >
-                {isSavingMember ? (
-                  <Loader2 className="w-4 h-4 animate-spin text-[#00C6A6]" />
+            <div className="px-6 py-4 border-t border-slate-200 bg-slate-50 flex items-center justify-between gap-3">
+              <div className="text-[11px] text-slate-500">
+                {isUploadingPhoto ? (
+                  <span className="font-semibold text-[#008972]">
+                    Uploading photograph ({uploadProgress}%)...
+                  </span>
+                ) : canSubmitWithPhoto ? (
+                  <span className="inline-flex items-center gap-1 font-semibold text-emerald-700">
+                    <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" />
+                    <span>Photograph ready</span>
+                  </span>
                 ) : (
-                  <Save className="w-4 h-4 text-[#00C6A6]" />
+                  <span className="text-slate-500">
+                    Upload a profile photograph to enable publishing
+                  </span>
                 )}
-                <span>
-                  {isSavingMember
-                    ? 'Saving...'
-                    : editingMember
-                      ? 'Save Member Changes'
-                      : 'Publish Team Member'}
-                </span>
-              </button>
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={handleCloseEditorModal}
+                  disabled={isSavingMember}
+                  className="px-4 py-2 rounded-xl border border-slate-200 bg-white text-xs font-bold text-slate-700 hover:bg-slate-50 cursor-pointer disabled:opacity-50"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={isSavingMember || isUploadingPhoto}
+                  className="inline-flex items-center gap-2 px-5 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold cursor-pointer disabled:opacity-60"
+                >
+                  {isSavingMember || isUploadingPhoto ? (
+                    <Loader2 className="w-4 h-4 animate-spin text-[#00C6A6]" />
+                  ) : (
+                    <Save className="w-4 h-4 text-[#00C6A6]" />
+                  )}
+                  <span>
+                    {isUploadingPhoto
+                      ? `Uploading (${uploadProgress}%)...`
+                      : isSavingMember
+                        ? 'Saving...'
+                        : editingMember
+                          ? 'Save Member Changes'
+                          : 'Publish Team Member'}
+                  </span>
+                </button>
+              </div>
             </div>
           </form>
         </div>

@@ -238,6 +238,63 @@ service firebase.storage {
         );
     }
 
+    function isValidTeamPhotoFilename(fileName) {
+      return fileName is string
+        && fileName.size > 0
+        && fileName.size <= 160
+        && fileName.lower().matches('^[^/\\\\]+\\.(jpg|jpeg|png|webp|avif)$');
+    }
+
+    function isValidTeamPhotoMime() {
+      return request.resource.contentType in [
+        'image/jpeg',
+        'image/png',
+        'image/webp',
+        'image/avif'
+      ];
+    }
+
+    function isAuthorizedCmsTeamPhotoManager() {
+      return isAuthenticated()
+        && !isExplicitExternalRole()
+        && !isAccountSuspendedOrRevoked()
+        && (
+          isBootstrapSuperAdminEmail()
+          || ('role' in request.auth.token && request.auth.token.role in ['SUPER_ADMIN', 'ADMIN', 'TEAM_MEMBER', 'DMC_STAFF', 'OPERATIONS', 'MANAGEMENT'])
+          || ('isInternalStaff' in request.auth.token && request.auth.token.isInternalStaff == true)
+          || (
+            'email' in request.auth.token
+            && request.auth.token.email is string
+            && request.auth.token.email_verified == true
+            && request.auth.token.email.lower().matches('^[^@]+@theunbound\\.(in|com)$')
+          )
+        );
+    }
+
+    // About Us -> Meet Our Team Member Profile Photographs:
+    // Path: websiteContent/aboutUs/meetOurTeam/{teamMemberId}/{fileName}
+    // Publicly readable for the live About Us gallery (strictly scoped to valid portrait filenames);
+    // uploads, replacements, and deletions strictly restricted to authorised Admin / CMS staff.
+    match /websiteContent/aboutUs/meetOurTeam/{teamMemberId}/{fileName} {
+      allow read: if isValidPathId(teamMemberId)
+        && isValidTeamPhotoFilename(fileName);
+
+      allow create, update: if isAuthorizedCmsTeamPhotoManager()
+        && isValidPathId(teamMemberId)
+        && isValidTeamPhotoFilename(fileName)
+        && request.resource != null
+        && request.resource.size > 0
+        && request.resource.size <= 10 * 1024 * 1024
+        && isValidTeamPhotoMime()
+        && request.resource.metadata != null
+        && request.resource.metadata.teamMemberId == teamMemberId
+        && request.resource.metadata.uploadedByUid == request.auth.uid;
+
+      allow delete: if isAuthorizedCmsTeamPhotoManager()
+        && isValidPathId(teamMemberId)
+        && isValidTeamPhotoFilename(fileName);
+    }
+
     // Default deny for all other storage paths
     match /{allPaths=**} {
       allow read, write: if false;

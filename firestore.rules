@@ -2867,10 +2867,10 @@ service cloud.firestore {
         data.fullName is string && data.fullName.size() >= 2 && data.fullName.size() <= 120 &&
         data.designation is string && data.designation.size() >= 2 && data.designation.size() <= 140 &&
         data.introduction is string && data.introduction.size() >= 5 && data.introduction.size() <= 6000 &&
-        data.imageStoragePath is string && data.imageStoragePath.size() > 0 && data.imageStoragePath.size() <= 400 &&
-        data.imageUrl is string && data.imageUrl.size() > 0 && data.imageUrl.size() <= 400000 &&
-        (!('thumbnailStoragePath' in data) || (data.thumbnailStoragePath is string && data.thumbnailStoragePath.size() <= 400)) &&
-        (!('thumbnailUrl' in data) || (data.thumbnailUrl is string && data.thumbnailUrl.size() <= 400000)) &&
+        data.imageStoragePath is string && data.imageStoragePath.size() > 0 && data.imageStoragePath.size() <= 400 && !data.imageStoragePath.matches('^(inline/|data:|blob:).*') &&
+        data.imageUrl is string && data.imageUrl.size() > 0 && data.imageUrl.size() <= 2048 && data.imageUrl.matches('^https?://.+') &&
+        (!('thumbnailStoragePath' in data) || (data.thumbnailStoragePath is string && data.thumbnailStoragePath.size() <= 400 && !data.thumbnailStoragePath.matches('^(inline/|data:|blob:).*'))) &&
+        (!('thumbnailUrl' in data) || (data.thumbnailUrl is string && data.thumbnailUrl.size() <= 2048 && data.thumbnailUrl.matches('^https?://.+'))) &&
         (!('imageWidth' in data) || (data.imageWidth is int && data.imageWidth > 0 && data.imageWidth <= 10000)) &&
         (!('imageHeight' in data) || (data.imageHeight is int && data.imageHeight > 0 && data.imageHeight <= 10000)) &&
         (!('socialLinks' in data) || data.socialLinks is map) &&

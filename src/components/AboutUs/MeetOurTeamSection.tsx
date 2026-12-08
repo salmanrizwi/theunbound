@@ -517,16 +517,16 @@ export const MeetOurTeamSection: React.FC<MeetOurTeamSectionProps> = ({
 
             <div className="p-6 overflow-y-auto grid grid-cols-1 sm:grid-cols-12 gap-6 items-start">
               <div className="sm:col-span-5">
-                <div className="rounded-2xl overflow-hidden border border-slate-200 bg-slate-100 aspect-[4/5]">
-                  <img
-                    src={selectedMember.imageUrl || selectedMember.thumbnailUrl}
-                    alt={`${selectedMember.fullName} — ${selectedMember.designation}`}
-                    loading="lazy"
-                    decoding="async"
-                    referrerPolicy="no-referrer"
-                    className="w-full h-full object-cover object-top"
-                  />
-                </div>
+                <TeamMemberPhoto
+                  member={selectedMember}
+                  config={{
+                    ...effectiveConfig,
+                    imageAspectRatio: '4:5',
+                    imageSize: 'full',
+                    imageCornerRadius: 'xl'
+                  }}
+                  preferHighRes
+                />
               </div>
               <div className="sm:col-span-7 space-y-4">
                 <RichTextRenderer
