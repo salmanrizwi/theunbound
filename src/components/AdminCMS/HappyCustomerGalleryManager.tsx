@@ -92,7 +92,7 @@ export const HappyCustomerGalleryManager: React.FC<HappyCustomerGalleryManagerPr
   const [actionNotice, setActionNotice] = useState<string | null>(null);
 
   useEffect(() => {
-    return db.subscribe(() => {
+    return db.subscribeToCollections(['gallery'], () => {
       setGallery(db.getGalleryImages());
     });
   }, []);
@@ -754,6 +754,8 @@ export const HappyCustomerGalleryManager: React.FC<HappyCustomerGalleryManagerPr
                     <img
                       src={item.imageUrl}
                       alt={item.title || item.caption}
+                      loading="lazy"
+                      decoding="async"
                       className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-500"
                       onError={(e) => {
                         (e.currentTarget as HTMLImageElement).src = 'https://images.unsplash.com/photo-1503899036084-c55cdd92da26?q=80&w=1200&auto=format&fit=crop';
@@ -967,6 +969,8 @@ export const HappyCustomerGalleryManager: React.FC<HappyCustomerGalleryManagerPr
                     <img
                       src={editingItem.imageUrl}
                       alt="Uploaded preview"
+                      loading="lazy"
+                      decoding="async"
                       className="w-full h-full object-cover"
                     />
                     <div className="absolute inset-0 bg-slate-950/50 opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center gap-3">

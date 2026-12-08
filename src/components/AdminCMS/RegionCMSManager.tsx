@@ -69,7 +69,10 @@ export const RegionCMSManager: React.FC<RegionCMSManagerProps> = ({
 
   useEffect(() => {
     loadData();
-    const unsub = db.subscribe(loadData);
+    const unsub = db.subscribeToCollections(
+      ['regions', 'destinations', 'city_hubs', 'products', 'inventory_tombstones'],
+      loadData
+    );
     window.addEventListener('storage', loadData);
     return () => {
       unsub();

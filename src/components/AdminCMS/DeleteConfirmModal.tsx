@@ -21,6 +21,7 @@ import {
   UserX
 } from 'lucide-react';
 import { db } from '../../services/db';
+import { checkRecordDependenciesInDb } from '../../services/dbRecordLifecycleOps';
 import { inventoryVisibilityService } from '../../services/inventoryVisibilityService';
 import { 
   User, 
@@ -97,7 +98,7 @@ export const DeleteConfirmModal: React.FC<DeleteConfirmModalProps> = ({
     if (isOpen && recordId) {
       const perms = db.canUserDelete(user, entityType, recordId);
       setPermCheck(perms);
-      const deps = db.checkRecordDependencies(entityType, recordId);
+      const deps = checkRecordDependenciesInDb(db, entityType, recordId);
       setDepCheck(deps);
       setErrorMsg(null);
       setTypedConfirmation('');

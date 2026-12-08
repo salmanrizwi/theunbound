@@ -75,7 +75,7 @@ export const AssociatedPartnersManager: React.FC = () => {
   });
 
   useEffect(() => {
-    const unsub = db.subscribe(() => {
+    const unsub = db.subscribeToCollections(['associated_partners', 'homepage_config'], () => {
       setPartners(db.getAssociatedPartners());
       const hp = db.getHomepageConfig();
       setHomepageConfig(hp);
@@ -554,6 +554,8 @@ export const AssociatedPartnersManager: React.FC = () => {
                           <img
                             src={partner.logoUrl}
                             alt={partner.name}
+                            loading="lazy"
+                            decoding="async"
                             className="max-h-full max-w-full object-contain filter grayscale group-hover:grayscale-0 transition-all"
                             onError={(e) => {
                               (e.target as HTMLElement).style.display = 'none';
@@ -734,6 +736,8 @@ export const AssociatedPartnersManager: React.FC = () => {
                       <img
                         src={logoPreviewUrl}
                         alt="Preview"
+                        loading="lazy"
+                        decoding="async"
                         className="max-h-full max-w-full object-contain"
                       />
                     </div>

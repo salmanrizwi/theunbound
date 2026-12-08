@@ -95,9 +95,21 @@ export const PrivateTourConfigurator: React.FC<PrivateTourConfiguratorProps> = (
     if (!isOpen) return;
     const db = AppDatabase.getInstance();
     let mounted = true;
-    const unsub = db.subscribe(() => {
-      if (mounted) setCatalogRevision(r => r + 1);
-    });
+    const unsub = db.subscribeToCollections(
+      [
+        'products',
+        'master_vehicles',
+        'product_pricing_rates',
+        'product_capacities',
+        'product_margin_configs',
+        'surcharge_masters',
+        'surcharge_product_mappings',
+        'companies'
+      ],
+      () => {
+        if (mounted) setCatalogRevision(r => r + 1);
+      }
+    );
     void Promise.allSettled([
       db.ensureCollectionSynced('master_vehicles', 'master_vehicles'),
       db.ensureCollectionSynced('products', 'products')

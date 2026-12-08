@@ -435,6 +435,10 @@ async function runAudit() {
       'storage.rules must bind metadata.teamMemberId to path variable'
     );
     assert.ok(
+      !/fileName\.size(?!\()/.test(storageRules),
+      'storage.rules MUST call fileName.size() with parentheses (string.size without () throws a CEL runtime error -> 403)'
+    );
+    assert.ok(
       storageRules.includes('match /{allPaths=**}'),
       'storage.rules must retain default-deny fallback'
     );

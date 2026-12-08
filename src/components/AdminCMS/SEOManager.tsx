@@ -35,7 +35,11 @@ import {
 import {
   DEFAULT_GLOBAL_SEO_DEFAULTS,
   generateSitemapXml,
-  generateRobotsTxt
+  generateRobotsTxt,
+  getAllSEOAuditItemsFromDb,
+  getGlobalSEODefaultsFromDb,
+  saveGlobalSEODefaultsToDb,
+  updateEntitySEOInDb
 } from '../../services/seoEngine';
 import { EntitySEOSettingsTab } from './EntitySEOSettingsTab';
 
@@ -68,17 +72,20 @@ export const SEOManager: React.FC = () => {
   const [copiedLink, setCopiedLink] = useState<string | null>(null);
 
   const loadData = () => {
-    const items = db.getAllSEOAuditItems();
+    const items = getAllSEOAuditItemsFromDb(db);
     setAuditItems(items);
     setRedirects(db.getSEORedirects());
-    setGlobalDefaults(db.getGlobalSEODefaults());
+    setGlobalDefaults(getGlobalSEODefaultsFromDb(db));
   };
 
   useEffect(() => {
     loadData();
-    const unsub = db.subscribe(() => {
-      loadData();
-    });
+    const unsub = db.subscribeToCollections(
+      ['seo_settings', 'seo_redirects', 'destinations', 'master_regions', 'city_hubs', 'products', 'hotels', 'b2b_packages', 'blogs', 'visas', 'custom_pages'],
+      () => {
+        loadData();
+      }
+    );
     return () => unsub();
   }, []);
 
@@ -91,7 +98,7 @@ export const SEOManager: React.FC = () => {
     if (!editingItem || !tempSEO) return;
     setIsSaving(true);
     try {
-      await db.updateEntitySEO(editingItem.entityType, editingItem.entityId, tempSEO);
+      await updateEntitySEOInDb(db, editingItem.entityType, editingItem.entityId, tempSEO);
       setSaveSuccessMsg(`SEO updated successfully for "${editingItem.name}".`);
       setEditingItem(null);
       loadData();
@@ -106,7 +113,7 @@ export const SEOManager: React.FC = () => {
   const handleSaveDefaults = async () => {
     setIsSaving(true);
     try {
-      await db.saveGlobalSEODefaults(globalDefaults);
+      await saveGlobalSEODefaultsToDb(db, globalDefaults);
       setSaveSuccessMsg('Global SEO defaults and social branding saved successfully.');
       setTimeout(() => setSaveSuccessMsg(null), 3000);
     } catch (err) {

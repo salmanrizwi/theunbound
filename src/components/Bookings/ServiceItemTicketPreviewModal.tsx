@@ -304,6 +304,8 @@ export const ServiceItemTicketPreviewModal: React.FC<ServiceItemTicketPreviewMod
               <img
                 src={objectUrl}
                 alt={ticket.title}
+                loading="lazy"
+                decoding="async"
                 style={{
                   width: imageZoom === 100 ? 'auto' : `${imageZoom}%`,
                   maxWidth: imageZoom === 100 ? '100%' : 'none',

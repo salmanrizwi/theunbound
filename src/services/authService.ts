@@ -25,7 +25,21 @@ import { User, UserRole, UserCategory, UserApprovalStatus } from '../types';
 import { getDefaultPermissionsForRole } from './permissionEngine';
 import { inactivityTracker } from './inactivityTracker';
 import { authDiagnostic } from './authDiagnostic';
-import { b2bPresenceClientService } from './b2bPresenceClientService';
+
+let loadedPresenceService: {
+  syncAuthenticatedUser: (profile: User | null, fbUser: FirebaseUser | null) => void;
+  disconnectAndStop: () => Promise<void>;
+} | null = null;
+
+function getB2BPresenceServiceLazy() {
+  if (loadedPresenceService) return Promise.resolve(loadedPresenceService);
+  return import('./b2bPresenceClientService')
+    .then((m) => {
+      loadedPresenceService = m.b2bPresenceClientService;
+      return loadedPresenceService;
+    })
+    .catch(() => null);
+}
 
 /**
  * Executes a promise with an application-level safety timeout to prevent indefinite hangs.
@@ -484,9 +498,15 @@ class AuthService {
   private notifyListeners(): void {
     // Synchronize real-time B2B Agent presence session with current authoritative auth state
     if (this.authState === 'AUTHENTICATED_READY' && this.currentUserProfile && this.currentFirebaseUser) {
-      b2bPresenceClientService.syncAuthenticatedUser(this.currentUserProfile, this.currentFirebaseUser);
-    } else if (this.authState === 'UNAUTHENTICATED') {
-      b2bPresenceClientService.syncAuthenticatedUser(null, null);
+      const profileSnap = this.currentUserProfile;
+      const fbUserSnap = this.currentFirebaseUser;
+      void getB2BPresenceServiceLazy().then((svc) => {
+        if (svc && this.authState === 'AUTHENTICATED_READY' && this.currentUserProfile?.id === profileSnap.id) {
+          svc.syncAuthenticatedUser(profileSnap, fbUserSnap);
+        }
+      });
+    } else if (this.authState === 'UNAUTHENTICATED' && loadedPresenceService) {
+      loadedPresenceService.syncAuthenticatedUser(null, null);
     }
     this.authListeners.forEach(cb => {
       try {
@@ -1311,7 +1331,9 @@ class AuthService {
     inactivityTracker.clear();
 
     // Immediately mark B2B presence session OFFLINE before Firebase signOut invalidates the token
-    await b2bPresenceClientService.disconnectAndStop();
+    if (loadedPresenceService) {
+      await loadedPresenceService.disconnectAndStop();
+    }
 
     try {
       await signOut(auth);

@@ -18,6 +18,7 @@ import { canUserViewInternalCostBreakdown } from './permissionEngine';
 import { MasterDataService } from './masterDataService';
 import { fetchWithTimeout } from '../utils/networkTimeout';
 import { cleanForFirestore } from './db';
+import { secureDeleteRecordInDb, secureArchiveRecordInDb } from './dbRecordLifecycleOps';
 import { resolveAuthoritativeCategory, syncConfigurationIdentityFields } from './configuratorCore';
 import type {
   Product,
@@ -781,7 +782,7 @@ export async function executeDeleteRecordAsync(
   recordId: string,
   user: User | null
 ): Promise<SecureDeleteResult> {
-  const res: SecureDeleteResult = dbHost.secureDeleteRecord(entityType, recordId, user);
+  const res: SecureDeleteResult = secureDeleteRecordInDb(dbHost, entityType, recordId, user);
   if (!res.success) {
     return res;
   }
@@ -830,7 +831,7 @@ export async function executeSecureDeleteRecordAsync(
   user: User | null,
   options?: { forceHardDelete?: boolean }
 ): Promise<SecureDeleteResult> {
-  const res: SecureDeleteResult = dbHost.secureDeleteRecord(entityType, recordId, user, options);
+  const res: SecureDeleteResult = secureDeleteRecordInDb(dbHost, entityType, recordId, user, options);
   if (!res.success) return res;
 
   let col = '';
@@ -872,9 +873,14 @@ export async function executeSecureDeleteRecordAsync(
     try {
       const actor = user || dbHost.getCurrentUser();
       const targetUser = dbHost.getUserById(recordId);
-      await fetchWithTimeout(`/api/admin/users/${recordId}/delete`, {
+      const idToken = auth.currentUser ? await auth.currentUser.getIdToken().catch(() => null) : null;
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      if (idToken) {
+        headers.Authorization = `Bearer ${idToken}`;
+      }
+      await fetchWithTimeout(`/api/admin/users/${encodeURIComponent(recordId)}/delete`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers,
         body: JSON.stringify({
           actorUid: actor?.id,
           actorEmail: actor?.email,
@@ -900,7 +906,7 @@ export async function executeSecureArchiveRecordAsync(
   recordId: string,
   user: User | null
 ): Promise<SecureDeleteResult> {
-  const res: SecureDeleteResult = dbHost.secureArchiveRecord(entityType, recordId, user);
+  const res: SecureDeleteResult = secureArchiveRecordInDb(dbHost, entityType, recordId, user);
   if (!res.success) return res;
 
   let col = '';

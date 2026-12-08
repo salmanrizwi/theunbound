@@ -826,3 +826,233 @@ Allow: /refund
 
 Sitemap: ${globalDefaults.canonicalDomain.replace(/\/+$/, '')}/sitemap.xml`;
 }
+
+// =========================================================================
+// LAZY ADMIN SEO PERSISTENCE & AUDIT HELPERS (decoupled from initial db.ts)
+// =========================================================================
+
+export function getGlobalSEODefaultsFromDb(dbHost: any): GlobalSEODefaults {
+  return dbHost.getItem('seo_settings', DEFAULT_GLOBAL_SEO_DEFAULTS) as GlobalSEODefaults;
+}
+
+export function saveGlobalSEODefaultsToDb(
+  dbHost: any,
+  defaults: GlobalSEODefaults,
+  actorName: string = 'Admin'
+): void {
+  dbHost.setItem('seo_settings', defaults);
+  if (typeof dbHost.syncFirestoreDoc === 'function') {
+    dbHost.syncFirestoreDoc('seo_settings', 'global_defaults', defaults);
+  }
+  dbHost.logAudit(
+    { id: 'usr-admin', name: actorName, role: 'ADMIN' },
+    'SEO_SETTINGS_UPDATED',
+    'GlobalSEODefaults',
+    'global_defaults',
+    `Updated Global SEO defaults and URL templates.`
+  );
+}
+
+export function updateEntitySEOInDb(
+  dbHost: any,
+  entityType: SEOEntityType,
+  entityId: string,
+  seo: EntitySEO,
+  actorName: string = 'Admin'
+): void {
+  const cleanSlug = sanitizeSlug(seo.slug || '');
+  const cleanSEO: EntitySEO = {
+    ...seo,
+    slug: cleanSlug,
+    lastUpdated: new Date().toISOString(),
+    updatedBy: actorName
+  };
+
+  let oldSlug = '';
+  let urlPrefix = '';
+
+  switch (entityType) {
+    case 'DESTINATION': {
+      const list = dbHost.getDestinations();
+      const item = list.find((d: any) => d.id === entityId);
+      if (item) {
+        oldSlug = item.slug;
+        urlPrefix = '/destinations';
+        dbHost.saveDestination({ ...item, slug: cleanSlug || item.slug, seo: cleanSEO }, null);
+      }
+      break;
+    }
+    case 'REGION': {
+      const list = dbHost.getMasterRegions();
+      const item = list.find((r: any) => r.id === entityId);
+      if (item) {
+        oldSlug = item.slug;
+        urlPrefix = '/destinations';
+        dbHost.saveMasterRegion({ ...item, slug: cleanSlug || item.slug, seo: cleanSEO }, null);
+      }
+      break;
+    }
+    case 'CITY_HUB': {
+      const list = dbHost.getCityHubs();
+      const item = list.find((c: any) => c.id === entityId);
+      if (item) {
+        oldSlug = item.slug || sanitizeSlug(item.name);
+        urlPrefix = `/destinations/${item.destinationName?.toLowerCase() || 'japan'}`;
+        dbHost.saveCityHub({ ...item, slug: cleanSlug || oldSlug, seo: cleanSEO }, null);
+      }
+      break;
+    }
+    case 'PRODUCT': {
+      const list = dbHost.getProducts();
+      const item = list.find((p: any) => p.id === entityId);
+      if (item) {
+        oldSlug = item.slug || sanitizeSlug(item.name);
+        urlPrefix = '/products';
+        dbHost.saveProduct({ ...item, slug: cleanSlug || oldSlug, seo: cleanSEO }, null);
+      }
+      break;
+    }
+    case 'HOTEL': {
+      const list = dbHost.getHotels();
+      const item = list.find((h: any) => h.id === entityId);
+      if (item) {
+        oldSlug = item.slug || sanitizeSlug(item.name);
+        urlPrefix = '/hotels';
+        dbHost.saveHotel({ ...item, slug: cleanSlug || oldSlug, seo: cleanSEO }, null);
+      }
+      break;
+    }
+    case 'PACKAGE': {
+      const list = dbHost.getB2BPackages();
+      const item = list.find((p: any) => p.id === entityId);
+      if (item) {
+        oldSlug = item.slug || sanitizeSlug(item.title);
+        urlPrefix = '/packages';
+        dbHost.savePackage({ ...item, slug: cleanSlug || oldSlug, seo: cleanSEO }, null);
+      }
+      break;
+    }
+    case 'BLOG': {
+      const list = dbHost.getBlogs();
+      const item = list.find((b: any) => b.id === entityId);
+      if (item) {
+        oldSlug = item.slug;
+        urlPrefix = '/blogs';
+        dbHost.saveBlog({ ...item, slug: cleanSlug || item.slug, seo: cleanSEO }, null);
+      }
+      break;
+    }
+    case 'VISA': {
+      const list = dbHost.getVisas();
+      const item = list.find((v: any) => v.id === entityId);
+      if (item) {
+        oldSlug = item.slug || sanitizeSlug(item.country);
+        urlPrefix = '/visas';
+        dbHost.saveVisa({ ...item, slug: cleanSlug || oldSlug, seo: cleanSEO });
+      }
+      break;
+    }
+    case 'CUSTOM_PAGE': {
+      const list = dbHost.getCustomPages();
+      const item = list.find((cp: any) => cp.id === entityId);
+      if (item) {
+        oldSlug = item.slug;
+        urlPrefix = '/pages';
+        dbHost.saveCustomPage({ ...item, slug: cleanSlug || item.slug, seo: cleanSEO });
+      }
+      break;
+    }
+    default:
+      break;
+  }
+
+  dbHost.logAudit(
+    { id: 'usr-admin', name: actorName, role: 'ADMIN' },
+    'SEO_METADATA_UPDATED',
+    entityType,
+    entityId,
+    `Updated SEO metadata for ${entityType} ID: ${entityId}`
+  );
+
+  if (oldSlug && cleanSlug && oldSlug !== cleanSlug && urlPrefix) {
+    const sourceUrl = `${urlPrefix}/${oldSlug}`.toLowerCase();
+    const destinationUrl = `${urlPrefix}/${cleanSlug}`.toLowerCase();
+    const existingRedirects = dbHost.getSEORedirects();
+    const alreadyExists = existingRedirects.some(
+      (r: SEORedirect) => r.sourceUrl === sourceUrl && r.destinationUrl === destinationUrl
+    );
+    if (!alreadyExists) {
+      dbHost.saveSEORedirect(
+        {
+          id: `redir-${Date.now()}`,
+          sourceUrl,
+          destinationUrl,
+          statusCode: 301,
+          createdAt: new Date().toISOString(),
+          createdBy: actorName,
+          hits: 0,
+          active: true,
+          entityType,
+          entityId,
+          notes: `Auto-generated 301 redirect upon slug update from "${oldSlug}" to "${cleanSlug}"`
+        },
+        actorName
+      );
+    }
+  }
+}
+
+export function getAllSEOAuditItemsFromDb(dbHost: any): SEOAuditItem[] {
+  const globalDefaults = getGlobalSEODefaultsFromDb(dbHost);
+  const items: SEOAuditItem[] = [];
+
+  const homeEntity = {
+    id: 'page-home',
+    name: 'TheUnbound Official Homepage',
+    slug: '',
+    description: globalDefaults.defaultMetaDescription
+  };
+  items.push(auditEntitySEO('HOMEPAGE', homeEntity, (homeEntity as any).seo, globalDefaults));
+
+  for (const d of dbHost.getDestinations()) {
+    items.push(auditEntitySEO('DESTINATION', d, d.seo, globalDefaults));
+  }
+  for (const r of dbHost.getMasterRegions()) {
+    items.push(auditEntitySEO('REGION', r, r.seo, globalDefaults));
+  }
+  for (const c of dbHost.getCityHubs()) {
+    items.push(auditEntitySEO('CITY_HUB', c, c.seo, globalDefaults));
+  }
+  for (const p of dbHost.getProducts()) {
+    items.push(auditEntitySEO('PRODUCT', p, p.seo, globalDefaults));
+  }
+  for (const h of dbHost.getHotels()) {
+    items.push(auditEntitySEO('HOTEL', h, h.seo, globalDefaults));
+  }
+  for (const pkg of dbHost.getB2BPackages()) {
+    items.push(auditEntitySEO('PACKAGE', pkg, pkg.seo as EntitySEO, globalDefaults));
+  }
+  for (const b of dbHost.getBlogs()) {
+    items.push(auditEntitySEO('BLOG', b, b.seo, globalDefaults));
+  }
+  for (const v of dbHost.getVisas()) {
+    items.push(auditEntitySEO('VISA', v, v.seo, globalDefaults));
+  }
+  for (const cp of dbHost.getCustomPages()) {
+    items.push(auditEntitySEO('CUSTOM_PAGE', cp, cp.seo, globalDefaults));
+  }
+
+  const legalPages = [
+    { id: 'legal-about', name: 'About TheUnbound DMC', slug: 'about', description: 'About TheUnbound Destination Management Company and leadership.' },
+    { id: 'legal-contact', name: 'Contact Operations & Reservations', slug: 'contact', description: 'Contact TheUnbound global operations and concierge teams.' },
+    { id: 'legal-terms', name: 'Terms & Conditions of Ground Service', slug: 'terms', description: 'Legal booking terms and ground operator agreements.' },
+    { id: 'legal-privacy', name: 'Privacy & Data Protection Policy', slug: 'privacy', description: 'How TheUnbound collects and safeguards traveler data.' },
+    { id: 'legal-refund', name: 'Cancellation & Refund Policy', slug: 'refund', description: 'Cancellation timelines and refund procedures.' }
+  ];
+  for (const lp of legalPages) {
+    items.push(auditEntitySEO('LEGAL', lp, (lp as any).seo, globalDefaults));
+  }
+
+  return items;
+}
+

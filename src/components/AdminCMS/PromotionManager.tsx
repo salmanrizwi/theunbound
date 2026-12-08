@@ -199,7 +199,7 @@ export const PromotionManager: React.FC<PromotionManagerProps> = ({ destinations
   }, []);
 
   useEffect(() => {
-    const unsub = db.subscribe(() => {
+    const unsub = db.subscribeToCollections(['promotions', 'companies', 'users'], () => {
       refreshPromos();
     });
     return () => unsub();

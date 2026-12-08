@@ -93,8 +93,19 @@ export default defineConfig({
             }
             return undefined;
           }
-          // Let Rollup place internal application services in topological order to prevent
-          // cross-chunk circular ES module TDZ initialization errors (e.g., pricing-engines <-> booking-ops-engines).
+          // Verified 100% acyclic pure leaf domain engines (zero imports back to db.ts or pricingEngine.ts)
+          // split into a dedicated long-term cacheable chunk to keep initial entry index.js under budget.
+          if (
+            id.includes('/src/services/bookingOperationsSyncService.ts') ||
+            id.includes('/src/services/bookingManualDiscountEngine.ts') ||
+            id.includes('/src/services/bookingStatusEngine.ts') ||
+            id.includes('/src/services/crmOperationsEngine.ts') ||
+            id.includes('/src/services/supplierAllocationEngine.ts') ||
+            id.includes('/src/services/productCategorySyncService.ts')
+          ) {
+            return 'domain-ops-engines';
+          }
+          // Keep remaining internal application services in topological order to prevent cross-chunk circular TDZ.
           return undefined;
         }
       }

@@ -51,6 +51,7 @@ export interface DemoSeedBundle {
   INITIAL_VEHICLES: VehicleMaster[];
   INITIAL_YACHTS: YachtMaster[];
   INITIAL_FERRIES: FerryMaster[];
+  INITIAL_SUPPLIERS: any[];
 }
 
 let cachedSeeds: DemoSeedBundle | null = null;
@@ -88,7 +89,8 @@ export async function loadDemoSeedsAsync(): Promise<DemoSeedBundle> {
       { INITIAL_RAIL_SEASON_CALENDAR },
       { INITIAL_VEHICLES },
       { INITIAL_YACHTS },
-      { INITIAL_FERRIES }
+      { INITIAL_FERRIES },
+      { buildInitialDemoSuppliers }
     ] = await Promise.all([
       import('./initialProducts'),
       import('./destinations'),
@@ -112,7 +114,8 @@ export async function loadDemoSeedsAsync(): Promise<DemoSeedBundle> {
       import('./initialRailSeasons'),
       import('./initialVehicles'),
       import('./initialYachts'),
-      import('./initialFerries')
+      import('./initialFerries'),
+      import('./initialSuppliers')
     ]);
 
     cachedSeeds = {
@@ -141,10 +144,12 @@ export async function loadDemoSeedsAsync(): Promise<DemoSeedBundle> {
       INITIAL_RAIL_SEASON_CALENDAR,
       INITIAL_VEHICLES,
       INITIAL_YACHTS,
-      INITIAL_FERRIES
+      INITIAL_FERRIES,
+      INITIAL_SUPPLIERS: buildInitialDemoSuppliers()
     };
     return cachedSeeds;
   })();
 
   return loadingPromise;
 }
+

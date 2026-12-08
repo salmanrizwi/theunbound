@@ -47,11 +47,14 @@ export const CityHubsManager: React.FC<CityHubsManagerProps> = ({ destinations: 
   const [deleteTarget, setDeleteTarget] = useState<{ id: string; name: string } | null>(null);
 
   useEffect(() => {
-    return db.subscribe(() => {
-      setCityHubs(db.getCityHubs());
-      setRegions(db.getRegions());
-      setDestinations(db.getDestinations());
-    });
+    return db.subscribeToCollections(
+      ['city_hubs', 'regions', 'destinations', 'inventory_tombstones'],
+      () => {
+        setCityHubs(db.getCityHubs());
+        setRegions(db.getRegions());
+        setDestinations(db.getDestinations());
+      }
+    );
   }, []);
 
   const availableRegionsForFilter = selectedDestinationFilter === 'all'

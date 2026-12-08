@@ -175,10 +175,24 @@ export const JapanRailJourneyConfigurator: React.FC<JapanRailJourneyConfigurator
   // Auto-refresh stations, routes, and pricing when Admin CMS / Firestore rail inventory updates
   useEffect(() => {
     const db = AppDatabase.getInstance();
-    const unsub = db.subscribe(() => {
-      setInventoryVersion(v => v + 1);
-      setJourney(prev => japanRailJourneyService.validateAndRecalculate(prev, user?.role));
-    });
+    const unsub = db.subscribeToCollections(
+      [
+        'rail_stations',
+        'rail_services',
+        'rail_routes',
+        'rail_fares',
+        'rail_rates',
+        'rail_markup_rules',
+        'rail_season_calendars',
+        'japan_rail_commercial_products',
+        'products',
+        'companies'
+      ],
+      () => {
+        setInventoryVersion(v => v + 1);
+        setJourney(prev => japanRailJourneyService.validateAndRecalculate(prev, user?.role));
+      }
+    );
     return unsub;
   }, [user?.role]);
 

@@ -63,7 +63,20 @@ export const ProductDetailModal: React.FC<ProductDetailModalProps> = ({
 
   useEffect(() => {
     const db = AppDatabase.getInstance();
-    return db.subscribe(() => setDbRevision(prev => prev + 1));
+    return db.subscribeToCollections(
+      [
+        'products',
+        'destinations',
+        'city_hubs',
+        'surcharge_masters',
+        'surcharge_product_mappings',
+        'product_pricing_rates',
+        'product_capacities',
+        'product_margin_configs',
+        'companies'
+      ],
+      () => setDbRevision(prev => prev + 1)
+    );
   }, []);
 
   const product = useMemo<Product>(() => {

@@ -6,6 +6,10 @@ import { AppDatabase } from '../services/db';
 import { currencyEngine } from '../services/currencyEngine';
 import { masterDataCache } from '../services/masterDataCache';
 import { canUserViewInternalCostBreakdown } from '../services/permissionEngine';
+import {
+  hotelStayPriceCache as sharedHotelStayPriceCache,
+  clearHotelStayPriceCache as clearSharedHotelStayPriceCache
+} from '../services/pricingCacheInvalidator';
 
 export function collectHotelSurcharges(
   hotel?: Hotel,
@@ -111,11 +115,11 @@ export interface HotelStayCalculationResult {
   activeMarginMode?: ActiveMarginMode;
 }
 
-const hotelStayPriceCache = new Map<string, HotelStayCalculationResult>();
+const hotelStayPriceCache = sharedHotelStayPriceCache as Map<string, HotelStayCalculationResult>;
 const MAX_HOTEL_CACHE_SIZE = 1000;
 
 export function clearHotelStayPriceCache(): void {
-  hotelStayPriceCache.clear();
+  clearSharedHotelStayPriceCache();
 }
 
 /**

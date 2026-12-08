@@ -26,7 +26,9 @@ import {
   Mail,
   Loader2,
   RefreshCw,
-  ShieldAlert
+  ShieldAlert,
+  Copy,
+  ExternalLink
 } from 'lucide-react';
 import { User } from '../../types';
 import {
@@ -64,6 +66,8 @@ import {
 import {
   deleteTeamPhotoAssetsIfUnreferenced,
   isTeamPhotoReferencedByOthers,
+  TEAM_PHOTO_STORAGE_RULES_CONSOLE_URL,
+  TEAM_PHOTO_STORAGE_RULES_SNIPPET,
   uploadTeamMemberPhoto,
   validateTeamPhotoFile
 } from '../../services/teamPhotoStorageService';
@@ -117,6 +121,7 @@ const AdminMemberThumbnail: React.FC<{
           src={src}
           alt={fullName}
           loading="lazy"
+          decoding="async"
           referrerPolicy="no-referrer"
           onError={() => setImgFailed(true)}
           className="w-full h-full object-cover object-top"
@@ -233,6 +238,7 @@ export const AboutUsTeamManager: React.FC<AboutUsTeamManagerProps> = ({ currentU
   const [uploadProgress, setUploadProgress] = useState<number>(0);
   const [uploadStageLabel, setUploadStageLabel] = useState<string>('');
   const [photoUploadError, setPhotoUploadError] = useState<string | null>(null);
+  const [copiedRulesSnippet, setCopiedRulesSnippet] = useState(false);
   const [pendingRetryFile, setPendingRetryFile] = useState<File | null>(null);
   const [isDraggingPhoto, setIsDraggingPhoto] = useState(false);
   const [confirmRemovePhoto, setConfirmRemovePhoto] = useState(false);
@@ -1838,6 +1844,8 @@ export const AboutUsTeamManager: React.FC<AboutUsTeamManagerProps> = ({ currentU
                         <img
                           src={localPreviewUrl || formState.imageUrl}
                           alt="Profile preview"
+                          loading="lazy"
+                          decoding="async"
                           referrerPolicy="no-referrer"
                           className="absolute inset-0 w-full h-full object-cover object-top"
                         />
@@ -1986,6 +1994,34 @@ export const AboutUsTeamManager: React.FC<AboutUsTeamManagerProps> = ({ currentU
                           </button>
                         )}
                       </div>
+                      {photoUploadError.includes('NOT yet published on bucket') && (
+                        <div className="pt-1.5 border-t border-rose-200/80 flex flex-wrap items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (typeof navigator !== 'undefined' && navigator.clipboard) {
+                                void navigator.clipboard.writeText(TEAM_PHOTO_STORAGE_RULES_SNIPPET).then(() => {
+                                  setCopiedRulesSnippet(true);
+                                  setTimeout(() => setCopiedRulesSnippet(false), 3000);
+                                });
+                              }
+                            }}
+                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-[10px] font-bold cursor-pointer"
+                          >
+                            <Copy className="w-3 h-3" />
+                            <span>{copiedRulesSnippet ? 'Rule Block Copied!' : 'Copy Rule Block'}</span>
+                          </button>
+                          <a
+                            href={TEAM_PHOTO_STORAGE_RULES_CONSOLE_URL}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-white border border-rose-300 text-rose-800 hover:bg-rose-100 text-[10px] font-bold"
+                          >
+                            <ExternalLink className="w-3 h-3" />
+                            <span>Open Firebase Storage Rules</span>
+                          </a>
+                        </div>
+                      )}
                     </div>
                   )}
 
@@ -2246,6 +2282,8 @@ export const AboutUsTeamManager: React.FC<AboutUsTeamManagerProps> = ({ currentU
                   <img
                     src={previewMember.imageUrl || previewMember.thumbnailUrl}
                     alt={previewMember.fullName}
+                    loading="lazy"
+                    decoding="async"
                     referrerPolicy="no-referrer"
                     className="w-full h-full object-cover object-top"
                   />

@@ -179,6 +179,23 @@ export function createB2BVisibilityRouter(
   const router = Router();
   const loadSnapshot = dataProvider || fetchB2BCatalogCached;
 
+  router.use((req, res, next) => {
+    if (req.method === 'GET') {
+      res.setHeader('Cache-Control', 'private, max-age=30, stale-while-revalidate=60');
+      res.setHeader('Vary', 'Authorization, Accept-Encoding');
+      const originalStatus = res.status.bind(res);
+      res.status = ((code: number) => {
+        if (code >= 400) {
+          res.setHeader('Cache-Control', 'no-store');
+        }
+        return originalStatus(code);
+      }) as typeof res.status;
+    } else {
+      res.setHeader('Cache-Control', 'no-store');
+    }
+    next();
+  });
+
   const getContext = async (req: Request) => {
     const snapshot = await loadSnapshot(req.headers.authorization);
     const deletedIds = buildDeletedSet(snapshot.tombstones);

@@ -76,7 +76,8 @@ export async function uploadAffiliationLogo(
       const { ref, uploadBytes, getDownloadURL } = await import('firebase/storage');
       const storageRef = ref(storageInstance, storagePath);
       const snapshot = await uploadBytes(storageRef, file, {
-        contentType: file.type || 'image/png'
+        contentType: file.type || 'image/png',
+        cacheControl: 'public, max-age=31536000'
       });
       const downloadUrl = await getDownloadURL(snapshot.ref);
 
@@ -90,12 +91,12 @@ export async function uploadAffiliationLogo(
     }
   }
 
-  // Seamless fallback to high-fidelity data URL (persists in Firestore & local storage)
+  // Seamless fallback to high-fidelity data URL (do not store a phantom storagePath)
   try {
     const dataUrl = await fileToDataUrl(file);
     return {
       url: dataUrl,
-      storagePath,
+      storagePath: '',
       isFirebaseStorage: false
     };
   } catch (fallbackError: any) {
@@ -128,7 +129,8 @@ export async function uploadSectionBanner(file: File): Promise<StorageUploadResu
       const { ref, uploadBytes, getDownloadURL } = await import('firebase/storage');
       const storageRef = ref(storageInstance, storagePath);
       const snapshot = await uploadBytes(storageRef, file, {
-        contentType: file.type || 'image/jpeg'
+        contentType: file.type || 'image/jpeg',
+        cacheControl: 'public, max-age=31536000'
       });
       const downloadUrl = await getDownloadURL(snapshot.ref);
 
@@ -142,12 +144,12 @@ export async function uploadSectionBanner(file: File): Promise<StorageUploadResu
     }
   }
 
-  // Seamless fallback to high-fidelity data URL (persists in Firestore & local storage)
+  // Seamless fallback to high-fidelity data URL (do not store a phantom storagePath)
   try {
     const dataUrl = await fileToDataUrl(file);
     return {
       url: dataUrl,
-      storagePath,
+      storagePath: '',
       isFirebaseStorage: false
     };
   } catch (fallbackError: any) {

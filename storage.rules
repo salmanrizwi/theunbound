@@ -1,8 +1,19 @@
 rules_version = '2';
 
-// Firebase Storage Security Rules for TheUnbound Portal
-// Protects private passenger compliance documents and persisted Proforma Invoice PDFs.
-// Zero public unauthenticated access; enforces file type & size ceilings.
+// Complete Firebase Storage Security Rules for TheUnbound Portal
+// Covers all 11 upload paths across Booking Operations, Quotations, and Admin CMS:
+// 1.  bookings/{bookingId}/passengers/{passengerId}/documents/{docId}/{fileName}
+// 2.  bookings/{bookingId}/proforma-invoices/{invoiceId}/{fileName}
+// 3.  bookings/{bookingId}/booking-orders/{orderId}/{fileName}
+// 4.  bookings/{bookingId}/serviceItems/{serviceItemId}/tickets/{docId}/{fileName}
+// 5.  quotations/{quoteId}/assets/{fileName}
+// 6.  websiteContent/aboutUs/meetOurTeam/{teamMemberId}/{fileName}
+// 7.  gallery/photos/{fileName}
+// 8.  partners/logos/{fileName}
+// 9.  affiliations/logos/{fileName}
+// 10. affiliations/banners/{fileName}
+// 11. homepage/video-thumbnails/{fileName}
+// Default-deny for all other paths.
 
 service firebase.storage {
   match /b/{bucket}/o {
@@ -120,14 +131,63 @@ service firebase.storage {
       ];
     }
 
-    // Private Passenger Compliance Documents:
+    function isValidTeamPhotoFilename(fileName) {
+      return fileName is string
+        && fileName.size() > 0
+        && fileName.size() <= 160
+        && fileName.lower().matches('^[a-z0-9._-]+\\.(jpg|jpeg|png|webp|avif)$');
+    }
+
+    function isValidTeamPhotoMime() {
+      return request.resource.contentType in [
+        'image/jpeg',
+        'image/jpg',
+        'image/png',
+        'image/webp',
+        'image/avif'
+      ];
+    }
+
+    function isValidBrandImageFilename(fileName) {
+      return fileName is string
+        && fileName.size() > 0
+        && fileName.size() <= 200
+        && fileName.lower().matches('^[a-z0-9._-]+\\.(jpg|jpeg|png|webp|avif|gif|svg)$');
+    }
+
+    function isValidBrandImageMime() {
+      return request.resource.contentType in [
+        'image/jpeg',
+        'image/jpg',
+        'image/png',
+        'image/webp',
+        'image/avif',
+        'image/gif',
+        'image/svg+xml'
+      ];
+    }
+
+    function isAuthorizedCmsTeamPhotoManager() {
+      return isAuthenticated()
+        && !isExplicitExternalRole()
+        && !isAccountSuspendedOrRevoked()
+        && (
+          isBootstrapSuperAdminEmail()
+          || ('role' in request.auth.token && request.auth.token.role in ['SUPER_ADMIN', 'ADMIN', 'TEAM_MEMBER', 'DMC_STAFF', 'OPERATIONS', 'MANAGEMENT'])
+          || ('isInternalStaff' in request.auth.token && request.auth.token.isInternalStaff == true)
+          || (
+            'email' in request.auth.token
+            && request.auth.token.email is string
+            && request.auth.token.email.lower().matches('^[^@]+@theunbound\\.(in|com)$')
+          )
+        );
+    }
+
+    // 1. Private Passenger Compliance Documents:
     // Path: bookings/{bookingId}/passengers/{passengerId}/documents/{docId}/{fileName}
     match /bookings/{bookingId}/passengers/{passengerId}/documents/{docId}/{fileName} {
-      // Authenticated access only; fine-grained booking ownership is additionally enforced
-      // by Firestore metadata rules (`booking_passenger_documents/{docId}`) and service layer.
       allow read: if isAuthenticated();
 
-      // Upload / Replace: authenticated user, valid MIME type, max 15 MB, uploader UID matches auth token
       allow create, update: if isAuthenticated()
         && request.resource != null
         && request.resource.size > 0
@@ -139,11 +199,10 @@ service firebase.storage {
         && request.resource.metadata.documentId == docId
         && request.resource.metadata.uploadedByUid == request.auth.uid;
 
-      // Authorized deletion (service layer additionally checks shared-path references)
       allow delete: if isAuthenticated();
     }
 
-    // Persisted Proforma Invoice PDFs:
+    // 2. Persisted Proforma Invoice PDFs:
     // Path: bookings/{bookingId}/proforma-invoices/{invoiceId}/{fileName}
     match /bookings/{bookingId}/proforma-invoices/{invoiceId}/{fileName} {
       allow read: if isAuthenticated();
@@ -160,7 +219,7 @@ service firebase.storage {
       allow delete: if false; // Issued Proforma PDFs are immutable for audit compliance
     }
 
-    // Persisted Supplier Booking Order PDF & Excel (.xlsx) Artifacts:
+    // 3. Persisted Supplier Booking Order PDF & Excel (.xlsx) Artifacts:
     // Path: bookings/{bookingId}/booking-orders/{orderId}/{fileName}
     match /bookings/{bookingId}/booking-orders/{orderId}/{fileName} {
       allow read: if isAuthenticated();
@@ -180,14 +239,8 @@ service firebase.storage {
       allow delete: if false; // Versioned Supplier Booking Order artifacts are immutable
     }
 
-    // Internal Service Item Tickets & Attachments (JPG/JPEG, PDF, XLSX):
+    // 4. Internal Service Item Tickets & Attachments (JPG/JPEG, PDF, XLSX):
     // Path: bookings/{bookingId}/serviceItems/{serviceItemId}/tickets/{docId}/{fileName}
-    // Note: Firebase Storage Rules v2 cannot execute firestore.get() against a named Firestore
-    // database (`ai-studio-theunbounddmctra-384adde8-26cf-49a7-8158-336473069762`).
-    // Therefore, Storage Rules enforce least-privilege Firebase Auth claims + verified internal
-    // staff checks while the Express pre-flight API and Firestore Security Rules authoritatively
-    // enforce named-DB `users/{uid}` RBAC and booking-assignment scope.
-    // B2B Agents, Buyers, and unauthenticated callers are strictly denied.
     match /bookings/{bookingId}/serviceItems/{serviceItemId}/tickets/{docId}/{fileName} {
       allow read: if isAuthorizedInternalTicketStaff(bookingId)
         && isValidPathId(bookingId)
@@ -199,8 +252,6 @@ service firebase.storage {
         && resource.metadata.serviceItemId == serviceItemId
         && resource.metadata.documentId == docId;
 
-      // Create-only immutable versioned uploads (replacements always write a new docId).
-      // Does NOT require Firestore metadata to exist before upload completes.
       allow create: if isAuthorizedInternalTicketStaff(bookingId)
         && isValidPathId(bookingId)
         && isValidPathId(serviceItemId)
@@ -216,11 +267,8 @@ service firebase.storage {
         && request.resource.metadata.documentId == docId
         && request.resource.metadata.uploadedByUid == request.auth.uid;
 
-      // Disallow in-place overwrite so previous ticket versions remain immutable
-      allow update: if false;
+      allow update: if false; // Disallow in-place overwrite so previous ticket versions remain immutable
 
-      // Delete restricted to authorised Admins or the original internal uploader cleaning up
-      // an unlinked pending-metadata upload, always bound to matching booking/serviceItem/doc metadata.
       allow delete: if isValidPathId(bookingId)
         && isValidPathId(serviceItemId)
         && isValidPathId(docId)
@@ -238,43 +286,29 @@ service firebase.storage {
         );
     }
 
-    function isValidTeamPhotoFilename(fileName) {
-      return fileName is string
-        && fileName.size > 0
-        && fileName.size <= 160
-        && fileName.lower().matches('^[^/\\\\]+\\.(jpg|jpeg|png|webp|avif)$');
-    }
+    // 5. Quotation Offloaded Assets (agent branding logos, itinerary images, PDFs):
+    // Path: quotations/{quoteId}/assets/{fileName}
+    match /quotations/{quoteId}/assets/{fileName} {
+      allow read: if isAuthenticated()
+        && isValidPathId(quoteId);
 
-    function isValidTeamPhotoMime() {
-      return request.resource.contentType in [
-        'image/jpeg',
-        'image/png',
-        'image/webp',
-        'image/avif'
-      ];
-    }
-
-    function isAuthorizedCmsTeamPhotoManager() {
-      return isAuthenticated()
-        && !isExplicitExternalRole()
+      allow create, update: if isAuthenticated()
         && !isAccountSuspendedOrRevoked()
-        && (
-          isBootstrapSuperAdminEmail()
-          || ('role' in request.auth.token && request.auth.token.role in ['SUPER_ADMIN', 'ADMIN', 'TEAM_MEMBER', 'DMC_STAFF', 'OPERATIONS', 'MANAGEMENT'])
-          || ('isInternalStaff' in request.auth.token && request.auth.token.isInternalStaff == true)
-          || (
-            'email' in request.auth.token
-            && request.auth.token.email is string
-            && request.auth.token.email_verified == true
-            && request.auth.token.email.lower().matches('^[^@]+@theunbound\\.(in|com)$')
-          )
-        );
+        && isValidPathId(quoteId)
+        && fileName is string
+        && fileName.size() > 0
+        && fileName.size() <= 160
+        && request.resource != null
+        && request.resource.size > 0
+        && request.resource.size <= 10 * 1024 * 1024
+        && (isValidBrandImageMime() || request.resource.contentType == 'application/pdf');
+
+      allow delete: if isAuthorizedCmsTeamPhotoManager()
+        && isValidPathId(quoteId);
     }
 
-    // About Us -> Meet Our Team Member Profile Photographs:
+    // 6. About Us -> Meet Our Team Member Profile Photographs:
     // Path: websiteContent/aboutUs/meetOurTeam/{teamMemberId}/{fileName}
-    // Publicly readable for the live About Us gallery (strictly scoped to valid portrait filenames);
-    // uploads, replacements, and deletions strictly restricted to authorised Admin / CMS staff.
     match /websiteContent/aboutUs/meetOurTeam/{teamMemberId}/{fileName} {
       allow read: if isValidPathId(teamMemberId)
         && isValidTeamPhotoFilename(fileName);
@@ -287,11 +321,93 @@ service firebase.storage {
         && request.resource.size <= 10 * 1024 * 1024
         && isValidTeamPhotoMime()
         && request.resource.metadata != null
+        && 'teamMemberId' in request.resource.metadata
         && request.resource.metadata.teamMemberId == teamMemberId
+        && 'uploadedByUid' in request.resource.metadata
         && request.resource.metadata.uploadedByUid == request.auth.uid;
 
       allow delete: if isAuthorizedCmsTeamPhotoManager()
         && isValidPathId(teamMemberId)
+        && isValidTeamPhotoFilename(fileName);
+    }
+
+    // 7. Customer Photo Gallery:
+    // Path: gallery/photos/{fileName}
+    match /gallery/photos/{fileName} {
+      allow read: if isValidTeamPhotoFilename(fileName);
+
+      allow create, update: if isAuthorizedCmsTeamPhotoManager()
+        && isValidTeamPhotoFilename(fileName)
+        && request.resource != null
+        && request.resource.size > 0
+        && request.resource.size <= 10 * 1024 * 1024
+        && isValidTeamPhotoMime();
+
+      allow delete: if isAuthorizedCmsTeamPhotoManager()
+        && isValidTeamPhotoFilename(fileName);
+    }
+
+    // 8. Associated Partners Logos:
+    // Path: partners/logos/{fileName}
+    match /partners/logos/{fileName} {
+      allow read: if isValidBrandImageFilename(fileName);
+
+      allow create, update: if isAuthorizedCmsTeamPhotoManager()
+        && isValidBrandImageFilename(fileName)
+        && request.resource != null
+        && request.resource.size > 0
+        && request.resource.size <= 10 * 1024 * 1024
+        && isValidBrandImageMime();
+
+      allow delete: if isAuthorizedCmsTeamPhotoManager()
+        && isValidBrandImageFilename(fileName);
+    }
+
+    // 9. Affiliations & Regulatory Association Logos:
+    // Path: affiliations/logos/{fileName}
+    match /affiliations/logos/{fileName} {
+      allow read: if isValidBrandImageFilename(fileName);
+
+      allow create, update: if isAuthorizedCmsTeamPhotoManager()
+        && isValidBrandImageFilename(fileName)
+        && request.resource != null
+        && request.resource.size > 0
+        && request.resource.size <= 10 * 1024 * 1024
+        && isValidBrandImageMime();
+
+      allow delete: if isAuthorizedCmsTeamPhotoManager()
+        && isValidBrandImageFilename(fileName);
+    }
+
+    // 10. Affiliations Section Banners:
+    // Path: affiliations/banners/{fileName}
+    match /affiliations/banners/{fileName} {
+      allow read: if isValidBrandImageFilename(fileName);
+
+      allow create, update: if isAuthorizedCmsTeamPhotoManager()
+        && isValidBrandImageFilename(fileName)
+        && request.resource != null
+        && request.resource.size > 0
+        && request.resource.size <= 10 * 1024 * 1024
+        && isValidBrandImageMime();
+
+      allow delete: if isAuthorizedCmsTeamPhotoManager()
+        && isValidBrandImageFilename(fileName);
+    }
+
+    // 11. Homepage Video Section Custom Thumbnails (strict raster images, max 5 MB):
+    // Path: homepage/video-thumbnails/{fileName}
+    match /homepage/video-thumbnails/{fileName} {
+      allow read: if isValidTeamPhotoFilename(fileName);
+
+      allow create, update: if isAuthorizedCmsTeamPhotoManager()
+        && isValidTeamPhotoFilename(fileName)
+        && request.resource != null
+        && request.resource.size > 0
+        && request.resource.size <= 5 * 1024 * 1024
+        && isValidTeamPhotoMime();
+
+      allow delete: if isAuthorizedCmsTeamPhotoManager()
         && isValidTeamPhotoFilename(fileName);
     }
 

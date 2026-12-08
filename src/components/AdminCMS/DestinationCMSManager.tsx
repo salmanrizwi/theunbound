@@ -104,9 +104,12 @@ export const DestinationCMSManager: React.FC<DestinationCMSManagerProps> = ({
   useEffect(() => {
     refresh();
     destinationTermsService.getAllConfigsForAdminAsync().then(setTermsConfigs);
-    const unsub = db.subscribe(() => {
-      refresh();
-    });
+    const unsub = db.subscribeToCollections(
+      ['destinations', 'regions', 'master_regions', 'city_hubs', 'inventory_tombstones'],
+      () => {
+        refresh();
+      }
+    );
     const unsubTerms = destinationTermsService.subscribe(() => {
       setTermsConfigs(destinationTermsService.getAllCachedConfigs());
     });

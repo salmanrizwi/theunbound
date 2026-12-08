@@ -585,6 +585,8 @@ export const PaymentProofsManager: React.FC<PaymentProofsManagerProps> = ({
               <img 
                 src={activeProofPreview.url} 
                 alt="Payment Proof Advice" 
+                loading="lazy"
+                decoding="async"
                 className="max-h-[60vh] max-w-full object-contain rounded-2xl shadow-md"
                 referrerPolicy="no-referrer"
               />

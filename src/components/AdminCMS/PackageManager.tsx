@@ -118,9 +118,12 @@ export const PackageManager: React.FC<PackageManagerProps> = ({
 
   useEffect(() => {
     refreshPackages();
-    const unsub = db.subscribe(() => {
-      refreshPackages();
-    });
+    const unsub = db.subscribeToCollections(
+      ['b2b_packages', 'products', 'hotels', 'city_hubs', 'inventory_tombstones'],
+      () => {
+        refreshPackages();
+      }
+    );
     return () => unsub();
   }, [db, propProducts]);
 

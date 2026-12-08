@@ -49,7 +49,7 @@ export const ReviewManager: React.FC = () => {
   const [authState, setAuthState] = useState<GoogleAuthState>(() => googleAuth.getAuthState());
 
   useEffect(() => {
-    const unsub = db.subscribe(() => {
+    const unsub = db.subscribeToCollections(['reviews'], () => {
       setReviews(db.getReviews());
     });
     return () => unsub();

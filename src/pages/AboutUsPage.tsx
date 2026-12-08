@@ -225,18 +225,7 @@ export const AboutUsPage: React.FC<AboutUsPageProps> = ({
       </div>
 
       {/* 2. Main Body Content Container */}
-      <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 space-y-16">
-        {/* Breadcrumb / Back button */}
-        {onBackToExplore && (
-          <button
-            onClick={onBackToExplore}
-            className="inline-flex items-center space-x-2 text-slate-600 hover:text-slate-900 text-xs font-bold transition-colors cursor-pointer"
-          >
-            <Compass className="w-4 h-4 text-[#00C6A6]" />
-            <span>← Back to Destination Explorer</span>
-          </button>
-        )}
-
+      <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 space-y-14 sm:space-y-16">
       {/* Section: Founder & CEO Leadership */}
       <section className="bg-white rounded-3xl border border-slate-200 p-8 sm:p-12 shadow-sm space-y-10">
         <div className="max-w-3xl space-y-2">

@@ -15,6 +15,7 @@ import { backgroundJobService } from '../../services/backgroundJobService';
 import { auth } from '../../services/firebase';
 import { useDisplayCurrency } from '../../context/DisplayCurrencyContext';
 import { resolveAuthoritativeBookingFinancials } from '../../services/bookingManualDiscountEngine';
+import { getUserCompleteJourneyFromDb, getAllSystemJourneyEventsFromDb } from '../../services/systemJourneyService';
 import { 
   Activity, 
   Users, 
@@ -413,7 +414,7 @@ export const SystemAnalysis: React.FC<SystemAnalysisProps> = ({
 
   const selectedUserJourneyEvents = useMemo(() => {
     if (!selectedUserId) return [];
-    return db.getUserCompleteJourney(selectedUserId);
+    return getUserCompleteJourneyFromDb(db, selectedUserId);
   }, [db, selectedUserId, dbTick]);
 
   const filteredUserJourneyEvents = useMemo(() => {
@@ -423,7 +424,7 @@ export const SystemAnalysis: React.FC<SystemAnalysisProps> = ({
 
   // System-wide live event feed
   const systemWideEvents = useMemo(() => {
-    return db.getAllSystemJourneyEvents(120);
+    return getAllSystemJourneyEventsFromDb(db, 120);
   }, [db, dbTick]);
 
   const filteredSystemWideEvents = useMemo(() => {

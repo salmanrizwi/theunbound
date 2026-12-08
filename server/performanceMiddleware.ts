@@ -531,7 +531,9 @@ export function invalidateAdminRoleCache(uid?: string): void {
   }
 }
 
-export async function verifyAdminBearerToken(req: Request): Promise<{ ok: true } | { ok: false; status: number; error: string }> {
+export async function verifyAdminBearerToken(
+  req: Request
+): Promise<{ ok: true; uid: string; email: string } | { ok: false; status: number; error: string }> {
   const bearer = extractBearerToken(req);
   if (!bearer.ok) {
     return bearer;
@@ -546,7 +548,7 @@ export async function verifyAdminBearerToken(req: Request): Promise<{ ok: true }
 
   try {
     if (AUTHORIZED_ADMIN_EMAILS.has(email)) {
-      return { ok: true };
+      return { ok: true, uid, email };
     }
 
     const now = Date.now();
@@ -554,7 +556,7 @@ export async function verifyAdminBearerToken(req: Request): Promise<{ ok: true }
     if (cached && cached.expiresAt > now) {
       serverPerformanceTelemetry.recordCacheHit('adminRoleLookup');
       if (cached.allowed) {
-        return { ok: true };
+        return { ok: true, uid, email };
       }
       return { ok: false, status: 403, error: 'Administrator access required.' };
     }
@@ -576,7 +578,7 @@ export async function verifyAdminBearerToken(req: Request): Promise<{ ok: true }
       }
       if (allowed) {
         verifiedAdminRoleCache.set(uid, { allowed: true, expiresAt: now + ADMIN_ROLE_CACHE_TTL_MS });
-        return { ok: true };
+        return { ok: true, uid, email };
       }
     }
     return { ok: false, status: 403, error: 'Administrator access required.' };

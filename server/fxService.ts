@@ -433,6 +433,13 @@ export function createFXRouter(): Router {
       const clientToken = authHeader?.startsWith('Bearer ') ? authHeader.substring(7) : null;
 
       const data = await fetchAuthoritativeRates(force, sheetId, clientToken);
+      res.setHeader('Vary', 'Accept-Encoding');
+      res.setHeader(
+        'Cache-Control',
+        force || data.isStale
+          ? 'no-store'
+          : 'public, max-age=300, stale-while-revalidate=600'
+      );
       return res.json({
         success: true,
         ...data,
@@ -441,6 +448,7 @@ export function createFXRouter(): Router {
       });
     } catch (err: any) {
       console.error('[FX Engine] /rates error:', err);
+      res.setHeader('Cache-Control', 'no-store');
       return res.json({
         success: true,
         base: 'USD',

@@ -39,6 +39,61 @@ export const DISPLAY_MAX_DIMENSION = 1200; // px longest side
 export const THUMBNAIL_MAX_DIMENSION = 480; // px longest side
 export const TEAM_PHOTO_UPLOAD_STALL_TIMEOUT_MS = 45_000;
 export const TEAM_PHOTO_STORAGE_PREFIX = 'websiteContent/aboutUs/meetOurTeam/';
+export const TEAM_PHOTO_STORAGE_RULES_CONSOLE_URL = `https://console.firebase.google.com/project/${FIREBASE_PROJECT_ID}/storage/${FIREBASE_STORAGE_BUCKET}/rules`;
+export const TEAM_PHOTO_STORAGE_RULES_SNIPPET = `    match /websiteContent/aboutUs/meetOurTeam/{teamMemberId}/{fileName} {
+      allow read: if isValidPathId(teamMemberId)
+        && fileName is string
+        && fileName.size() > 0
+        && fileName.size() <= 160
+        && fileName.lower().matches('^[a-z0-9._-]+\\\\.(jpg|jpeg|png|webp|avif)$');
+
+      allow create, update: if isAuthenticated()
+        && !isExplicitExternalRole()
+        && !isAccountSuspendedOrRevoked()
+        && (
+          isBootstrapSuperAdminEmail()
+          || ('role' in request.auth.token && request.auth.token.role in ['SUPER_ADMIN', 'ADMIN', 'TEAM_MEMBER', 'DMC_STAFF', 'OPERATIONS', 'MANAGEMENT'])
+          || ('isInternalStaff' in request.auth.token && request.auth.token.isInternalStaff == true)
+          || (
+            'email' in request.auth.token
+            && request.auth.token.email is string
+            && request.auth.token.email.lower().matches('^[^@]+@theunbound\\\\.(in|com)$')
+          )
+        )
+        && isValidPathId(teamMemberId)
+        && fileName is string
+        && fileName.size() > 0
+        && fileName.size() <= 160
+        && fileName.lower().matches('^[a-z0-9._-]+\\\\.(jpg|jpeg|png|webp|avif)$')
+        && request.resource != null
+        && request.resource.size > 0
+        && request.resource.size <= 10 * 1024 * 1024
+        && request.resource.contentType in ['image/jpeg', 'image/jpg', 'image/png', 'image/webp', 'image/avif']
+        && request.resource.metadata != null
+        && 'teamMemberId' in request.resource.metadata
+        && request.resource.metadata.teamMemberId == teamMemberId
+        && 'uploadedByUid' in request.resource.metadata
+        && request.resource.metadata.uploadedByUid == request.auth.uid;
+
+      allow delete: if isAuthenticated()
+        && !isExplicitExternalRole()
+        && !isAccountSuspendedOrRevoked()
+        && (
+          isBootstrapSuperAdminEmail()
+          || ('role' in request.auth.token && request.auth.token.role in ['SUPER_ADMIN', 'ADMIN', 'TEAM_MEMBER', 'DMC_STAFF', 'OPERATIONS', 'MANAGEMENT'])
+          || ('isInternalStaff' in request.auth.token && request.auth.token.isInternalStaff == true)
+          || (
+            'email' in request.auth.token
+            && request.auth.token.email is string
+            && request.auth.token.email.lower().matches('^[^@]+@theunbound\\\\.(in|com)$')
+          )
+        )
+        && isValidPathId(teamMemberId)
+        && fileName is string
+        && fileName.size() > 0
+        && fileName.size() <= 160
+        && fileName.lower().matches('^[a-z0-9._-]+\\\\.(jpg|jpeg|png|webp|avif)$');
+    }`;
 
 export interface TeamPhotoValidationResult {
   valid: boolean;
@@ -378,7 +433,10 @@ export async function optimizeTeamPhotoForWeb(file: File): Promise<OptimizedTeam
   const displayVariant = await renderResizedBlob(img, DISPLAY_MAX_DIMENSION, preferredMime, 0.86);
   const thumbVariant = await renderResizedBlob(img, THUMBNAIL_MAX_DIMENSION, preferredMime, 0.8);
 
-  const outputMimeType = displayVariant.mime || 'image/jpeg';
+  const rawOutputMime = normalizeMimeType(displayVariant.mime || 'image/jpeg');
+  const outputMimeType = (ALLOWED_TEAM_PHOTO_MIME_TYPES as readonly string[]).includes(rawOutputMime)
+    ? rawOutputMime
+    : 'image/jpeg';
   const extension = outputMimeType.includes('webp')
     ? 'webp'
     : outputMimeType.includes('png')
@@ -400,14 +458,78 @@ export async function optimizeTeamPhotoForWeb(file: File): Promise<OptimizedTeam
   };
 }
 
+export interface TeamPhotoUnauthorizedDiagnostic {
+  storagePath?: string;
+  contentType?: string;
+  authEmail?: string | null;
+  authUid?: string | null;
+  isAnonymous?: boolean;
+  emailVerified?: boolean;
+  claimRole?: string | null;
+  rulesProbeStatus?: 'RULES_PUBLISHED' | 'RULES_NOT_PUBLISHED' | 'UNKNOWN';
+  rulesProbeHttpStatus?: number | null;
+}
+
+/**
+ * Probes an unauthenticated GET against a non-existent object under
+ * `websiteContent/aboutUs/meetOurTeam/_rule_check/probe.jpg`.
+ * - HTTP 404 => `allow read` evaluated TRUE, proving the team-photo rule IS published on the live bucket.
+ * - HTTP 403 => `allow read` evaluated FALSE, proving `storage.rules` has NOT been published to Firebase Console yet.
+ */
+async function probeTeamPhotoRulesPublishedAsync(): Promise<{
+  status: 'RULES_PUBLISHED' | 'RULES_NOT_PUBLISHED' | 'UNKNOWN';
+  httpStatus: number | null;
+}> {
+  if (typeof fetch === 'undefined' || !FIREBASE_STORAGE_BUCKET) {
+    return { status: 'UNKNOWN', httpStatus: null };
+  }
+  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const timer = controller ? setTimeout(() => controller.abort(), 5000) : null;
+  try {
+    const url = `https://firebasestorage.googleapis.com/v0/b/${encodeURIComponent(
+      FIREBASE_STORAGE_BUCKET
+    )}/o/websiteContent%2FaboutUs%2FmeetOurTeam%2F_rule_check%2Fprobe.jpg`;
+    const res = await fetch(url, {
+      method: 'GET',
+      credentials: 'omit',
+      signal: controller?.signal
+    });
+    if (res.status === 404 || res.status === 200) {
+      return { status: 'RULES_PUBLISHED', httpStatus: res.status };
+    }
+    if (res.status === 403) {
+      return { status: 'RULES_NOT_PUBLISHED', httpStatus: 403 };
+    }
+    return { status: 'UNKNOWN', httpStatus: res.status };
+  } catch {
+    return { status: 'UNKNOWN', httpStatus: null };
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 /**
  * Classifies Firebase Storage and network errors into clear, actionable Admin messages.
  */
-export function formatTeamPhotoStorageError(err: any): string {
+export function formatTeamPhotoStorageError(
+  err: any,
+  diagnostic?: TeamPhotoUnauthorizedDiagnostic
+): string {
   const code = String(err?.code || '').toLowerCase();
   const rawMessage = String(err?.message || '').trim();
 
   if (code === 'storage/unauthorized' || rawMessage.toLowerCase().includes('storage/unauthorized')) {
+    if (diagnostic?.rulesProbeStatus === 'RULES_NOT_PUBLISHED') {
+      return `Firebase Storage rules for "websiteContent/aboutUs/meetOurTeam" are NOT yet published on bucket "${FIREBASE_STORAGE_BUCKET}" (live rules check returned HTTP 403). Open Firebase Console → Storage → Rules for project "${FIREBASE_PROJECT_ID}", replace the rules with storage.rules, and click "Publish" (wait ~15 seconds), then click Retry Upload.`;
+    }
+    if (diagnostic?.isAnonymous) {
+      return `Permission denied: your browser is currently signed into Firebase Auth as an anonymous session (UID: ${diagnostic.authUid || 'unknown'}) instead of an authorised Admin email. Sign out of the Admin CMS, sign back in with business@theunbound.in (or your @theunbound.in Admin account), and click Retry Upload.`;
+    }
+    if (diagnostic?.rulesProbeStatus === 'RULES_PUBLISHED') {
+      const acct = diagnostic.authEmail || '(no email on token)';
+      const claimInfo = diagnostic.claimRole ? ` | claim role: ${diagnostic.claimRole}` : '';
+      return `Permission denied by Firebase Storage write rule for signed-in account "${acct}"${claimInfo} (path: ${diagnostic.storagePath || 'unknown'}, type: ${diagnostic.contentType || 'unknown'}). Sign in with an authorised @theunbound.in / @theunbound.com Admin account and click Retry Upload.`;
+    }
     return `Permission denied while uploading to Firebase Storage (${FIREBASE_STORAGE_BUCKET}). Verify you are signed in with an authorised Admin account and that storage.rules allow websiteContent/aboutUs/meetOurTeam uploads.`;
   }
   if (code === 'storage/unauthenticated' || rawMessage.toLowerCase().includes('unauthenticated')) {
@@ -442,6 +564,30 @@ async function createDefaultFirebaseStorageAdapter(): Promise<TeamPhotoStorageAd
     );
   }
 
+  if (currentUser.isAnonymous) {
+    throw new Error(
+      `Your browser is signed into an anonymous Firebase session (UID: ${currentUser.uid}) rather than an authorised Admin account. Please sign out and sign back in with business@theunbound.in (or your @theunbound.in Admin account) before uploading.`
+    );
+  }
+
+  // Refresh auth token if stale and read claims for clear diagnostics if Storage rejects
+  let claimRole: string | null = null;
+  try {
+    await currentUser.getIdToken(false);
+    const tokenRes = await currentUser.getIdTokenResult();
+    if (typeof tokenRes?.claims?.role === 'string') {
+      claimRole = tokenRes.claims.role;
+    }
+  } catch {
+    try {
+      await currentUser.getIdToken(true);
+    } catch {
+      throw new Error(
+        'Your Firebase Admin sign-in token expired. Please sign out and sign back in, then retry the upload.'
+      );
+    }
+  }
+
   // 2. Pre-flight bucket reachability check (fails fast on 404 / misconfiguration)
   const bucketProbe = await probeFirebaseStorageBucketAsync();
   if (bucketProbe.status === 'BUCKET_NOT_FOUND' || bucketProbe.status === 'MISCONFIGURED') {
@@ -462,6 +608,32 @@ async function createDefaultFirebaseStorageAdapter(): Promise<TeamPhotoStorageAd
   }
 
   const { ref, uploadBytesResumable, getDownloadURL, deleteObject } = storageSdk;
+
+  const buildDetailedError = async (
+    err: any,
+    storagePath: string,
+    contentType: string
+  ): Promise<Error> => {
+    const code = String(err?.code || '').toLowerCase();
+    const rawMsg = String(err?.message || '').toLowerCase();
+    if (code === 'storage/unauthorized' || rawMsg.includes('storage/unauthorized')) {
+      const rulesProbe = await probeTeamPhotoRulesPublishedAsync();
+      const diag: TeamPhotoUnauthorizedDiagnostic = {
+        storagePath,
+        contentType,
+        authEmail: currentUser.email,
+        authUid: currentUser.uid,
+        isAnonymous: currentUser.isAnonymous,
+        emailVerified: currentUser.emailVerified,
+        claimRole,
+        rulesProbeStatus: rulesProbe.status,
+        rulesProbeHttpStatus: rulesProbe.httpStatus
+      };
+      console.warn('[TeamPhotoStorage] storage/unauthorized diagnostic:', diag);
+      return new Error(formatTeamPhotoStorageError(err, diag));
+    }
+    return new Error(formatTeamPhotoStorageError(err));
+  };
 
   return {
     async uploadBlob({ storagePath, blob, contentType, customMetadata, onBytesProgress, signal }) {
@@ -539,7 +711,7 @@ async function createDefaultFirebaseStorageAdapter(): Promise<TeamPhotoStorageAd
             onBytesProgress?.(snapshot.bytesTransferred, total);
           },
           (error) => {
-            rejectOnce(new Error(formatTeamPhotoStorageError(error)));
+            void buildDetailedError(error, storagePath, contentType).then(rejectOnce);
           },
           async () => {
             try {
@@ -550,7 +722,8 @@ async function createDefaultFirebaseStorageAdapter(): Promise<TeamPhotoStorageAd
               }
               resolveOnce({ storagePath, downloadUrl });
             } catch (urlErr: any) {
-              rejectOnce(new Error(formatTeamPhotoStorageError(urlErr)));
+              const detailedErr = await buildDetailedError(urlErr, storagePath, contentType);
+              rejectOnce(detailedErr);
             }
           }
         );

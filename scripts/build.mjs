@@ -74,12 +74,17 @@ try {
   process.exit(1);
 }
 
-const unreferencedScratchPdf = path.join(resolvedOutDir, 'assets', 'aistudio', 'Itinerary-QTE-2026-4847__1__8eaa355d.pdf');
-if (fs.existsSync(unreferencedScratchPdf)) {
-  try {
-    fs.unlinkSync(unreferencedScratchPdf);
-  } catch {
-    // Non-fatal cleanup
+const unreferencedScratchAssets = [
+  path.join(resolvedOutDir, 'assets', 'aistudio', 'Itinerary-QTE-2026-4847__1__8eaa355d.pdf'),
+  path.join(resolvedOutDir, 'assets', 'aistudio', 'image_d4ac7d72.png')
+];
+for (const scratchPath of unreferencedScratchAssets) {
+  if (fs.existsSync(scratchPath)) {
+    try {
+      fs.unlinkSync(scratchPath);
+    } catch {
+      // Non-fatal cleanup
+    }
   }
 }
 

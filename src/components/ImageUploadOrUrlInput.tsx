@@ -201,7 +201,7 @@ export const ImageUploadOrUrlInput: React.FC<ImageUploadOrUrlInputProps> = ({
                     isSelected ? 'ring-2 ring-[#00C6A6] border-transparent scale-[1.02]' : 'border-slate-200 hover:border-[#00C6A6]'
                   }`}
                 >
-                  <img src={item.url} alt={item.title} className="w-full h-full object-cover" />
+                  <img src={item.url} alt={item.title} loading="lazy" decoding="async" className="w-full h-full object-cover" />
                   <div className="absolute inset-0 bg-gradient-to-t from-slate-950/80 via-transparent to-transparent flex items-end p-1.5">
                     <p className="text-[9px] text-white font-medium line-clamp-1">{item.title}</p>
                   </div>
@@ -253,6 +253,8 @@ export const ImageUploadOrUrlInput: React.FC<ImageUploadOrUrlInputProps> = ({
             <img
               src={previewSrc}
               alt="Preview"
+              loading="lazy"
+              decoding="async"
               className="w-full h-full object-cover"
               onError={(e) => {
                 (e.target as HTMLImageElement).src = sanitizeImageUrl('');

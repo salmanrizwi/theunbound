@@ -2281,6 +2281,8 @@ export const PassengerManifestManager: React.FC<PassengerManifestManagerProps> =
                   <img
                     src={previewBlobUrl}
                     alt={previewTarget.title}
+                    loading="lazy"
+                    decoding="async"
                     className="max-w-full max-h-[68vh] object-contain rounded-xl shadow-sm bg-white"
                   />
                 )
