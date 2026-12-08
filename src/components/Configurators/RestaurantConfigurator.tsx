@@ -210,7 +210,7 @@ export const RestaurantConfigurator: React.FC<RestaurantConfiguratorProps> = ({
 
     const configurationPayload = {
       ...configIdentity,
-      restaurantName: product.restaurantName || product.name,
+      restaurantName: product.name || product.restaurantName,
       specialty: product.specialty || '',
       selectedMeal,
       reservationDate,
@@ -299,7 +299,7 @@ export const RestaurantConfigurator: React.FC<RestaurantConfiguratorProps> = ({
                 </span>
               </div>
               <h2 className="text-base sm:text-lg font-bold text-white truncate mt-0.5">
-                {product.restaurantName || product.name}
+                {product.name || product.restaurantName}
               </h2>
             </div>
           </div>

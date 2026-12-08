@@ -743,7 +743,7 @@ export const QuoteBuilderDrawer: React.FC<QuoteBuilderDrawerProps> = ({
                               {item.product?.images?.[0] ? (
                                 <img
                                   src={item.product.images[0]}
-                                  alt={item.customTitle || item.title || item.product.name}
+                                  alt={item.customTitle || (isRail ? item.title : undefined) || item.product.name || item.title}
                                   loading="lazy"
                                   decoding="async"
                                   className="w-11 h-11 rounded-xl object-cover border border-slate-200 shrink-0 bg-slate-100"
@@ -800,7 +800,7 @@ export const QuoteBuilderDrawer: React.FC<QuoteBuilderDrawerProps> = ({
                                   )}
                                 </div>
                                 <h4 className="text-xs sm:text-sm font-extrabold text-slate-900 leading-snug mt-1">
-                                  {item.customTitle || item.title || item.product.name}
+                                  {item.customTitle || (isRail ? item.title : undefined) || item.product.name || item.title}
                                 </h4>
                                 {(item.ticketTierName || (item.calculation as any)?.selectedTicketTierName) && (
                                   <div className="mt-1 flex flex-wrap items-center gap-1.5">
@@ -860,7 +860,7 @@ export const QuoteBuilderDrawer: React.FC<QuoteBuilderDrawerProps> = ({
                                 <div
                                   className="inline-flex items-center rounded-lg border border-slate-300 bg-white overflow-hidden divide-x divide-slate-200 shadow-2xs"
                                   role="group"
-                                  aria-label={`Reorder ${item.customTitle || item.title || item.product.name}`}
+                                  aria-label={`Reorder ${item.customTitle || (isRail ? item.title : undefined) || item.product.name || item.title}`}
                                 >
                                   <button
                                     type="button"
@@ -916,7 +916,7 @@ export const QuoteBuilderDrawer: React.FC<QuoteBuilderDrawerProps> = ({
                                 onClick={() => void handleRemoveActiveItem(item.id)}
                                 className="text-slate-400 hover:text-rose-600 p-1.5 rounded-lg hover:bg-rose-50 transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
                                 title="Remove from your cart"
-                                aria-label={`Remove ${item.customTitle || item.title || item.product.name} from cart`}
+                                aria-label={`Remove ${item.customTitle || (isRail ? item.title : undefined) || item.product.name || item.title} from cart`}
                               >
                                 <Trash2 className="w-4 h-4" />
                               </button>

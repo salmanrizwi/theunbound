@@ -1899,6 +1899,7 @@ export interface Product {
   name: string;
   title?: string;
   slug?: string;
+  duplicatedFromProductId?: string; // Historical lineage metadata only; never used for field fallback
   shortDescription: string;
   longDescription: string;
   supplierId: string;
@@ -2323,6 +2324,7 @@ export interface FleetVehicleAllocationItem {
   productNameSnapshot?: string;
   productCategory: FleetConfiguratorCategory;
   pricingTierId?: string;
+  matchedTierLabel?: string;
   pricingUnit?: string;
   nativeCurrency?: CurrencyCode;
   unitSellingPrice?: number;
@@ -2344,6 +2346,7 @@ export interface FleetVehiclePricingLine {
   productName: string;
   productCategory: FleetConfiguratorCategory;
   pricingTierId?: string;
+  matchedTierLabel?: string;
   nativeCurrency: CurrencyCode;
   currency: CurrencyCode;
   unitSellingPriceNative: number;
@@ -2363,6 +2366,7 @@ export interface MultiVehicleFleetSnapshot {
   configuratorType: 'TRANSFER' | 'PRIVATE_TOUR';
   productCategoryId: FleetConfiguratorCategory;
   primaryProductId: string;
+  primaryProductName?: string;
   selectedVehicles: FleetVehicleAllocationItem[];
   totalVehicles: number;
   totalPassengers: number;
@@ -2374,6 +2378,8 @@ export interface MultiVehicleFleetSnapshot {
   currency: CurrencyCode;
   nativeCurrency?: CurrencyCode;
   fxDetails?: FXRateDetails;
+  marginMode?: string;
+  pricingTierIds?: string[];
   pricingConfigVersion?: string | number;
   destinationId?: string;
   hubId?: string;
@@ -2623,6 +2629,8 @@ export interface PricingCalculationResult {
 
   // Master Pricing Source of Truth & Audit Metadata
   rateId?: string;
+  matchedPricingTierId?: string;
+  matchedPricingTierLabel?: string;
   rateVersion?: string | number;
   rateEffectiveFrom?: string;
   rateEffectiveTo?: string;

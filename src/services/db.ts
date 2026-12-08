@@ -226,7 +226,8 @@ import {
 import {
   resolveAuthoritativeCategory,
   buildMasterProductConfiguration,
-  ensureMasterProductConfiguration
+  ensureMasterProductConfiguration,
+  syncConfigurationIdentityFields
 } from './configuratorCore';
 import { canonicalImageService } from './imageService';
 import {
@@ -263,6 +264,7 @@ import { MasterDataService } from './masterDataService';
 import { auth, db as firestoreDb, testConnection } from './firebase';
 import { masterDataCache } from './masterDataCache';
 import { pricingCache } from './pricingCache';
+import { clearPricingEngineCache } from './pricingCacheInvalidator';
 import { performanceMonitor } from './performanceMonitor';
 import { calculateEligibleBookingComponents } from './cashbackEngine';
 import { withBoundedTimeout } from './quotationOperationsService';
@@ -2428,6 +2430,9 @@ export class AppDatabase {
         list.push({ ...raw, id } as T);
       });
       this.setItem(collectionName, list, true);
+      if (collectionName === 'master_vehicles') {
+        clearPricingEngineCache();
+      }
       return list;
     } catch (err: any) {
       this.operationalAssetSyncErrors[collectionName] = err?.message || `Failed to load ${collectionName} from Firestore`;
@@ -6207,9 +6212,42 @@ export class AppDatabase {
           };
         }
 
+        const canonicalName = String(p.name || '').trim();
+        const normalizedTitle = canonicalName || p.title;
+        const normalizedCategory = resolveAuthoritativeCategory(p);
+        const normalizedConfiguration = p.configuration
+          ? (() => {
+              const cfg = p.configuration!;
+              const needsProductIdFix = Boolean(p.id && cfg.product_id !== p.id);
+              const syncedData = syncConfigurationIdentityFields(
+                normalizedCategory,
+                { ...p, name: canonicalName || p.name },
+                cfg.configuration_data || {}
+              );
+              if (!needsProductIdFix && cfg.configuration_data) {
+                const rawCd = cfg.configuration_data as Record<string, any>;
+                const changed = Object.keys(syncedData).some(k => rawCd[k] !== syncedData[k]);
+                if (!changed) return cfg;
+              }
+              return {
+                ...cfg,
+                product_id: p.id || cfg.product_id,
+                configuration_data: syncedData
+              };
+            })()
+          : p.configuration;
+        const isRestaurantCat = normalizedCategory === 'Lunch / Dinner Restaurant';
+        const normalizedRestaurantName =
+          isRestaurantCat && canonicalName
+            ? canonicalName
+            : (p as any).restaurantName;
+
         return {
           ...p,
           ...railGeographyPatch,
+          ...(normalizedTitle ? { title: normalizedTitle } : {}),
+          ...(normalizedRestaurantName !== undefined ? { restaurantName: normalizedRestaurantName } : {}),
+          ...(normalizedConfiguration ? { configuration: normalizedConfiguration } : {}),
           ...(resolvedB2BPct !== undefined ? { b2bAgentMarkupPercent: resolvedB2BPct } : {}),
           ...(resolvedDefaultPct !== undefined ? { defaultMarkupPercent: resolvedDefaultPct } : {}),
           marginType: resolvedMarginType,
@@ -6228,12 +6266,12 @@ export class AppDatabase {
           imageUrl: primaryUrl,
           primaryImage: primaryUrl
             ? (typeof p.primaryImage === 'object' && p.primaryImage !== null
-                ? { ...p.primaryImage, url: primaryUrl }
+                ? { ...p.primaryImage, url: primaryUrl, altText: canonicalName || p.primaryImage.altText }
                 : {
                     imageId: p.primaryImageId || canonicalImageService.computeImageId('PRODUCT', p.id || p.sku || 'item', 'PRIMARY'),
                     url: primaryUrl,
                     version: p.updatedAt || p.lastUpdated || '1.0',
-                    altText: p.name || `PRODUCT image for ${p.id}`,
+                    altText: canonicalName || `PRODUCT image for ${p.id}`,
                     lastSyncedAt: p.updatedAt || new Date().toISOString()
                   })
             : null,
@@ -6290,7 +6328,11 @@ export class AppDatabase {
 
   public getVehicles(): VehicleMaster[] {
     const deleted = this.getDeletedEntityIds();
-    const raw = this.getItem<VehicleMaster[]>('master_vehicles', this.getSeedBundle()?.INITIAL_VEHICLES || []);
+    const fallbackVehicles =
+      this.isOperationalAssetCollectionHydrated('master_vehicles') || !envService.allowDemoData()
+        ? []
+        : (this.getSeedBundle()?.INITIAL_VEHICLES || []);
+    const raw = this.getItem<VehicleMaster[]>('master_vehicles', fallbackVehicles);
     return raw.filter(
       v =>
         v &&
@@ -6414,6 +6456,7 @@ export class AppDatabase {
         nextList.push(persisted);
       }
       this.setItem('master_vehicles', nextList);
+      clearPricingEngineCache();
       this.logAudit(
         actor,
         (existing ? 'PRODUCT_UPDATED' : 'PRODUCT_CREATED') as any,
@@ -6457,6 +6500,7 @@ export class AppDatabase {
     }
     this.unmarkEntityDeleted('master_vehicles', updated.id);
     this.setItem('master_vehicles', list);
+    clearPricingEngineCache();
     this.syncFirestoreDoc('master_vehicles', updated.id, updated);
     this.logAudit(
       actor,
@@ -6484,6 +6528,7 @@ export class AppDatabase {
       );
       const filtered = list.filter(v => v.id !== id);
       this.setItem('master_vehicles', filtered);
+      clearPricingEngineCache();
       this.markEntityDeleted('master_vehicles', id, { name: target?.name, model: target?.model });
       this.logAudit(
         actor,
@@ -6507,6 +6552,7 @@ export class AppDatabase {
 
     const filtered = list.filter(v => v.id !== id);
     this.setItem('master_vehicles', filtered);
+    clearPricingEngineCache();
     this.markEntityDeleted('master_vehicles', id, { name: target.name, model: target.model });
     this.deleteFirestoreDocAsync('master_vehicles', id);
     this.logAudit(
@@ -8277,12 +8323,75 @@ export class AppDatabase {
     const primaryImageId = primaryUrl
       ? canonicalImageService.computeImageId('PRODUCT', effectiveId, 'PRIMARY')
       : null;
+    const canonicalName = String(product.name || prev?.name || '').trim();
+    const resolvedShortDescription =
+      product.shortDescription !== undefined
+        ? product.shortDescription
+        : (prev?.shortDescription ?? '');
+    const resolvedSummary =
+      product.shortDescription !== undefined
+        ? product.shortDescription
+        : (product.summary !== undefined ? product.summary : (prev?.summary ?? resolvedShortDescription));
+    const resolvedLongDescription =
+      product.longDescription !== undefined
+        ? product.longDescription
+        : (product.description !== undefined ? product.description : (prev?.longDescription ?? ''));
+    const resolvedDescription =
+      product.longDescription !== undefined
+        ? product.longDescription
+        : (product.description !== undefined ? product.description : (prev?.description ?? resolvedLongDescription));
+    const resolvedOverview =
+      product.overview !== undefined
+        ? product.overview
+        : (prev?.overview ?? '');
+    const resolvedNarrative =
+      product.narrative !== undefined
+        ? product.narrative
+        : (prev?.narrative ?? '');
+
+    const rawSlugInput = typeof product.slug === 'string' ? product.slug.trim() : '';
+    const prevSlug = typeof prev?.slug === 'string' ? prev.slug.trim() : '';
+    const nameChangedFromPrev = Boolean(prev && canonicalName && canonicalName !== String(prev.name || '').trim());
+    const hasStaleCopySlug = Boolean(
+      (rawSlugInput || prevSlug).includes('-copy-') &&
+      canonicalName &&
+      !/\(copy\)$/i.test(canonicalName)
+    );
+    const resolvedSlug = (() => {
+      if (canonicalName && (nameChangedFromPrev || hasStaleCopySlug || (!rawSlugInput && !prevSlug))) {
+        const cleanBase = canonicalName
+          .toLowerCase()
+          .replace(/[^a-z0-9]+/g, '-')
+          .replace(/(^-|-$)/g, '') || 'product';
+        const suffix = String(product.sku || prev?.sku || '').toLowerCase().includes('copy')
+          ? `-${effectiveId.slice(-4)}`
+          : '';
+        return `${cleanBase}${suffix}`;
+      }
+      return rawSlugInput || prevSlug || (canonicalName || 'product').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/(^-|-$)/g, '');
+    })();
+
+    const effectiveCategoryForIdentity = resolveAuthoritativeCategory({ ...(prev || {}), ...product } as Product);
+    const isRestaurantIdentity = effectiveCategoryForIdentity === 'Lunch / Dinner Restaurant';
+    const resolvedRestaurantName = isRestaurantIdentity && canonicalName
+      ? canonicalName
+      : (product as any).restaurantName !== undefined
+        ? (product as any).restaurantName
+        : (prev as any)?.restaurantName;
+    const resolvedRestaurantConfig = product.restaurantConfig || prev?.restaurantConfig
+      ? {
+          ...(prev?.restaurantConfig || {}),
+          ...(product.restaurantConfig || {}),
+          ...(isRestaurantIdentity && canonicalName ? { restaurantName: canonicalName } : {})
+        }
+      : undefined;
+
     const primaryImageDto = primaryUrl && primaryImageId
       ? {
           imageId: primaryImageId,
           url: primaryUrl,
           version: nowIso,
-          altText: product.name || prev?.name || `PRODUCT image for ${effectiveId}`,
+          altText: canonicalName || `PRODUCT image for ${effectiveId}`,
           lastSyncedAt: nowIso
         }
       : null;
@@ -8292,6 +8401,20 @@ export class AppDatabase {
         ...(prev || {}),
         ...product,
         id: effectiveId,
+        name: canonicalName || product.name,
+        title: canonicalName || product.name,
+        slug: resolvedSlug,
+        shortDescription: resolvedShortDescription,
+        summary: resolvedSummary,
+        longDescription: resolvedLongDescription,
+        description: resolvedDescription,
+        overview: resolvedOverview,
+        narrative: resolvedNarrative,
+        ...(resolvedRestaurantName !== undefined ? { restaurantName: resolvedRestaurantName } : {}),
+        ...(resolvedRestaurantConfig ? { restaurantConfig: resolvedRestaurantConfig } : {}),
+        ...(prev?.duplicatedFromProductId && !product.duplicatedFromProductId
+          ? { duplicatedFromProductId: prev.duplicatedFromProductId }
+          : {}),
         validityFrom: resolvedValidFrom,
         validityTo: resolvedValidTo,
         validity: {
@@ -8406,10 +8529,24 @@ export class AppDatabase {
         ? {
             configuration: {
               ...productWithMasterConfig.configuration,
-              configuration_data: {
-                ...productWithMasterConfig.configuration.configuration_data,
-                currency: chosenCurrency
-              }
+              product_id: effectiveId,
+              configuration_data: syncConfigurationIdentityFields(
+                effectiveCategoryForIdentity,
+                {
+                  ...productWithMasterConfig,
+                  id: effectiveId,
+                  name: canonicalName || productWithMasterConfig.name,
+                  city: hierarchy.hub ? hierarchy.hub.name : (product.city || hierarchy.destination!.name),
+                  destinationName: hierarchy.destination!.name,
+                  hubId: hierarchy.hub ? hierarchy.hub.id : effectiveHubId,
+                  currency: chosenCurrency,
+                  nativeCurrency: chosenCurrency
+                },
+                {
+                  ...productWithMasterConfig.configuration.configuration_data,
+                  currency: chosenCurrency
+                }
+              )
             }
           }
         : {}),
@@ -8568,7 +8705,9 @@ export class AppDatabase {
     }
     canonicalImageService.notify();
     this.setItem('products', products);
+    this.productLookupCache = null;
     this.syncAuthoritativeMarginCacheFromProduct(savedProd, prev, user, 'PRODUCT_MANAGEMENT', false);
+    pricingCache.clearAll();
 
     // When a product's authoritative category changes in Product Management, revalidate
     // supplier eligibility across active bookings referencing this product WITHOUT silently
@@ -8880,9 +9019,39 @@ export class AppDatabase {
     }
 
     const newName = `${product.name} (Copy)`;
-    const newTitle = `${product.title || product.name} (Copy)`;
-    const baseSlug = product.slug || (product.name || 'product').toLowerCase().replace(/[^a-z0-9]+/g, '-');
-    const newSlug = `${baseSlug}-copy-${Date.now().toString().slice(-4)}`;
+    const newTitle = newName;
+    const baseSlug = (product.name || 'product')
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/(^-|-$)/g, '');
+    const newSlug = `${baseSlug || 'product'}-copy-${Date.now().toString().slice(-4)}`;
+
+    const clonedRestaurantConfig = product.restaurantConfig
+      ? deepCloneSafe(product.restaurantConfig)
+      : undefined;
+    if (clonedRestaurantConfig && typeof clonedRestaurantConfig === 'object' && 'restaurantName' in clonedRestaurantConfig) {
+      clonedRestaurantConfig.restaurantName = newName;
+    }
+
+    const authoritativeCat = resolveAuthoritativeCategory(product);
+    const clonedConfig = product.configuration
+      ? (() => {
+          const rawCfg = deepCloneSafe(product.configuration);
+          return {
+            ...rawCfg,
+            configuration_id: `cfg-dup-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+            product_id: newId,
+            configuration_version: 1,
+            created_at: nowIso,
+            updated_at: nowIso,
+            configuration_data: syncConfigurationIdentityFields(
+              authoritativeCat,
+              { ...product, id: newId, name: newName },
+              rawCfg.configuration_data || {}
+            )
+          };
+        })()
+      : undefined;
 
     const duplicated: Product = {
       ...product,
@@ -8892,6 +9061,8 @@ export class AppDatabase {
       name: newName,
       title: newTitle,
       slug: newSlug,
+      duplicatedFromProductId: product.id,
+      ...((product as any).restaurantName !== undefined ? { restaurantName: newName } : {}),
       operatingDays: Array.isArray(product.operatingDays) ? [...product.operatingDays] : ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'],
       images: cleanImages.length > 0 ? [...cleanImages] : [],
       inclusions: Array.isArray(product.inclusions) ? [...product.inclusions] : [],
@@ -8902,17 +9073,18 @@ export class AppDatabase {
       vehicleConfig: product.vehicleConfig ? deepCloneSafe(product.vehicleConfig) : undefined,
       tieredPricing: Array.isArray(product.tieredPricing) ? deepCloneSafe(product.tieredPricing) : [],
       capacityTiers: Array.isArray(product.capacityTiers) ? deepCloneSafe(product.capacityTiers) : undefined,
-      restaurantConfig: product.restaurantConfig ? deepCloneSafe(product.restaurantConfig) : undefined,
+      restaurantConfig: clonedRestaurantConfig,
       ticketConfig: product.ticketConfig ? deepCloneSafe(product.ticketConfig) : undefined,
       guideConfig: product.guideConfig ? deepCloneSafe(product.guideConfig) : undefined,
       ferryConfig: product.ferryConfig ? deepCloneSafe(product.ferryConfig) : undefined,
+      upsells: Array.isArray(product.upsells) ? deepCloneSafe(product.upsells) : undefined,
       optionalUpgradeProductIds: Array.isArray(product.optionalUpgradeProductIds) ? [...product.optionalUpgradeProductIds] : [],
       destinationIds: Array.isArray(product.destinationIds) ? [...product.destinationIds] : (product.destinationId ? [product.destinationId] : []),
       regionIds: Array.isArray(product.regionIds) ? [...product.regionIds] : (product.regionId ? [product.regionId] : []),
       regionNames: Array.isArray(product.regionNames) ? [...product.regionNames] : (product.regionName ? [product.regionName] : []),
       hubIds: Array.isArray(product.hubIds) ? [...product.hubIds] : (product.hubId ? [product.hubId] : []),
       hubNames: Array.isArray(product.hubNames) ? [...product.hubNames] : (product.city ? [product.city] : []),
-      configuration: product.configuration ? deepCloneSafe(product.configuration) : undefined,
+      configuration: clonedConfig,
       heroImage: primaryUrl,
       imageUrl: primaryUrl,
       primaryImageId: primaryUrl ? canonicalImageService.computeImageId('PRODUCT', newId, 'PRIMARY') : null,
@@ -8936,8 +9108,7 @@ export class AppDatabase {
     delete (duplicated as any).docId;
     delete (duplicated as any)._id;
 
-    this.saveProduct(duplicated, user);
-    return duplicated;
+    return this.saveProduct(duplicated, user);
   }
 
   public deleteProduct(productId: string, user: User | null): void {

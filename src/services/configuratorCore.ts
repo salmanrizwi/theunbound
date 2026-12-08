@@ -668,6 +668,79 @@ export function getDefaultConfigurationDataForCategory(
   }
 }
 
+/**
+ * Authoritative configuration identity synchronizer.
+ * Ensures a product's nested `configuration_data` ALWAYS reflects the product's
+ * own current identity (name, hub/city, destination, inclusions, exclusions)
+ * rather than stale cloned values from an original product after duplication.
+ */
+export function syncConfigurationIdentityFields(
+  category: AuthoritativeProductCategory,
+  product: Partial<Product>,
+  configData: Record<string, any>
+): Record<string, any> {
+  const next = { ...(configData || {}) };
+  const canonicalName = String(product?.name || '').trim();
+  const canonicalCity = String(product?.city || '').trim();
+  const canonicalDest = String(product?.destinationName || '').trim();
+  const canonicalHubId = String(product?.fromHubId || product?.hubId || '').trim();
+  const canonicalCurrency = String(product?.nativeCurrency || product?.currency || '').trim();
+
+  if (canonicalName) {
+    if ('tourName' in next || category === 'Private Tours' || category === 'Group Tours') {
+      next.tourName = canonicalName;
+    }
+    if ('routeTitle' in next || category === 'Transfers') {
+      next.routeTitle = canonicalName;
+    }
+    if ('restaurantName' in next || category === 'Lunch / Dinner Restaurant') {
+      next.restaurantName = canonicalName;
+    }
+    if ('attractionName' in next || category === 'Tickets') {
+      next.attractionName = canonicalName;
+    }
+    if ('yachtName' in next || category === 'Private Yacht') {
+      next.yachtName = canonicalName;
+    }
+    if ('lineName' in next || category === 'Ferries') {
+      next.lineName = canonicalName;
+    }
+    if ('guideServiceTitle' in next || category === 'Guides') {
+      next.guideServiceTitle = canonicalName;
+    }
+    if ('hotelName' in next || category === 'Hotels') {
+      next.hotelName = canonicalName;
+    }
+    if ('productName' in next) {
+      next.productName = canonicalName;
+    }
+  }
+
+  if (canonicalCity) {
+    if ('hub' in next) next.hub = canonicalCity;
+    if ('city' in next) next.city = canonicalCity;
+    if ('serviceHub' in next) next.serviceHub = canonicalCity;
+  }
+  if (canonicalDest && 'destination' in next) {
+    next.destination = canonicalDest;
+  }
+  if (canonicalHubId && ('fromHubId' in next || category === 'Transfers')) {
+    next.fromHubId = canonicalHubId;
+  }
+  if (canonicalCurrency) {
+    next.currency = canonicalCurrency;
+  }
+  if (Array.isArray(product?.inclusions)) {
+    if ('includedServices' in next) next.includedServices = [...product.inclusions];
+    if ('inclusions' in next) next.inclusions = [...product.inclusions];
+  }
+  if (Array.isArray(product?.exclusions) && 'exclusions' in next) {
+    next.exclusions = [...product.exclusions];
+  }
+
+  return next;
+}
+
 export function buildMasterProductConfiguration(
   category: AuthoritativeProductCategory,
   product: Partial<Product>,
@@ -675,29 +748,35 @@ export function buildMasterProductConfiguration(
   user?: any,
   existingConfig?: any
 ) {
+  const effectiveProductId = product.id || `prod-${Date.now()}`;
+  const isOwnershipMismatch = Boolean(
+    existingConfig?.product_id &&
+    product.id &&
+    existingConfig.product_id !== product.id
+  );
   const identity = generateConfigurationIdentity(
     category,
-    product.id || `prod-${Date.now()}`,
-    existingConfig?.configuration_id
+    effectiveProductId,
+    isOwnershipMismatch ? undefined : existingConfig?.configuration_id
   );
 
   const defaultData = getDefaultConfigurationDataForCategory(category, product);
-  const mergedData = {
+  const mergedData = syncConfigurationIdentityFields(category, product, {
     ...defaultData,
     ...(existingConfig?.configuration_data || {}),
     ...(customConfigurationData || {})
-  };
+  });
 
   return {
     configuration_id: identity.configuration_id,
-    product_id: product.id || identity.product_id,
+    product_id: effectiveProductId,
     product_category: category,
     configurator_type: identity.configurator_type,
     configuration_version: (existingConfig?.configuration_version || 0) + 1,
     configuration_schema_version: '2.0.0',
     configuration_data: mergedData,
     status: (product.status || 'ACTIVE') as 'ACTIVE' | 'DRAFT' | 'ARCHIVED',
-    created_at: existingConfig?.created_at || identity.created_at,
+    created_at: isOwnershipMismatch ? identity.created_at : (existingConfig?.created_at || identity.created_at),
     updated_at: new Date().toISOString(),
     created_by: existingConfig?.created_by || user?.email || 'admin@theunbound.in',
     updated_by: user?.email || 'admin@theunbound.in'
@@ -717,7 +796,13 @@ export function ensureMasterProductConfiguration(product: Product, user?: any): 
   };
   const syncedSurcharges = Array.isArray(product.surcharges) ? product.surcharges : [];
 
-  if (!product.configuration || product.configuration.product_category !== authoritativeCat) {
+  const ownershipMismatch = Boolean(
+    product.configuration?.product_id &&
+    product.id &&
+    product.configuration.product_id !== product.id
+  );
+
+  if (!product.configuration || product.configuration.product_category !== authoritativeCat || ownershipMismatch) {
     const masterConfig = buildMasterProductConfiguration(
       authoritativeCat,
       product,
@@ -740,6 +825,12 @@ export function ensureMasterProductConfiguration(product: Product, user?: any): 
     };
   }
 
+  const syncedConfigData = syncConfigurationIdentityFields(authoritativeCat, product, {
+    ...(product.configuration.configuration_data || {}),
+    validity: syncedValidity,
+    surcharges: syncedSurcharges
+  });
+
   return {
     ...product,
     category: preservedCategory,
@@ -749,11 +840,9 @@ export function ensureMasterProductConfiguration(product: Product, user?: any): 
     surcharges: syncedSurcharges,
     configuration: {
       ...product.configuration,
-      configuration_data: {
-        ...(product.configuration.configuration_data || {}),
-        validity: syncedValidity,
-        surcharges: syncedSurcharges
-      }
+      product_id: product.id || product.configuration.product_id,
+      configuration_data: syncedConfigData,
+      updated_at: new Date().toISOString()
     }
   };
 }

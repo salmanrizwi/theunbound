@@ -898,6 +898,13 @@ export const ProductUpdateWorkspace: React.FC<ProductUpdateWorkspaceProps> = ({
       ...(formData as Product),
       id: effectiveId,
       product_id: effectiveId,
+      name: (formData.name || '').trim(),
+      title: (formData.name || '').trim(),
+      shortDescription: formData.shortDescription ?? '',
+      summary: formData.shortDescription ?? '',
+      longDescription: formData.longDescription ?? '',
+      description: formData.longDescription ?? '',
+      ...(activeCategory === 'Lunch / Dinner Restaurant' ? { restaurantName: (formData.name || '').trim() } : {}),
       category: activeCategory,
       regionId: validatedRegion.id,
       regionName: validatedRegion.name,
@@ -934,6 +941,7 @@ export const ProductUpdateWorkspace: React.FC<ProductUpdateWorkspaceProps> = ({
       configuration: formData.configuration?.configuration_data
         ? {
             ...formData.configuration,
+            product_id: effectiveId,
             configuration_data: {
               ...formData.configuration.configuration_data,
               currency: chosenCurrency
@@ -1144,10 +1152,23 @@ export const ProductUpdateWorkspace: React.FC<ProductUpdateWorkspaceProps> = ({
     const effectiveId = product?.id || `prod-${Date.now()}`;
     const canonicalPrimaryUrl = cleanedImages[0] || null;
     const nowIso = new Date().toISOString();
+    const isCap =
+      activeCategory === 'Private Tours' ||
+      activeCategory === 'Transfers' ||
+      activeCategory === 'Private Yacht' ||
+      activeCategory === 'Ferry';
 
     const draftProduct: Product = {
       ...(formData as Product),
       id: effectiveId,
+      product_id: effectiveId,
+      name: (formData.name || '').trim(),
+      title: (formData.name || '').trim(),
+      shortDescription: formData.shortDescription ?? '',
+      summary: formData.shortDescription ?? '',
+      longDescription: formData.longDescription ?? '',
+      description: formData.longDescription ?? '',
+      ...(activeCategory === 'Lunch / Dinner Restaurant' ? { restaurantName: (formData.name || '').trim() } : {}),
       category: activeCategory,
       regionId: validatedRegion ? validatedRegion.id : (formData.regionId || ''),
       regionName: validatedRegion ? validatedRegion.name : (formData.regionName || ''),
@@ -1180,6 +1201,7 @@ export const ProductUpdateWorkspace: React.FC<ProductUpdateWorkspaceProps> = ({
       configuration: formData.configuration?.configuration_data
         ? {
             ...formData.configuration,
+            product_id: effectiveId,
             configuration_data: {
               ...formData.configuration.configuration_data,
               currency: chosenCurrency
@@ -1405,7 +1427,12 @@ export const ProductUpdateWorkspace: React.FC<ProductUpdateWorkspaceProps> = ({
                   type="text"
                   required
                   value={formData.name || ''}
-                  onChange={e => setFormData({ ...formData, name: e.target.value })}
+                  onChange={e => setFormData({
+                    ...formData,
+                    name: e.target.value,
+                    title: e.target.value,
+                    ...(activeCategory === 'Lunch / Dinner Restaurant' ? { restaurantName: e.target.value } : {})
+                  })}
                   placeholder="e.g. Kyoto Private Zen Temple Experience"
                   className="w-full p-2.5 bg-slate-50 border border-slate-200 rounded-lg text-xs font-semibold focus:bg-white focus:border-[#00C6A6] focus:outline-none"
                 />
@@ -1799,8 +1826,8 @@ export const ProductUpdateWorkspace: React.FC<ProductUpdateWorkspaceProps> = ({
                 <FormField label="Restaurant Name" required>
                   <input
                     type="text"
-                    value={formData.restaurantName || formData.name || ''}
-                    onChange={e => setFormData({ ...formData, restaurantName: e.target.value, name: e.target.value })}
+                    value={formData.name || formData.restaurantName || ''}
+                    onChange={e => setFormData({ ...formData, restaurantName: e.target.value, name: e.target.value, title: e.target.value })}
                     placeholder="e.g. Gion Kaiseki Matsuro"
                     className="w-full p-2.5 bg-slate-50 border border-slate-200 rounded-lg text-xs font-semibold"
                   />
@@ -2316,7 +2343,7 @@ export const ProductUpdateWorkspace: React.FC<ProductUpdateWorkspaceProps> = ({
           {/* Card 5: Tour Description */}
           <SectionCard title="5. Product Description" description="Write a compelling, structured overview with headings, paragraphs, and lists for agents and travelers.">
             <RichTextEditor
-              value={formData.longDescription || formData.shortDescription || ''}
+              value={formData.longDescription !== undefined ? formData.longDescription : (formData.description || '')}
               onChange={html => setFormData({ ...formData, longDescription: html, description: html })}
               placeholder="Detailed overview of the operational workflow, highlights, and itinerary..."
               minHeight="200px"

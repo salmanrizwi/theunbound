@@ -228,9 +228,11 @@ export class InventoryDiscoveryService {
 
         // 5. Text search query
         if (query) {
-          const titleMatch = (product.title || product.name || '').toLowerCase().includes(query);
-          const descMatch = (product.description || product.shortDescription || '').toLowerCase().includes(query);
-          const codeMatch = (product.sku || (product as any).productCode || (product as any).code || '').toLowerCase().includes(query);
+          const titleMatch = (product.name || product.title || '').toLowerCase().includes(query);
+          const descMatch = `${product.shortDescription || ''} ${product.longDescription || ''} ${product.description || ''} ${product.overview || ''} ${product.summary || ''}`
+            .toLowerCase()
+            .includes(query);
+          const codeMatch = (product.sku || (product as any).productCode || (product as any).code || product.id || '').toLowerCase().includes(query);
           const destMatch = (product.destination || product.destinationName || '').toLowerCase().includes(query);
           const regMatch = (product.regionName || '').toLowerCase().includes(query) ||
             (Array.isArray(product.regionNames) && product.regionNames.some(rn => (rn || '').toLowerCase().includes(query)));

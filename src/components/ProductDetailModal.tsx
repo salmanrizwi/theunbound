@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import { Product, CurrencyCode, SUPPORTED_CURRENCIES } from '../types';
 import { useAuth } from '../context/AuthContext';
 import { useQuotation } from '../context/QuotationContext';
@@ -8,6 +8,7 @@ import { canUserAccessB2BInventory } from '../services/permissionEngine';
 import { RosterCalendarPicker } from './RosterCalendarPicker';
 import { WishlistButton } from './WishlistButton';
 import { canonicalImageService } from '../services/imageService';
+import { AppDatabase } from '../services/db';
 import { 
   X, 
   MapPin, 
@@ -51,13 +52,28 @@ interface ProductDetailModalProps {
 }
 
 export const ProductDetailModal: React.FC<ProductDetailModalProps> = ({
-  product,
+  product: inputProduct,
   onClose,
   onOpenCalculator,
   onBookProduct,
   hidePrice = false
 }) => {
   const { user, isAuthenticated, openAuthModal, role } = useAuth();
+  const [dbRevision, setDbRevision] = useState(0);
+
+  useEffect(() => {
+    const db = AppDatabase.getInstance();
+    return db.subscribe(() => setDbRevision(prev => prev + 1));
+  }, []);
+
+  const product = useMemo<Product>(() => {
+    if (!inputProduct?.id) return inputProduct;
+    const fresh = AppDatabase.getInstance().getProductById(inputProduct.id);
+    if (fresh && fresh.id === inputProduct.id) {
+      return fresh;
+    }
+    return inputProduct;
+  }, [inputProduct, dbRevision]);
 
   if (!inventoryVisibilityService.isEntityAccessibleInB2B('PRODUCT', product)) {
     return (
@@ -399,7 +415,7 @@ export const ProductDetailModal: React.FC<ProductDetailModalProps> = ({
                   Experience Overview & Itinerary
                 </h3>
                 <RichTextRenderer 
-                  content={product.longDescription || product.shortDescription} 
+                  content={product.longDescription || product.description || product.overview || product.shortDescription} 
                   className="bg-slate-50/50 p-4 rounded-2xl border border-slate-100/80"
                 />
               </div>

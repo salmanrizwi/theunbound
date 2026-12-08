@@ -1636,7 +1636,7 @@ export class DashboardMetricsService {
     filteredQuotes.forEach((q) => {
       if (Array.isArray(q.items)) {
         q.items.forEach((it) => {
-          const pName = it.productName || it.title || it.product?.title || it.product?.name || 'Service Item';
+          const pName = it.productName || it.product?.name || it.title || it.product?.title || 'Service Item';
           const pCat = it.category || it.product?.category || 'Uncategorised';
           if (!prodMap[pName]) prodMap[pName] = { productName: pName, category: pCat, count: 0 };
           prodMap[pName].count += 1;

@@ -142,7 +142,7 @@ export function getInventoryDisplayName(item: any): string {
     return `${prefix} Assistance`;
   }
 
-  // 6. Item-level customTitle, productName, serviceName, title, name
+  // 6. Item-level customTitle, productName, serviceName, name, title
   if (typeof item.customTitle === 'string' && item.customTitle.trim().length > 0 && !isPureAssetType(item.customTitle)) {
     return cleanListingTitle(item.customTitle);
   }
@@ -152,11 +152,11 @@ export function getInventoryDisplayName(item: any): string {
   if (typeof item.serviceName === 'string' && item.serviceName.trim().length > 0 && !isPureAssetType(item.serviceName)) {
     return cleanListingTitle(item.serviceName);
   }
-  if (typeof item.title === 'string' && item.title.trim().length > 0 && !isPureAssetType(item.title)) {
-    return cleanListingTitle(item.title);
-  }
   if (typeof item.name === 'string' && item.name.trim().length > 0 && !isPureAssetType(item.name)) {
     return cleanListingTitle(item.name);
+  }
+  if (typeof item.title === 'string' && item.title.trim().length > 0 && !isPureAssetType(item.title)) {
+    return cleanListingTitle(item.title);
   }
 
   // 7. Transfer route fallback

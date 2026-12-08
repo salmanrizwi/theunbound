@@ -164,7 +164,7 @@ export function createQuoteItemContentSnapshot(
     inclusions = Array.isArray(product?.inclusions) ? product.inclusions.filter(Boolean) : [];
     exclusions = Array.isArray(product?.exclusions) ? product.exclusions.filter(Boolean) : [];
   } else {
-    overviewSpecifications = product?.longDescription || product?.description || product?.shortDescription || '';
+    overviewSpecifications = product?.longDescription || product?.description || product?.overview || product?.shortDescription || '';
     if (!overviewSpecifications) {
       overviewSpecifications = `Bespoke curated travel experience: ${product?.name || 'Curated Activity'}.`;
     }

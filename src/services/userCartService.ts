@@ -1286,7 +1286,7 @@ export class UserCartService {
           quarantineReason: reason,
           status: 'QUARANTINED',
           productId,
-          productName: String(item.customTitle || item.title || prod.name || 'Legacy Cart Item').slice(0, 240),
+          productName: String(item.customTitle || prod.name || item.title || 'Legacy Cart Item').slice(0, 240),
           productCategory: String(item.category || prod.category || prod.productType || 'SERVICE').slice(0, 80),
           destinationId: String(prod.destinationId || prod.destinationName || '').slice(0, 128) || undefined,
           rawItemPayload: compactQuoteItemPayloadForCart(item as QuoteItem) as Record<string, any>,

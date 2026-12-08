@@ -7,6 +7,7 @@ import {
 } from '../../services/configuratorRegistry';
 import { AlertCircle } from 'lucide-react';
 import { inventoryVisibilityService } from '../../services/inventoryVisibilityService';
+import { AppDatabase } from '../../services/db';
 import { lazyWithRetry } from '../../utils/lazyWithRetry';
 import { InlineBrandedModuleLoader } from '../common/BrandedLoader';
 
@@ -90,8 +91,29 @@ export const GlobalConfiguratorRouter: React.FC<GlobalConfiguratorRouterProps> =
 }) => {
   if (!isOpen || !itemOrProduct) return null;
 
+  // Always resolve the latest saved master Product record by its own authoritative product.id
+  // when opening a configurator for a catalog product (never touching existing QuoteItem snapshots).
+  const isQuoteItemPayload = Boolean('product' in itemOrProduct && (itemOrProduct as QuoteItem).product);
+  const effectiveItemOrProduct: Product | QuoteItem | Hotel = (() => {
+    if (isQuoteItemPayload || existingQuoteItemId) return itemOrProduct;
+    const raw = itemOrProduct as any;
+    const isSyntheticOrHotel =
+      raw?.accommodationType === 'manual' ||
+      Array.isArray(raw?.roomTypes) ||
+      Boolean(raw?.visaType) ||
+      Boolean(raw?.serviceName) ||
+      Boolean(raw?.dataAllowance);
+    if (!isSyntheticOrHotel && raw?.id) {
+      const freshMaster = AppDatabase.getInstance().getProductById(raw.id);
+      if (freshMaster && freshMaster.id === raw.id) {
+        return freshMaster;
+      }
+    }
+    return itemOrProduct;
+  })();
+
   // Resolve authoritative configurator via Central Resolver (Section 11)
-  const resolved = getConfiguratorForProduct(itemOrProduct);
+  const resolved = getConfiguratorForProduct(effectiveItemOrProduct);
 
   if (!resolved) {
     return (
@@ -135,9 +157,9 @@ export const GlobalConfiguratorRouter: React.FC<GlobalConfiguratorRouterProps> =
 
   if (isB2BPortalContext && !existingQuoteItemId) {
     const rawTarget =
-      'product' in itemOrProduct && itemOrProduct.product
-        ? itemOrProduct.product
-        : (itemOrProduct as any);
+      'product' in effectiveItemOrProduct && effectiveItemOrProduct.product
+        ? effectiveItemOrProduct.product
+        : (effectiveItemOrProduct as any);
     let entityType: 'PRODUCT' | 'HOTEL' | 'VISA' | 'PROTECTION' | 'VIP_GROUND' | 'CONNECTIVITY' = 'PRODUCT';
     if (resolved.categoryEnum === 'HOTELS') {
       entityType = 'HOTEL';
@@ -183,7 +205,7 @@ export const GlobalConfiguratorRouter: React.FC<GlobalConfiguratorRouterProps> =
         return (
           <PrivateTourConfigurator
             isOpen={true}
-            itemOrProduct={itemOrProduct}
+            itemOrProduct={effectiveItemOrProduct}
             portalOrigin={portalOrigin}
             existingQuoteItemId={existingQuoteItemId}
             initialTravelDate={initialTravelDate}
@@ -202,7 +224,7 @@ export const GlobalConfiguratorRouter: React.FC<GlobalConfiguratorRouterProps> =
         return (
           <GroupTourConfigurator
             isOpen={true}
-            itemOrProduct={itemOrProduct}
+            itemOrProduct={effectiveItemOrProduct}
             portalOrigin={portalOrigin}
             existingQuoteItemId={existingQuoteItemId}
             initialTravelDate={initialTravelDate}
@@ -221,7 +243,7 @@ export const GlobalConfiguratorRouter: React.FC<GlobalConfiguratorRouterProps> =
         return (
           <TransferConfigurator
             isOpen={true}
-            itemOrProduct={itemOrProduct}
+            itemOrProduct={effectiveItemOrProduct}
             portalOrigin={portalOrigin}
             existingQuoteItemId={existingQuoteItemId}
             initialTravelDate={initialTravelDate}
@@ -240,7 +262,7 @@ export const GlobalConfiguratorRouter: React.FC<GlobalConfiguratorRouterProps> =
         return (
           <TicketConfigurator
             isOpen={true}
-            itemOrProduct={itemOrProduct}
+            itemOrProduct={effectiveItemOrProduct}
             portalOrigin={portalOrigin}
             existingQuoteItemId={existingQuoteItemId}
             initialTravelDate={initialTravelDate}
@@ -259,7 +281,7 @@ export const GlobalConfiguratorRouter: React.FC<GlobalConfiguratorRouterProps> =
         return (
           <PrivateYachtConfigurator
             isOpen={true}
-            itemOrProduct={itemOrProduct}
+            itemOrProduct={effectiveItemOrProduct}
             portalOrigin={portalOrigin}
             existingQuoteItemId={existingQuoteItemId}
             initialTravelDate={initialTravelDate}
@@ -278,7 +300,7 @@ export const GlobalConfiguratorRouter: React.FC<GlobalConfiguratorRouterProps> =
         return (
           <FerryConfigurator
             isOpen={true}
-            itemOrProduct={itemOrProduct}
+            itemOrProduct={effectiveItemOrProduct}
             portalOrigin={portalOrigin}
             existingQuoteItemId={existingQuoteItemId}
             initialTravelDate={initialTravelDate}
@@ -297,7 +319,7 @@ export const GlobalConfiguratorRouter: React.FC<GlobalConfiguratorRouterProps> =
         return (
           <GuideConfigurator
             isOpen={true}
-            itemOrProduct={itemOrProduct}
+            itemOrProduct={effectiveItemOrProduct}
             portalOrigin={portalOrigin}
             existingQuoteItemId={existingQuoteItemId}
             initialTravelDate={initialTravelDate}
@@ -316,7 +338,7 @@ export const GlobalConfiguratorRouter: React.FC<GlobalConfiguratorRouterProps> =
         return (
           <HotelConfigurator
             isOpen={true}
-            itemOrProduct={itemOrProduct}
+            itemOrProduct={effectiveItemOrProduct}
             portalOrigin={portalOrigin}
             existingQuoteItemId={existingQuoteItemId}
             initialTravelDate={initialTravelDate}
@@ -334,7 +356,7 @@ export const GlobalConfiguratorRouter: React.FC<GlobalConfiguratorRouterProps> =
         return (
           <VisaServiceAndFacilitationConfigurator
             isOpen={true}
-            itemOrProduct={itemOrProduct}
+            itemOrProduct={effectiveItemOrProduct}
             portalOrigin={portalOrigin}
             existingQuoteItemId={existingQuoteItemId}
             initialTravelDate={initialTravelDate}
@@ -350,23 +372,23 @@ export const GlobalConfiguratorRouter: React.FC<GlobalConfiguratorRouterProps> =
       // 10 — Rail / Shinkansen
       case 'SHINKANSEN':
       case 'RAIL': {
-        const isQuoteItem = Boolean((itemOrProduct as QuoteItem).product);
-        const quoteItemObj = isQuoteItem ? (itemOrProduct as QuoteItem) : undefined;
-        const product: Product = isQuoteItem ? (itemOrProduct as QuoteItem).product : (itemOrProduct as Product);
-        const existingSnapshot = (itemOrProduct as QuoteItem).japanRailJourneySnapshot ||
-          (itemOrProduct as any).metadata?.journeySnapshot ||
-          (itemOrProduct as QuoteItem).railJourneyDetails;
+        const isQuoteItem = Boolean((effectiveItemOrProduct as QuoteItem).product);
+        const quoteItemObj = isQuoteItem ? (effectiveItemOrProduct as QuoteItem) : undefined;
+        const product: Product = isQuoteItem ? (effectiveItemOrProduct as QuoteItem).product : (effectiveItemOrProduct as Product);
+        const existingSnapshot = (effectiveItemOrProduct as QuoteItem).japanRailJourneySnapshot ||
+          (effectiveItemOrProduct as any).metadata?.journeySnapshot ||
+          (effectiveItemOrProduct as QuoteItem).railJourneyDetails;
 
         return (
           <RailJourneyModal
             product={product}
             portalOrigin={portalOrigin}
-            existingQuoteItemId={existingQuoteItemId || (isQuoteItem ? (itemOrProduct as QuoteItem).id : undefined)}
+            existingQuoteItemId={existingQuoteItemId || (isQuoteItem ? (effectiveItemOrProduct as QuoteItem).id : undefined)}
             existingQuoteItem={quoteItemObj}
             existingJourneySnapshot={existingSnapshot}
-            initialOriginStationId={(itemOrProduct as QuoteItem).railJourneyDetails?.originStationId || 'JP-ST-TOKYO'}
-            initialDestinationStationId={(itemOrProduct as QuoteItem).railJourneyDetails?.destinationStationId || 'JP-ST-KYOTO'}
-            initialTravelDate={initialTravelDate || (itemOrProduct as QuoteItem).travelDate}
+            initialOriginStationId={(effectiveItemOrProduct as QuoteItem).railJourneyDetails?.originStationId || 'JP-ST-TOKYO'}
+            initialDestinationStationId={(effectiveItemOrProduct as QuoteItem).railJourneyDetails?.destinationStationId || 'JP-ST-KYOTO'}
+            initialTravelDate={initialTravelDate || (effectiveItemOrProduct as QuoteItem).travelDate}
             initialDayNumber={initialDayNumber}
             calendarDays={calendarDays}
             initialAdults={initialAdults}
@@ -383,7 +405,7 @@ export const GlobalConfiguratorRouter: React.FC<GlobalConfiguratorRouterProps> =
         return (
           <RestaurantConfigurator
             isOpen={true}
-            itemOrProduct={itemOrProduct}
+            itemOrProduct={effectiveItemOrProduct}
             portalOrigin={portalOrigin}
             existingQuoteItemId={existingQuoteItemId}
             initialTravelDate={initialTravelDate}

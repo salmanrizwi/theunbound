@@ -14,10 +14,10 @@ import { shouldExcludeHotelItemByNoAccommodation, doesHotelItemBelongToHubOccurr
 import { getAuthoritativeVisaUnitSellingPrice } from './visaRequirementService';
 import { operationalMasterInventory } from './operationalMasterInventoryService';
 import {
+  evaluateVehicleEligibilityForProduct,
   normalizeFleetConfiguratorCategory,
   resolveAuthoritativeVehicleCapacity,
   resolveVehicleCategoryPricingSource,
-  resolveProductForFleetAllocation,
   formatFleetSummaryLabel,
   toFleetAllocationRequestItems
 } from './fleetAllocationEngine';
@@ -421,8 +421,19 @@ export function resolveCapacityPricingTier(params: CapacityTierResolutionParams)
   const { product, passengerCount, travelDate, configuration } = params;
   const curr: CurrencyCode = product.currency || product.nativeCurrency || 'USD';
   const targetAssetId = configuration?.vehicleId || configuration?.yachtId || configuration?.vesselId || configuration?.ferryId || configuration?.assetId;
+  const isStrictFleetProduct =
+    normalizeFleetConfiguratorCategory(product.category) !== null &&
+    !String(product.id || '').startsWith('prod-custom-transfer-');
+  const productRef = `${product.name} (${product.sku || product.id})`;
 
-  let activeTiers = (product.tieredPricing || []).filter(t => t.status !== 'INACTIVE');
+  let activeTiers = (product.tieredPricing || []).filter(t => {
+    if (!t || t.status === 'INACTIVE') return false;
+    if (isStrictFleetProduct) {
+      const rawNett = t.supplierNett ?? t.nettPrice ?? t.netCostPerPax;
+      return typeof rawNett === 'number' && Number.isFinite(rawNett) && rawNett > 0;
+    }
+    return true;
+  });
 
   // Date validity check if travelDate is provided
   if (travelDate) {
@@ -443,6 +454,21 @@ export function resolveCapacityPricingTier(params: CapacityTierResolutionParams)
     );
     if (assetSpecificTiers.length > 0) {
       tiersToSearch = assetSpecificTiers;
+    } else if (isStrictFleetProduct) {
+      // Under Single Source of Truth for Private Tours & Transfers, do NOT silently fall back
+      // to another vehicle's tier when a specific vehicle ID was requested.
+      return {
+        hasMatchedTier: false,
+        vehicleName: product.vehicleConfig?.vehicleName || product.name,
+        vehicleType: product.vehicleConfig?.vehicleType || 'Executive Fleet',
+        supplierNett: 0,
+        minPassengers: 1,
+        maxPassengers: 1,
+        vehiclesRequired: 1,
+        calculatedPrice: 0,
+        currency: curr,
+        validationError: `Pricing unavailable: No Product-Specific Capacity Pricing Tier configured on "${productRef}" for vehicle "${targetAssetId}". Admin must configure this tier in Product Management.`
+      };
     }
   }
 
@@ -451,7 +477,9 @@ export function resolveCapacityPricingTier(params: CapacityTierResolutionParams)
   const vehicleConfig = product.vehicleConfig;
   const defaultVehicleName = vehicleConfig?.vehicleName || vehicleConfig?.vehicleModel || product.name;
   const defaultVehicleType = vehicleConfig?.vehicleType || 'Executive Fleet';
-  const defaultUnitNett = vehicleConfig?.unitVehicleNetCost ?? vehicleConfig?.totalTransferCost ?? product.adultNetPrice ?? 0;
+  const defaultUnitNett = isStrictFleetProduct
+    ? 0
+    : (vehicleConfig?.unitVehicleNetCost ?? vehicleConfig?.totalTransferCost ?? product.adultNetPrice ?? 0);
 
   // Match exact passenger range: minPax <= totalPax <= maxPax
   if (sortedTiers.length > 0) {
@@ -521,7 +549,7 @@ export function resolveCapacityPricingTier(params: CapacityTierResolutionParams)
         maxPassengers: matched.maxPax,
         vehiclesRequired: tierVehicles,
         calculatedPrice: b2bCalc.price,
-        currency: curr
+        currency: (matched as any).currency || (matched as any).nativeCurrency || curr
       };
     } else {
       // Step 3 tiers exist, but passenger count does NOT match any configured tier range
@@ -536,12 +564,30 @@ export function resolveCapacityPricingTier(params: CapacityTierResolutionParams)
         calculatedPrice: 0,
         currency: curr,
         isCapacityExceeded: true,
-        validationError: `No pricing configured for this asset and passenger count (${totalPax} Pax).`
+        validationError: `Pricing unavailable: No Product-Specific Capacity Pricing Tier configured on "${productRef}" for ${totalPax} Pax.`
       };
     }
   }
 
-  // Fallback if no Step 3 tiers are defined at all on product
+  // STRICT SINGLE SOURCE OF TRUTH: Private Tours and Transfers MUST NOT fall back to legacy vehicleConfig/adultNetPrice
+  if (isStrictFleetProduct) {
+    return {
+      hasMatchedTier: false,
+      vehicleName: defaultVehicleName,
+      vehicleType: defaultVehicleType,
+      vehicleModel: vehicleConfig?.vehicleModel,
+      fleetAssetId: product.vehicleId,
+      supplierNett: 0,
+      minPassengers: 1,
+      maxPassengers: 0,
+      vehiclesRequired: 1,
+      calculatedPrice: 0,
+      currency: curr,
+      validationError: `Pricing unavailable: No Product-Specific Capacity Pricing Tiers are configured on "${productRef}" [${product.category}]. Admin must configure capacity pricing tiers in Product Management.`
+    };
+  }
+
+  // Fallback for non-fleet capacity categories (e.g. Yacht / Ferry) when no Step 3 tiers are defined
   const maxSeats = Math.max(1, vehicleConfig?.maxSeats || vehicleConfig?.passengerCapacity || product.maxPax || 7);
   const allowMultiple = vehicleConfig?.allowMultipleVehicles ?? true;
   const vehiclesNeeded = totalPax > maxSeats && allowMultiple ? Math.ceil(totalPax / maxSeats) : 1;
@@ -1732,6 +1778,8 @@ export function calculateProductPrice(
   // Capacity calculations
   let vehicleDetails: PricingCalculationResult['vehicleDetails'] | undefined = undefined;
   let matchingTierFound: TieredPrice | undefined = undefined;
+  let matchedPricingTierId: string | undefined = undefined;
+  let matchedPricingTierLabel: string | undefined = undefined;
 
   let selectedTicketTierId: string | undefined = undefined;
   let selectedTicketTierName: string | undefined = undefined;
@@ -1739,16 +1787,23 @@ export function calculateProductPrice(
 
   if (isCapacity) {
     // --- CAPACITY-BASED PRICING MODEL (Sections 2–14, 51) ---
-    // CORE PRINCIPLE: Commercial passenger capacity is determined strictly by the Product's
-    // configured capacity rules, NOT by the physical vehicle's generic seating capacity.
+    // SINGLE SOURCE OF TRUTH: For Private Tours & Transfers, Product-Specific Capacity Pricing Tiers
+    // on this exact product are the SOLE pricing authority (never legacy vehicleConfig / adultNetPrice / hardcoded 500).
+    const isStrictFleetProduct =
+      normalizeFleetConfiguratorCategory(product.category) !== null &&
+      !String(product.id || '').startsWith('prod-custom-transfer-');
+    const productRef = `${product.name} (${product.sku || product.id})`;
+
     const vehicleConfig = product.vehicleConfig;
     const vehicleModel = vehicleConfig?.vehicleModel || vehicleConfig?.vehicleName || product.name;
     const vehicleType = vehicleConfig?.vehicleType || 'Executive Vehicle';
     const genericPhysicalCapacity = Math.max(1, vehicleConfig?.maxSeats || vehicleConfig?.passengerCapacity || vehicleConfig?.totalSeats || product.maxPax || 7);
-    const unitVehicleNetCost = vehicleConfig?.unitVehicleNetCost ?? 
-                               vehicleConfig?.totalTransferCost ?? 
-                               baseAdultNet ?? 
-                               500;
+    const unitVehicleNetCost = isStrictFleetProduct
+      ? 0
+      : (vehicleConfig?.unitVehicleNetCost ??
+         vehicleConfig?.totalTransferCost ??
+         baseAdultNet ??
+         500);
 
     // Occupancy rules (configurable by Admin)
     const adultSeatsPerPax = vehicleConfig?.adultSeatCount !== undefined ? vehicleConfig.adultSeatCount : 1;
@@ -1768,7 +1823,14 @@ export function calculateProductPrice(
     let capacityErrorMessage: string | undefined = undefined;
 
     // Check Product-Specific Capacity Rules (tieredPricing) FIRST
-    const activeTiers = (product.tieredPricing || []).filter(t => t.status !== 'INACTIVE');
+    const activeTiers = (product.tieredPricing || []).filter(t => {
+      if (!t || t.status === 'INACTIVE') return false;
+      if (isStrictFleetProduct) {
+        const rawNett = t.supplierNett ?? t.nettPrice ?? t.netCostPerPax;
+        return typeof rawNett === 'number' && Number.isFinite(rawNett) && rawNett > 0;
+      }
+      return true;
+    });
     const sortedTiers = [...activeTiers].sort((a, b) => a.minPax - b.minPax);
     const targetVehicleId = (request as any).vehicleId || (request as any).fleetId;
 
@@ -1778,14 +1840,11 @@ export function calculateProductPrice(
         normalizeFleetConfiguratorCategory(product.category) ||
         'Transfers';
       const masterVeh = operationalMasterInventory.getVehicleById(targetVehicleId);
-      if (!masterVeh) {
+      const eligibility = evaluateVehicleEligibilityForProduct(masterVeh, product);
+      if (!masterVeh || !eligibility.eligible) {
         throw new Error(
-          `Vehicle ID "${targetVehicleId}" not found in Authoritative Operational Master Inventory.`
-        );
-      }
-      if (masterVeh.status !== 'ACTIVE') {
-        throw new Error(
-          `Vehicle "${masterVeh.name}" (${masterVeh.id}) is currently ${masterVeh.status} and cannot be priced.`
+          eligibility.reason ||
+            `Vehicle ID "${targetVehicleId}" is not an active eligible Fleet Vehicle for "${productRef}".`
         );
       }
       const pricingMatch = resolveVehicleCategoryPricingSource(
@@ -1800,10 +1859,12 @@ export function calculateProductPrice(
       if (!pricingMatch.hasCategoryPricing) {
         throw new Error(
           pricingMatch.missingPricingReason ||
-            `No ${strictCategory} pricing configured for ${masterVeh.name} on "${product.name}".`
+            `Pricing unavailable: No Product-Specific Capacity Pricing Tier configured on "${productRef}" [${strictCategory}] for ${masterVeh.name} (${masterVeh.id}).`
         );
       }
       matchingTierFound = pricingMatch.matchedTier;
+      matchedPricingTierId = pricingMatch.pricingTierId;
+      matchedPricingTierLabel = pricingMatch.matchedTierLabel;
       nativeCurrency = pricingMatch.nativeCurrency;
       vehiclesAllocated = quantity;
       rawTotalNetCostInNative = pricingMatch.unitNettNative * quantity;
@@ -1825,12 +1886,19 @@ export function calculateProductPrice(
           ? matchingTierFound.vehicleCount 
           : 1;
         vehiclesAllocated = tierVehicles * quantity;
+        matchedPricingTierId =
+          matchingTierFound.id ||
+          `${product.id}:${matchingTierFound.fleetId || 'tier'}:${matchingTierFound.minPax}-${matchingTierFound.maxPax}`;
+        matchedPricingTierLabel = `${matchingTierFound.fleetName || vehicleModel} (${matchingTierFound.minPax}–${matchingTierFound.maxPax} Pax)`;
         
-        if ((matchingTierFound as any).currency) {
-          nativeCurrency = currencyEngine.normalizeCurrencyCode((matchingTierFound as any).currency, nativeCurrency);
+        if ((matchingTierFound as any).currency || (matchingTierFound as any).nativeCurrency) {
+          nativeCurrency = currencyEngine.normalizeCurrencyCode(
+            (matchingTierFound as any).currency || (matchingTierFound as any).nativeCurrency,
+            nativeCurrency
+          );
         }
 
-        // Applicable price comes from the product capacity rule
+        // Applicable price comes strictly from the product capacity pricing tier
         const tierNett = matchingTierFound.supplierNett !== undefined 
           ? matchingTierFound.supplierNett 
           : (matchingTierFound.nettPrice !== undefined 
@@ -1840,10 +1908,17 @@ export function calculateProductPrice(
         rawTotalNetCostInNative = tierNett * quantity;
       } else {
         // totalOccupiedSeats exceeds configured tiers
-        // Determine required vehicles using the Product's configured capacity rules (NOT generic physical vehicle capacity)
+        // Determine required vehicles using the Product's configured capacity rules
         const highestTier = sortedTiers[sortedTiers.length - 1];
-        if ((highestTier as any).currency) {
-          nativeCurrency = currencyEngine.normalizeCurrencyCode((highestTier as any).currency, nativeCurrency);
+        matchedPricingTierId =
+          highestTier.id ||
+          `${product.id}:${highestTier.fleetId || 'tier'}:${highestTier.minPax}-${highestTier.maxPax}`;
+        matchedPricingTierLabel = `${highestTier.fleetName || vehicleModel} (${highestTier.minPax}–${highestTier.maxPax} Pax)`;
+        if ((highestTier as any).currency || (highestTier as any).nativeCurrency) {
+          nativeCurrency = currencyEngine.normalizeCurrencyCode(
+            (highestTier as any).currency || (highestTier as any).nativeCurrency,
+            nativeCurrency
+          );
         }
         const highestTierCapacity = highestTier.maxPax || genericPhysicalCapacity;
         const highestTierVehicles = highestTier.vehicleCount || 1;
@@ -1864,8 +1939,13 @@ export function calculateProductPrice(
         // Scale by vehicle units
         rawTotalNetCostInNative = Math.ceil(vehiclesAllocated / highestTierVehicles) * tierUnitCost;
       }
+    } else if (isStrictFleetProduct) {
+      // STRICT SINGLE SOURCE OF TRUTH: Do NOT fall back to vehicleConfig.unitVehicleNetCost, adultNetPrice, or hardcoded 500
+      throw new Error(
+        `Pricing unavailable: No Product-Specific Capacity Pricing Tiers configured for "${productRef}" [${product.category}]. Admin must configure capacity pricing tiers in Product Management.`
+      );
     } else {
-      // No tiered rules configured - calculate based on unit cost with generic physical capacity as last resort
+      // Non-fleet capacity categories (e.g. Yacht / Ferry) without tiered rules
       vehiclesAllocated = Math.max(quantity, Math.ceil(totalOccupiedSeats / genericPhysicalCapacity) * quantity);
       rawTotalNetCostInNative = vehiclesAllocated * unitVehicleNetCost;
     }
@@ -1884,7 +1964,7 @@ export function calculateProductPrice(
       occupiedSeats: totalOccupiedSeats,
       vehiclesAllocated,
       vehiclesRequired: vehiclesAllocated,
-      unitVehicleNetCost,
+      unitVehicleNetCost: vehiclesAllocated > 0 ? rawTotalNetCostInNative / vehiclesAllocated : unitVehicleNetCost,
       totalVehicleNetCost: rawTotalNetCostInNative,
       perPersonNetCost: perPersonNetInNative,
       capacityExceeded,
@@ -2503,6 +2583,8 @@ export function calculateProductPrice(
 
     // Master Pricing Source of Truth & Audit Fields
     rateId: authoritativeRateId || (product as any).rateId || 'RTE-DEF-001',
+    ...(matchedPricingTierId ? { matchedPricingTierId } : {}),
+    ...(matchedPricingTierLabel ? { matchedPricingTierLabel } : {}),
     rateVersion: authoritativeRateVersion || 1,
     rateEffectiveFrom: authoritativeRateFrom || product.validity?.validFrom || product.validityFrom || '2026-01-01',
     rateEffectiveTo: authoritativeRateTo || product.validity?.validTo || product.validityTo || '2026-12-31',
@@ -2655,25 +2737,23 @@ export function calculateMultiVehicleFleetPrice(
   allocations.forEach((alloc, idx) => {
     const qty = Math.max(1, Math.floor(Number(alloc.quantity) || 1));
     const masterVeh = operationalMasterInventory.getVehicleById(alloc.vehicleId);
-    if (!masterVeh) {
+    const eligibility = evaluateVehicleEligibilityForProduct(masterVeh, primaryProduct);
+    if (!masterVeh || !eligibility.eligible) {
       throw new Error(
-        `Vehicle ID "${alloc.vehicleId}" does not exist in Authoritative Operational Master Inventory.`
+        eligibility.reason ||
+          `Vehicle ID "${alloc.vehicleId}" is not an active eligible Fleet Vehicle for "${primaryProduct.name}".`
       );
     }
-    if (masterVeh.status !== 'ACTIVE') {
+
+    // STRICT SINGLE SOURCE OF TRUTH: Never substitute another product's pricing tiers
+    if (alloc.productId && alloc.productId !== primaryProduct.id) {
       throw new Error(
-        `Vehicle "${masterVeh.name}" (${masterVeh.id}) is currently ${masterVeh.status} and cannot be priced.`
+        `Strict Single Source of Truth violation: vehicle "${masterVeh.name}" (${masterVeh.id}) cannot use pricing from product "${alloc.productId}" while configuring "${primaryProduct.name}" (${primaryProduct.id}).`
       );
     }
 
     const cap = resolveAuthoritativeVehicleCapacity(masterVeh);
-    const lineProduct = resolveProductForFleetAllocation(alloc.productId, primaryProduct);
-    const lineProductCat = normalizeFleetConfiguratorCategory(lineProduct.category);
-    if (lineProductCat !== requiredCategory) {
-      throw new Error(
-        `Strict category isolation violation: vehicle "${masterVeh.name}" attempted to use "${lineProduct.category}" product "${lineProduct.name}" inside a "${requiredCategory}" configuration.`
-      );
-    }
+    const lineProduct = primaryProduct;
 
     const assignedPax =
       typeof alloc.assignedPassengers === 'number' && alloc.assignedPassengers >= 0
@@ -2733,7 +2813,8 @@ export function calculateMultiVehicleFleetPrice(
       productId: lineProduct.id,
       productName: lineProduct.name,
       productCategory: requiredCategory,
-      pricingTierId: alloc.pricingTierId,
+      pricingTierId: lineCalc.matchedPricingTierId || alloc.pricingTierId,
+      matchedTierLabel: lineCalc.matchedPricingTierLabel,
       nativeCurrency: lineNativeCurrency,
       currency: targetCurrency,
       unitSellingPriceNative: unitNativeSelling,

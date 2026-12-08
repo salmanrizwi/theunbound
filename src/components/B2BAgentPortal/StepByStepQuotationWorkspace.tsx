@@ -785,7 +785,7 @@ const Step4DayCard: React.FC<Step4DayCardProps> = React.memo(({
                             </span>
                           )}
                           <h4 className="text-xs sm:text-sm font-bold text-slate-900 truncate">
-                            {item.customTitle || item.title || item.product.name}
+                            {item.customTitle || (isRailQuoteItem(item) ? item.title : undefined) || item.product.name || item.title}
                           </h4>
                         </div>
 
@@ -941,7 +941,7 @@ const Step4DayCard: React.FC<Step4DayCardProps> = React.memo(({
                         <div
                           className="inline-flex items-center rounded-lg border border-slate-300 bg-white overflow-hidden divide-x divide-slate-200 shadow-2xs"
                           role="group"
-                          aria-label={`Reorder ${item.customTitle || item.title || item.product.name}`}
+                          aria-label={`Reorder ${item.customTitle || (isRailQuoteItem(item) ? item.title : undefined) || item.product.name || item.title}`}
                         >
                           <button
                             type="button"
@@ -3141,17 +3141,26 @@ const StepByStepQuotationWorkspaceBase: React.FC<StepByStepQuotationWorkspacePro
   };
 
   const handleQuickAddTransfer = (product: Product, movement?: any) => {
-    const totalPax = adultsCount + childrenCount;
-    const tierRes = resolveCapacityPricingTier({ product, passengerCount: totalPax });
+    const totalPax = Math.max(1, adultsCount + childrenCount);
+    const liveProduct =
+      AppDatabase.getInstance()
+        .getProducts()
+        .find(p => p.id === product.id) || product;
+    const tierRes = resolveCapacityPricingTier({ product: liveProduct, passengerCount: totalPax });
+    if (!tierRes.hasMatchedTier) {
+      // Strict Single Source of Truth: never add an unpriced Transfer silently — open configurator to show exact fleet/tier diagnostic
+      handleOpenConfigureTransfer(liveProduct, movement);
+      return;
+    }
     const vehiclesNeeded = tierRes.vehiclesRequired;
 
-    const fromText = movement?.fromName || product.fromHubName || 'Departure Hub';
-    const toText = movement?.toName || product.toHubName || 'Arrival Hub';
+    const fromText = movement?.fromName || liveProduct.fromHubName || 'Departure Hub';
+    const toText = movement?.toName || liveProduct.toHubName || 'Arrival Hub';
     const travelDate = movement?.suggestedDate || startDate || new Date().toISOString().split('T')[0];
 
-    const notes = `${fromText} ➔ ${toText} • ${vehiclesNeeded > 1 ? `${vehiclesNeeded} × Vehicles Allocated` : (tierRes.vehicleName || product.name)}`;
+    const notes = `${fromText} ➔ ${toText} • ${vehiclesNeeded > 1 ? `${vehiclesNeeded} × Vehicles Allocated` : (tierRes.vehicleName || liveProduct.name)}`;
 
-    addProductToQuote(product, {
+    addProductToQuote(liveProduct, {
       travelDate,
       adults: adultsCount,
       children: childrenCount,
@@ -3225,6 +3234,20 @@ const StepByStepQuotationWorkspaceBase: React.FC<StepByStepQuotationWorkspacePro
       availability: 'INSTANT',
       bookingRequiredDays: 1,
       cancellationPolicy: 'Free cancellation up to 24 hours prior.',
+      tieredPricing: [
+        {
+          id: `tier-custom-${Date.now()}`,
+          fleetName: customTransferForm.vehicleType,
+          minPax: 1,
+          maxPax: Math.max(1, customTransferForm.maxPax),
+          vehicleCount: 1,
+          currency: customTransferForm.currency,
+          supplierNett: net,
+          nettPrice: net,
+          netCostPerPax: net,
+          status: 'ACTIVE'
+        }
+      ],
       vehicleConfig: {
         vehicleName: customTransferForm.vehicleType,
         vehicleModel: customTransferForm.vehicleType,
@@ -5905,7 +5928,7 @@ const StepByStepQuotationWorkspaceBase: React.FC<StepByStepQuotationWorkspacePro
                                   )}
                                 </div>
                                 <h4 className="text-xs sm:text-sm font-bold text-slate-900 truncate mt-0.5">
-                                  {item.customTitle || item.title || item.product.name}
+                                  {item.customTitle || (isRailQuoteItem(item) ? item.title : undefined) || item.product.name || item.title}
                                 </h4>
                               </div>
                             </div>
@@ -5918,7 +5941,7 @@ const StepByStepQuotationWorkspaceBase: React.FC<StepByStepQuotationWorkspacePro
                                 <div
                                   className="inline-flex items-center rounded-lg border border-slate-300 bg-white overflow-hidden divide-x divide-slate-200 shadow-2xs"
                                   role="group"
-                                  aria-label={`Reorder ${item.customTitle || item.title || item.product.name}`}
+                                  aria-label={`Reorder ${item.customTitle || (isRailQuoteItem(item) ? item.title : undefined) || item.product.name || item.title}`}
                                 >
                                   <button
                                     type="button"

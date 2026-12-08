@@ -1208,22 +1208,45 @@ export const QuotationProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     preservedSnapshotCurrencyRef.current = null;
     // Enforce active destination check when adding new products in B2B Quote / Cart
     const db = AppDatabase.getInstance();
+    // Always resolve the latest authoritative saved Product record by its own exact product.id
+    // for catalog products (preserving synthetic manual hotels / custom hotel or visa objects).
+    const isSyntheticOrManualPayload =
+      Boolean(options?.isManualHotel) ||
+      product.accommodationType === 'manual' ||
+      Boolean((product as any).manualHotelDetails) ||
+      product.productType === 'HOTEL' ||
+      Boolean(options?.visaSnapshot);
+    const liveCatalogProduct =
+      !isSyntheticOrManualPayload && product?.id
+        ? db.getProductById(product.id)
+        : undefined;
+    const resolvedInputProduct: Product =
+      liveCatalogProduct && liveCatalogProduct.id === product.id
+        ? {
+            ...product,
+            ...liveCatalogProduct,
+            id: liveCatalogProduct.id,
+            name: liveCatalogProduct.name,
+            title: liveCatalogProduct.name
+          }
+        : product;
     const deletedSet = db.getDeletedEntityIds();
     const visIndex = buildDestinationVisibilityIndex(db.getDestinations(), db.getCityHubs(), deletedSet);
     const prodDestId =
-      resolveDestinationIdToken(product.destinationId, visIndex) ||
-      resolveDestinationIdToken(product.destinationName, visIndex) ||
-      resolveDestinationIdToken((product as any).destination, visIndex) ||
-      resolveDestinationIdToken(product.country, visIndex) ||
-      resolveHubParentDestinationId((product as any).hubId || product.city || options?.hubId, visIndex);
+      resolveDestinationIdToken(resolvedInputProduct.destinationId, visIndex) ||
+      resolveDestinationIdToken(resolvedInputProduct.destinationName, visIndex) ||
+      resolveDestinationIdToken((resolvedInputProduct as any).destination, visIndex) ||
+      resolveDestinationIdToken(resolvedInputProduct.country, visIndex) ||
+      resolveHubParentDestinationId((resolvedInputProduct as any).hubId || resolvedInputProduct.city || options?.hubId, visIndex);
 
     if (!prodDestId || !visIndex.activeDestinationIds.has(prodDestId)) {
-      const msg = `"${product.name || 'This service'}" cannot be added because its destination is not currently Active.`;
+      const msg = `"${resolvedInputProduct.name || 'This service'}" cannot be added because its destination is not currently Active.`;
       setDestinationVisibilityError(msg);
-      console.warn('[QuotationContext] Blocked adding item from non-active destination:', product.name, prodDestId);
+      console.warn('[QuotationContext] Blocked adding item from non-active destination:', resolvedInputProduct.name, prodDestId);
       return;
     }
     setDestinationVisibilityError(null);
+    product = resolvedInputProduct;
 
     const adults = options?.adults ?? Math.max(1, product.minPax);
     const children = options?.children ?? 0;

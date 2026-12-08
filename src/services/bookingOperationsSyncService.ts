@@ -274,12 +274,22 @@ const ACCOMMODATION_KEYWORDS = [
 ];
 
 export function isTransportServiceCategory(item: Partial<BookingItem>): boolean {
+  const itemAny = item as any;
+  if (
+    (Array.isArray(itemAny.fleetAllocations) && itemAny.fleetAllocations.length > 0) ||
+    (Array.isArray(itemAny.fleetSnapshot?.selectedVehicles) && itemAny.fleetSnapshot.selectedVehicles.length > 0) ||
+    (Array.isArray(itemAny.configuration_snapshot?.fleetAllocations) && itemAny.configuration_snapshot.fleetAllocations.length > 0)
+  ) {
+    return true;
+  }
+
   const cat = String(item.category || '').toLowerCase();
   const type = String(item.service_type || item.productType || item.itemType || '').toLowerCase();
   const name = String(item.productName || item.title || '').toLowerCase();
   const supType = String(item.supplierType || '').toLowerCase();
 
   if (supType === 'transport') return true;
+  if (cat.includes('private tour') || type.includes('private_tour')) return true;
   if (item.serviceTransferDetails && (item.serviceTransferDetails.vehicleType || item.serviceTransferDetails.pickupPoint)) {
     return true;
   }
@@ -2852,8 +2862,11 @@ export function buildBookingItemFromQuoteItem(params: {
     category: resolvedCat.sourceCategoryLabel || item.product?.category || item.category,
     productType: item.product?.productType,
     service_type: item.service_type,
-    categoryId: resolvedCat.categoryId
-  } as BookingItem) || resolvedCat.categoryId === 'TRANSFER';
+    categoryId: resolvedCat.categoryId,
+    fleetAllocations: itemAny.fleetAllocations,
+    fleetSnapshot: itemAny.fleetSnapshot || cfg.fleetSnapshot,
+    configuration_snapshot: cfg
+  } as any) || resolvedCat.categoryId === 'TRANSFER';
 
   const quoteFleetAllocations: any[] = isTransport
     ? (Array.isArray(itemAny.fleetAllocations) && itemAny.fleetAllocations.length > 0
@@ -3007,7 +3020,7 @@ export function buildBookingItemFromQuoteItem(params: {
     id: stableItemId,
     serviceItemId: stableItemId,
     productId: item.product?.id || item.productId || 'prod-custom',
-    productName: item.customTitle || item.title || item.product?.name || item.productName || 'Custom Travel Service',
+    productName: item.customTitle || item.product?.name || item.productName || item.title || 'Custom Travel Service',
     productSku: item.product?.sku || 'SKU-CUSTOM',
     destination: destination || 'Destination',
     destinationName: destination || 'Destination',
@@ -3045,8 +3058,16 @@ export function buildBookingItemFromQuoteItem(params: {
     ...(vehicleSeaterCapacity !== undefined ? { vehicleSeaterCapacity } : {}),
     ...(vehicleCount !== undefined ? { vehicleCount } : {}),
     ...(luggageCapacity ? { luggageCapacity } : {}),
-    ...(quoteFleetAllocations.length > 0 ? { fleetAllocations: quoteFleetAllocations } : {}),
-    ...(itemAny.fleetSnapshot ? { fleetSnapshot: itemAny.fleetSnapshot } : {}),
+    ...(quoteFleetAllocations.length > 0
+      ? { fleetAllocations: JSON.parse(JSON.stringify(quoteFleetAllocations)) }
+      : {}),
+    ...((itemAny.fleetSnapshot || cfg.fleetSnapshot || itemAny.metadata?.fleetSnapshot)
+      ? {
+          fleetSnapshot: JSON.parse(
+            JSON.stringify(itemAny.fleetSnapshot || cfg.fleetSnapshot || itemAny.metadata?.fleetSnapshot)
+          )
+        }
+      : {}),
     ...(ticketTierId ? { ticketTierId } : {}),
     ...(ticketTierName ? { ticketTierName } : {}),
     ...(ticketTierDescription ? { ticketTierDescription } : {}),

@@ -18,6 +18,7 @@ import { canUserViewInternalCostBreakdown } from './permissionEngine';
 import { MasterDataService } from './masterDataService';
 import { fetchWithTimeout } from '../utils/networkTimeout';
 import { cleanForFirestore } from './db';
+import { resolveAuthoritativeCategory, syncConfigurationIdentityFields } from './configuratorCore';
 import type {
   Product,
   User,
@@ -245,6 +246,7 @@ export async function executeSaveProductAsync(
   canonicalImageService.extractAllImagesFromRecord(verifiedProd, 'PRODUCT', verifiedProd.id);
   canonicalImageService.notify();
   dbHost.setItem('products', products);
+  dbHost.productLookupCache = null;
   dbHost.syncAuthoritativeMarginCacheFromProduct(verifiedProd, prev, user, 'PRODUCT_MANAGEMENT', true);
   pricingCache.clearAll();
   return verifiedProd;
@@ -275,9 +277,39 @@ export async function executeDuplicateProductAsync(
   }
 
   const newName = `${product.name} (Copy)`;
-  const newTitle = `${product.title || product.name} (Copy)`;
-  const baseSlug = product.slug || (product.name || 'product').toLowerCase().replace(/[^a-z0-9]+/g, '-');
-  const newSlug = `${baseSlug}-copy-${Date.now().toString().slice(-4)}`;
+  const newTitle = newName;
+  const baseSlug = (product.name || 'product')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/(^-|-$)/g, '');
+  const newSlug = `${baseSlug || 'product'}-copy-${Date.now().toString().slice(-4)}`;
+
+  const clonedRestaurantConfig = product.restaurantConfig
+    ? JSON.parse(JSON.stringify(product.restaurantConfig))
+    : undefined;
+  if (clonedRestaurantConfig && typeof clonedRestaurantConfig === 'object' && 'restaurantName' in clonedRestaurantConfig) {
+    clonedRestaurantConfig.restaurantName = newName;
+  }
+
+  const authoritativeCat = resolveAuthoritativeCategory(product);
+  const clonedConfig = product.configuration
+    ? (() => {
+        const rawCfg = JSON.parse(JSON.stringify(product.configuration));
+        return {
+          ...rawCfg,
+          configuration_id: `cfg-dup-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+          product_id: newId,
+          configuration_version: 1,
+          created_at: nowIso,
+          updated_at: nowIso,
+          configuration_data: syncConfigurationIdentityFields(
+            authoritativeCat,
+            { ...product, id: newId, name: newName },
+            rawCfg.configuration_data || {}
+          )
+        };
+      })()
+    : undefined;
 
   const duplicated: Product = {
     ...product,
@@ -287,6 +319,8 @@ export async function executeDuplicateProductAsync(
     name: newName,
     title: newTitle,
     slug: newSlug,
+    duplicatedFromProductId: product.id,
+    ...((product as any).restaurantName !== undefined ? { restaurantName: newName } : {}),
     operatingDays: Array.isArray(product.operatingDays) ? [...product.operatingDays] : ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'],
     images: cleanImages.length > 0 ? [...cleanImages] : [],
     inclusions: Array.isArray(product.inclusions) ? [...product.inclusions] : [],
@@ -297,17 +331,18 @@ export async function executeDuplicateProductAsync(
     vehicleConfig: product.vehicleConfig ? JSON.parse(JSON.stringify(product.vehicleConfig)) : undefined,
     tieredPricing: Array.isArray(product.tieredPricing) ? JSON.parse(JSON.stringify(product.tieredPricing)) : [],
     capacityTiers: Array.isArray(product.capacityTiers) ? JSON.parse(JSON.stringify(product.capacityTiers)) : undefined,
-    restaurantConfig: product.restaurantConfig ? JSON.parse(JSON.stringify(product.restaurantConfig)) : undefined,
+    restaurantConfig: clonedRestaurantConfig,
     ticketConfig: product.ticketConfig ? JSON.parse(JSON.stringify(product.ticketConfig)) : undefined,
     guideConfig: product.guideConfig ? JSON.parse(JSON.stringify(product.guideConfig)) : undefined,
     ferryConfig: product.ferryConfig ? JSON.parse(JSON.stringify(product.ferryConfig)) : undefined,
+    upsells: Array.isArray(product.upsells) ? JSON.parse(JSON.stringify(product.upsells)) : undefined,
     optionalUpgradeProductIds: Array.isArray(product.optionalUpgradeProductIds) ? [...product.optionalUpgradeProductIds] : [],
     destinationIds: Array.isArray(product.destinationIds) ? [...product.destinationIds] : (product.destinationId ? [product.destinationId] : []),
     regionIds: Array.isArray(product.regionIds) ? [...product.regionIds] : (product.regionId ? [product.regionId] : []),
     regionNames: Array.isArray(product.regionNames) ? [...product.regionNames] : (product.regionName ? [product.regionName] : []),
     hubIds: Array.isArray(product.hubIds) ? [...product.hubIds] : (product.hubId ? [product.hubId] : []),
     hubNames: Array.isArray(product.hubNames) ? [...product.hubNames] : (product.city ? [product.city] : []),
-    configuration: product.configuration ? JSON.parse(JSON.stringify(product.configuration)) : undefined,
+    configuration: clonedConfig,
     heroImage: primaryUrl,
     imageUrl: primaryUrl,
     primaryImageId: primaryUrl ? canonicalImageService.computeImageId('PRODUCT', newId, 'PRIMARY') : null,

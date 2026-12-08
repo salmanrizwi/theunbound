@@ -88,8 +88,39 @@ export const TransferConfigurator: React.FC<TransferConfiguratorProps> = ({
   const { currency, addProductToQuote, updateQuoteItem, agencyPricingOverride } = useQuotation();
   const { user } = useAuth();
 
-  const product: Product = itemOrProduct?.product || itemOrProduct;
+  const propProduct: Product = itemOrProduct?.product || itemOrProduct;
   const isEditing = Boolean(existingQuoteItemId);
+
+  // Real-time subscription to Updated Fleet Vehicle records & Product-Specific Capacity Pricing Tiers
+  const [catalogRevision, setCatalogRevision] = useState(0);
+  useEffect(() => {
+    if (!isOpen) return;
+    const db = AppDatabase.getInstance();
+    let mounted = true;
+    const unsub = db.subscribe(() => {
+      if (mounted) setCatalogRevision(r => r + 1);
+    });
+    void Promise.allSettled([
+      db.ensureCollectionSynced('master_vehicles', 'master_vehicles'),
+      db.ensureCollectionSynced('products', 'products')
+    ]).then(() => {
+      if (mounted) setCatalogRevision(r => r + 1);
+    });
+    return () => {
+      mounted = false;
+      unsub();
+    };
+  }, [isOpen]);
+
+  // Always resolve the latest published product record so Admin edits to Product-Specific Capacity Pricing Tiers
+  // reflect immediately for new configurations without stale cached tiers.
+  const product: Product = useMemo(() => {
+    if (!propProduct?.id) return propProduct;
+    const live = AppDatabase.getInstance()
+      .getProducts()
+      .find(p => p.id === propProduct.id);
+    return live || propProduct;
+  }, [propProduct, catalogRevision]);
 
   const existingConfig =
     (itemOrProduct as any)?.configuration_snapshot ||
@@ -154,7 +185,7 @@ export const TransferConfigurator: React.FC<TransferConfiguratorProps> = ({
   const destinationHubName =
     product?.toHubName || (product?.toHubId ? `Hub: ${product.toHubId}` : 'Destination Hub');
 
-  // Authoritative Master Fleet + Strict Transfers Category Pricing
+  // Authoritative Updated Fleet Vehicles + Strict Product-Specific Transfers Capacity Pricing Tiers
   const eligibleResult = useMemo(() => {
     if (!product) {
       return {
@@ -166,9 +197,8 @@ export const TransferConfigurator: React.FC<TransferConfiguratorProps> = ({
         inactiveVehicleWarnings: []
       };
     }
-    const allProducts = AppDatabase.getInstance().getProducts();
-    return getEligibleFleetForConfigurator(product, 'Transfers', { allProducts });
-  }, [product]);
+    return getEligibleFleetForConfigurator(product, 'Transfers');
+  }, [product, catalogRevision]);
 
   // Central Pricing Engine function (role-aware: strips nett for B2B Agents)
   const pricingFn = user?.role === 'B2B_AGENT' ? calculateProductPriceForAgent : calculateProductPrice;
@@ -349,20 +379,28 @@ export const TransferConfigurator: React.FC<TransferConfiguratorProps> = ({
     return [];
   });
 
-  // Automatic upward AND downward vehicle-tier / fleet-combination switching when pax changes
+  // Automatic upward AND downward vehicle-tier / fleet-combination switching when pax or live fleet changes
   useEffect(() => {
     if (allocationMode === 'AUTO_RECOMMENDED') {
       if (recommendation.recommended) {
         setAllocations(recommendation.recommended.allocations);
+      } else {
+        setAllocations([]);
       }
     } else {
-      // Preserve deliberate manual override, updating passenger distribution cleanly to match new totalPax
+      // Preserve deliberate manual override while refreshing capacities/tiers from live Updated Fleet Vehicles
       setAllocations(prev => {
         if (prev.length === 0) return prev;
-        return distributePassengersAcrossFleet(prev, totalPax);
+        const refreshed = prev.map(a => {
+          const liveOpt = eligibleResult.eligibleVehicles.find(o => o.vehicle.id === a.vehicleId);
+          return liveOpt
+            ? buildAllocationItemFromOption(liveOpt, a.quantity, a.assignedPassengers)
+            : a;
+        });
+        return distributePassengersAcrossFleet(refreshed, totalPax);
       });
     }
-  }, [totalPax, allocationMode, recommendation.recommended]);
+  }, [totalPax, allocationMode, recommendation.recommended, eligibleResult.eligibleVehicles]);
 
   // Handlers for multi-vehicle management
   const handleSelectCombination = useCallback(
@@ -602,6 +640,7 @@ export const TransferConfigurator: React.FC<TransferConfiguratorProps> = ({
       currency: pricing.currency,
       nativeCurrency: pricing.calcResult?.nativeCurrency || product.currency,
       fxDetails: pricing.calcResult?.fxDetails,
+      marginMode: pricing.calcResult?.activeMarginMode,
       allocationMode,
       pricingConfigVersion: (product as any).marginConfigVersion || (product as any).version || 1
     });

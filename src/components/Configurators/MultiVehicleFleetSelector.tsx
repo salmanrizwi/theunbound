@@ -189,8 +189,8 @@ export const MultiVehicleFleetSelector: React.FC<MultiVehicleFleetSelectorProps>
         </div>
       </div>
 
-      {/* Recommended Combination Banner */}
-      {recommendation.recommended && (
+      {/* Recommended Combination Banner OR Explicit Pricing Unavailable Diagnostic */}
+      {recommendation.recommended ? (
         <div className={`rounded-xl border p-3 space-y-2 ${accentBorderActive}`}>
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
             <div className="min-w-0">
@@ -267,6 +267,24 @@ export const MultiVehicleFleetSelector: React.FC<MultiVehicleFleetSelectorProps>
                 })}
               </div>
             </div>
+          )}
+        </div>
+      ) : (
+        <div className="rounded-xl border border-rose-300 bg-rose-50/90 p-3 space-y-1.5 text-xs text-rose-900">
+          <div className="flex items-center gap-1.5 font-bold text-rose-800">
+            <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0" />
+            <span>Pricing Unavailable — Product-Specific Capacity Pricing Required</span>
+          </div>
+          {recommendation.unavailableReasons.length > 0 ? (
+            <ul className="list-disc pl-4 space-y-0.5 text-[11px] text-rose-800">
+              {recommendation.unavailableReasons.map((reason, idx) => (
+                <li key={idx}>{reason}</li>
+              ))}
+            </ul>
+          ) : (
+            <p className="text-[11px] text-rose-800">
+              No active eligible Fleet Vehicle has a configured {category} Product-Specific Capacity Pricing Tier on this product for {totalPassengers} passengers. Please ask Admin to configure pricing tiers in Product Management.
+            </p>
           )}
         </div>
       )}
@@ -627,6 +645,16 @@ export const MultiVehicleFleetSelector: React.FC<MultiVehicleFleetSelectorProps>
           <div>
             <span className="font-bold">Unmapped Product Tier Reference: </span>
             <span>{eligibleResult.orphanVehicleWarnings[0]}</span>
+          </div>
+        </div>
+      )}
+
+      {eligibleResult.inactiveVehicleWarnings.length > 0 && (
+        <div className="bg-slate-50 border border-slate-200 rounded-xl p-2.5 flex items-start gap-2 text-[11px] text-slate-600">
+          <Info className="w-3.5 h-3.5 text-slate-500 shrink-0 mt-0.5" />
+          <div>
+            <span className="font-semibold text-slate-700">Excluded Fleet Record: </span>
+            <span>{eligibleResult.inactiveVehicleWarnings[0]}</span>
           </div>
         </div>
       )}
