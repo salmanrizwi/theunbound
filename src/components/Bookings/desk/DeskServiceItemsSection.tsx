@@ -1284,47 +1284,51 @@ export const DeskServiceItemsSection: React.FC<DeskServiceItemsSectionProps> = (
         </div>
       )}
 
-      {/* Internal Financial Reconciliation Summary Strip (Internal Admin/Ops/Finance ONLY) */}
+      {/* Internal Commercial Reconciliation Summary Strip (Internal Admin/Ops/Finance ONLY) */}
       {isInternal && (
-        <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
-          <div className="bg-white rounded-2xl p-4 border border-slate-200 shadow-xs">
-            <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400 block">
-              Total Net Cost (Internal • {summaryCurrency})
+        <div className="grid grid-cols-2 xl:grid-cols-4 gap-3.5">
+          <div className="bg-white rounded-2xl p-4 border border-slate-200">
+            <span className="text-[11px] font-medium text-slate-500 block">
+              Supplier Net Cost ({summaryCurrency})
             </span>
-            <div className="text-base font-black font-mono text-slate-900 mt-0.5">
+            <div className="text-base sm:text-lg font-semibold font-mono tabular-nums text-slate-900 mt-1">
               {financialTotals.fxBlocked ? (
                 <span className="text-amber-700 text-xs font-sans">FX Rate Unavailable</span>
               ) : (
                 formatCurrency(financialTotals.totalNet, summaryCurrency)
               )}
             </div>
-            {financialTotals.missingNetCount > 0 && (
-              <span className="text-[10px] font-bold text-amber-700 mt-0.5 block">
-                {financialTotals.missingNetCount} item(s) missing Net Price
+            {financialTotals.missingNetCount > 0 ? (
+              <span className="text-[11px] font-medium text-amber-700 mt-1 block">
+                {financialTotals.missingNetCount} item(s) missing net cost
               </span>
+            ) : (
+              <span className="text-[11px] text-slate-400 mt-1 block">Internal supplier buy</span>
             )}
           </div>
-          <div className="bg-white rounded-2xl p-4 border border-slate-200 shadow-xs">
-            <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400 block">
-              Total Selling Price (Customer • {summaryCurrency})
+
+          <div className="bg-white rounded-2xl p-4 border border-slate-200">
+            <span className="text-[11px] font-medium text-slate-500 block">
+              Customer Selling Total ({summaryCurrency})
             </span>
-            <div className="text-base font-black font-mono text-slate-900 mt-0.5">
+            <div className="text-base sm:text-lg font-semibold font-mono tabular-nums text-slate-900 mt-1">
               {financialTotals.fxBlocked ? (
                 <span className="text-amber-700 text-xs font-sans">FX Rate Unavailable</span>
               ) : (
                 formatCurrency(financialTotals.totalSelling, summaryCurrency)
               )}
             </div>
-            <span className="text-[10px] text-slate-400 mt-0.5 block">
-              Showing {filteredItems.length} of {items.length} Service Item(s) • Quotation Sequence
+            <span className="text-[11px] text-slate-400 mt-1 block tabular-nums">
+              {filteredItems.length} of {items.length} service item(s)
             </span>
           </div>
-          <div className="bg-white rounded-2xl p-4 border border-slate-200 shadow-xs">
-            <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400 block">
-              Total Margin Amount ({summaryCurrency})
+
+          <div className="bg-white rounded-2xl p-4 border border-slate-200">
+            <span className="text-[11px] font-medium text-slate-500 block">
+              Estimated Margin ({summaryCurrency})
             </span>
             <div
-              className={`text-base font-black font-mono mt-0.5 ${
+              className={`text-base sm:text-lg font-semibold font-mono tabular-nums mt-1 ${
                 financialTotals.totalMargin >= 0 ? 'text-emerald-700' : 'text-rose-600'
               }`}
             >
@@ -1334,16 +1338,17 @@ export const DeskServiceItemsSection: React.FC<DeskServiceItemsSectionProps> = (
                 formatCurrency(financialTotals.totalMargin, summaryCurrency)
               )}
             </div>
-            <span className="text-[10px] text-slate-400 mt-0.5 block">
-              Selling Price − Net Price
+            <span className="text-[11px] text-slate-400 mt-1 block">
+              Selling minus supplier cost
             </span>
           </div>
-          <div className="bg-white rounded-2xl p-4 border border-slate-200 shadow-xs">
-            <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400 block">
+
+          <div className="bg-white rounded-2xl p-4 border border-slate-200">
+            <span className="text-[11px] font-medium text-slate-500 block">
               Margin Percentage
             </span>
             <div
-              className={`text-base font-black font-mono mt-0.5 ${
+              className={`text-base sm:text-lg font-semibold font-mono tabular-nums mt-1 ${
                 (financialTotals.marginPercent ?? 0) >= 0 ? 'text-emerald-700' : 'text-rose-600'
               }`}
             >
@@ -1353,7 +1358,7 @@ export const DeskServiceItemsSection: React.FC<DeskServiceItemsSectionProps> = (
                 ? `${financialTotals.marginPercent.toFixed(2)}%`
                 : '—'}
             </div>
-            <span className="text-[10px] text-slate-400 mt-0.5 block">
+            <span className="text-[11px] text-slate-400 mt-1 block">
               (Margin ÷ Net Cost) × 100
             </span>
           </div>
@@ -1361,7 +1366,7 @@ export const DeskServiceItemsSection: React.FC<DeskServiceItemsSectionProps> = (
       )}
 
       {/* Top Controls: Search, Authoritative Category Filter, Combined Filters & Add Item */}
-      <div className="bg-white rounded-3xl p-4 border border-slate-200 shadow-xs space-y-3">
+      <div className="bg-white rounded-2xl p-4 border border-slate-200 space-y-3">
         <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
           <div className="flex flex-wrap items-center gap-2 flex-1">
             {/* Search Box */}
@@ -1372,7 +1377,7 @@ export const DeskServiceItemsSection: React.FC<DeskServiceItemsSectionProps> = (
                 placeholder="Search services, IDs, hotels, hubs, suppliers..."
                 value={searchQuery}
                 onChange={e => setSearchQuery(e.target.value)}
-                className="w-full pl-9 pr-3.5 py-2 rounded-xl bg-slate-50 border border-slate-200 text-xs focus:outline-none focus:border-[#008f77] focus:ring-1 focus:ring-[#008f77]"
+                className="w-full pl-9 pr-3.5 py-2 rounded-xl bg-slate-50 border border-slate-200 text-xs focus:outline-none focus:border-[#008972] focus:ring-1 focus:ring-[#008972]"
               />
             </div>
 

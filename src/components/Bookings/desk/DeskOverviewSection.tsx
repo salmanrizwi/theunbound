@@ -420,213 +420,35 @@ export const DeskOverviewSection: React.FC<DeskOverviewSectionProps> = ({
   };
 
   return (
-    <div id="desk-overview-section" className="space-y-6">
+    <div id="desk-overview-section" className="space-y-5">
       {actionFeedback && (
         <div
-          className={`p-3.5 rounded-2xl border text-xs flex items-center justify-between gap-3 ${
+          className={`px-4 py-3 rounded-xl border text-xs flex items-center justify-between gap-3 ${
             actionFeedback.type === 'success'
               ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
               : 'bg-rose-50 border-rose-200 text-rose-900'
           }`}
         >
-          <span className="font-semibold">{actionFeedback.message}</span>
+          <span className="font-medium">{actionFeedback.message}</span>
           <button
             type="button"
             onClick={() => setActionFeedback(null)}
-            className="text-xs font-bold underline cursor-pointer shrink-0"
+            className="text-xs font-semibold underline cursor-pointer shrink-0"
           >
             Dismiss
           </button>
         </div>
       )}
 
-      {/* 0. ADMIN BOOKING STATUS, OVERRIDE & LIFECYCLE CONTROL PANEL (INTERNAL ONLY) */}
-      {isInternal && (
-        <div
-          id="admin-booking-lifecycle-panel"
-          className="bg-white rounded-3xl p-6 border border-slate-200 shadow-xs space-y-5"
-        >
-          <div className="flex flex-col md:flex-row md:items-center justify-between gap-3 pb-4 border-b border-slate-100">
-            <div>
-              <div className="flex flex-wrap items-center gap-2">
-                <h3 className="text-xs font-black uppercase tracking-wider text-slate-900 flex items-center gap-1.5">
-                  <ShieldCheck className="w-4 h-4 text-[#008f77]" />
-                  <span>Admin Booking Status &amp; Lifecycle Control</span>
-                </h3>
-                <span
-                  className={`px-2.5 py-0.5 rounded-full text-[10px] font-bold border ${
-                    booking.status === 'CONFIRMED'
-                      ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
-                      : booking.status === 'CANCELLED'
-                      ? 'bg-rose-50 text-rose-800 border-rose-200'
-                      : 'bg-amber-50 text-amber-800 border-amber-200'
-                  }`}
-                >
-                  Current Status: {booking.status}
-                </span>
-                <span
-                  className={`px-2.5 py-0.5 rounded-full text-[10px] font-bold border inline-flex items-center gap-1 ${
-                    manualOverrideActive
-                      ? 'bg-indigo-50 text-indigo-800 border-indigo-200'
-                      : 'bg-teal-50 text-[#008f77] border-teal-200'
-                  }`}
-                >
-                  {manualOverrideActive ? <Lock className="w-3 h-3" /> : <Unlock className="w-3 h-3" />}
-                  {manualOverrideActive ? 'Manual Override Active (Protected)' : 'Automatic Workflow Mode'}
-                </span>
-              </div>
-              {manualOverrideActive && (
-                <p className="text-[11px] text-indigo-800 mt-1.5">
-                  Manually set by <strong>{booking.manualStatusOverrideByName || 'Admin'}</strong>
-                  {booking.manualStatusOverrideAt
-                    ? ` on ${new Date(booking.manualStatusOverrideAt).toLocaleString()}`
-                    : ''}.
-                  {booking.manualStatusOverrideReason
-                    ? ` Reason: "${booking.manualStatusOverrideReason}".`
-                    : ''}{' '}
-                  System events (payments, supplier confirmations, scheduled jobs) will not overwrite this status until released.
-                </p>
-              )}
-            </div>
-
-            <div className="flex flex-wrap items-center gap-2">
-              <button
-                type="button"
-                onClick={handleOpenStatusHistoryModal}
-                className="px-3 py-1.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
-              >
-                <History className="w-3.5 h-3.5" />
-                <span>Status History ({(booking.statusHistory || []).length})</span>
-              </button>
-
-              {manualOverrideActive && lifecyclePerms.canReleaseOverride && (
-                <button
-                  type="button"
-                  id="btn-release-status-override"
-                  onClick={() => setIsReleaseOverrideModalOpen(true)}
-                  className="px-3 py-1.5 rounded-xl bg-indigo-50 hover:bg-indigo-100 text-indigo-800 border border-indigo-200 text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
-                >
-                  <Unlock className="w-3.5 h-3.5" />
-                  <span>Resume Automatic Status Updates</span>
-                </button>
-              )}
-            </div>
-          </div>
-
-          <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-end">
-            {/* Manual Status Update Form */}
-            {lifecyclePerms.canManageStatus && (
-              <div className="lg:col-span-7 grid grid-cols-1 sm:grid-cols-12 gap-3 items-end">
-                <div className="sm:col-span-4">
-                  <label className="text-[10px] font-bold uppercase text-slate-500 block mb-1">
-                    Select Booking Status
-                  </label>
-                  <select
-                    id="select-admin-booking-status"
-                    value={newStatus}
-                    onChange={(e) => setNewStatus(e.target.value as BookingStatus)}
-                    className="w-full px-3 py-2 rounded-xl bg-slate-50 border border-slate-200 text-xs font-bold text-slate-900 focus:outline-none focus:border-[#008f77]"
-                  >
-                    {VALID_BOOKING_STATUSES.map(st => (
-                      <option key={st.value} value={st.value}>
-                        {st.label} ({st.value})
-                      </option>
-                    ))}
-                  </select>
-                </div>
-                <div className="sm:col-span-5">
-                  <label className="text-[10px] font-bold uppercase text-slate-500 block mb-1">
-                    Internal Reason / Note (Optional)
-                  </label>
-                  <input
-                    id="input-admin-status-reason"
-                    type="text"
-                    value={statusReason}
-                    onChange={(e) => setStatusReason(e.target.value)}
-                    placeholder="e.g. Verified offline via supplier contract..."
-                    className="w-full px-3 py-2 rounded-xl bg-slate-50 border border-slate-200 text-xs text-slate-900 focus:outline-none focus:border-[#008f77]"
-                  />
-                </div>
-                <div className="sm:col-span-3">
-                  <button
-                    type="button"
-                    id="btn-update-booking-status"
-                    onClick={handleOpenStatusConfirmModal}
-                    className="w-full px-3.5 py-2 rounded-xl bg-[#008f77] hover:bg-[#00705d] text-white text-xs font-bold cursor-pointer transition-colors"
-                  >
-                    Update Status
-                  </button>
-                </div>
-              </div>
-            )}
-
-            {/* Archive / Restore / Delete Actions */}
-            <div className={`${lifecyclePerms.canManageStatus ? 'lg:col-span-5' : 'lg:col-span-12'} flex flex-wrap items-center justify-start lg:justify-end gap-2`}>
-              {!booking.isArchived && !booking.isDeleted && lifecyclePerms.canArchiveBooking && (
-                <button
-                  type="button"
-                  id="btn-archive-booking"
-                  onClick={() => {
-                    setArchiveReasonInput('');
-                    setIsArchiveModalOpen(true);
-                  }}
-                  className="px-3.5 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-800 border border-slate-300 text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
-                >
-                  <Archive className="w-3.5 h-3.5" />
-                  <span>Archive Booking</span>
-                </button>
-              )}
-
-              {booking.isArchived && !booking.isDeleted && lifecyclePerms.canRestoreArchivedBooking && (
-                <button
-                  type="button"
-                  id="btn-restore-archived-booking"
-                  onClick={() => setIsRestoreArchiveModalOpen(true)}
-                  className="px-3.5 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
-                >
-                  <RotateCcw className="w-3.5 h-3.5" />
-                  <span>Restore Archived Booking</span>
-                </button>
-              )}
-
-              {booking.isDeleted && lifecyclePerms.canRestoreDeletedBooking && (
-                <button
-                  type="button"
-                  id="btn-restore-deleted-booking"
-                  onClick={() => setIsRestoreDeletedModalOpen(true)}
-                  className="px-3.5 py-2 rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
-                >
-                  <RotateCcw className="w-3.5 h-3.5" />
-                  <span>Restore Deleted Booking</span>
-                </button>
-              )}
-
-              {(!booking.isDeleted && lifecyclePerms.canSoftDeleteBooking) ||
-              (booking.isDeleted && lifecyclePerms.canHardDeleteBooking) ? (
-                <button
-                  type="button"
-                  id="btn-delete-booking"
-                  onClick={handleOpenDeleteWorkflow}
-                  className="px-3.5 py-2 rounded-xl bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
-                >
-                  <Trash2 className="w-3.5 h-3.5" />
-                  <span>Delete Booking</span>
-                </button>
-              ) : null}
-            </div>
-          </div>
-        </div>
-      )}
-
       {/* 0b. B2B AGENT SUBMITTED READ-ONLY BANNER */}
       {isExternal && isSubmitted && (
-        <div className="p-4 rounded-2xl bg-sky-50 border border-sky-200 text-sky-950 flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-xs">
+        <div className="p-4 rounded-2xl bg-sky-50 border border-sky-200 text-sky-950 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <div className="flex items-center gap-3">
             <div className="p-2 rounded-xl bg-sky-100 text-sky-700 shrink-0">
-              <Lock className="w-5 h-5" />
+              <Lock className="w-4 h-4" />
             </div>
             <div>
-              <h4 className="text-xs font-black uppercase tracking-wider text-sky-900">
+              <h4 className="text-xs font-semibold text-sky-900">
                 Submitted Booking (Read-Only)
               </h4>
               <p className="text-xs text-sky-800 mt-0.5">
@@ -635,8 +457,9 @@ export const DeskOverviewSection: React.FC<DeskOverviewSectionProps> = ({
             </div>
           </div>
           <button
+            type="button"
             onClick={() => onNavigateToSection('PASSENGERS')}
-            className="px-3.5 py-2 bg-sky-600 hover:bg-sky-700 text-white rounded-xl text-xs font-bold shrink-0 transition-colors cursor-pointer self-start sm:self-center flex items-center gap-1.5"
+            className="px-3.5 py-2 bg-sky-600 hover:bg-sky-700 text-white rounded-xl text-xs font-semibold shrink-0 transition-colors cursor-pointer self-start sm:self-center flex items-center gap-1.5"
           >
             <span>Upload Documents</span>
             <ArrowRight className="w-3.5 h-3.5" />
@@ -646,16 +469,16 @@ export const DeskOverviewSection: React.FC<DeskOverviewSectionProps> = ({
 
       {/* 1. KEY OPERATIONAL READINESS / DOCUMENTATION BANNER */}
       {isInternal && !readiness.canConfirm && booking.status !== 'CONFIRMED' && booking.status !== 'CANCELLED' && (
-        <div className="p-5 rounded-3xl bg-amber-50 border border-amber-200 shadow-xs flex flex-col md:flex-row md:items-center justify-between gap-4">
+        <div className="p-4 sm:p-5 rounded-2xl bg-amber-50/80 border border-amber-200 flex flex-col md:flex-row md:items-center justify-between gap-4">
           <div className="flex items-start gap-3">
-            <div className="p-2 rounded-2xl bg-amber-100 text-amber-700 shrink-0 mt-0.5">
-              <AlertTriangle className="w-5 h-5" />
+            <div className="p-2 rounded-xl bg-amber-100 text-amber-700 shrink-0 mt-0.5">
+              <AlertTriangle className="w-4 h-4" />
             </div>
             <div>
-              <h4 className="text-sm font-black text-amber-900">
+              <h4 className="text-xs sm:text-sm font-semibold text-amber-950">
                 Action Items Required for Final Confirmation ({readiness.blockingReasons.length} Pending)
               </h4>
-              <ul className="text-xs text-amber-800 mt-1.5 space-y-1 list-disc list-inside">
+              <ul className="text-xs text-amber-900 mt-1 space-y-0.5 list-disc list-inside">
                 {readiness.blockingReasons.map((reason, idx) => (
                   <li key={idx} className="leading-relaxed">{reason}</li>
                 ))}
@@ -663,12 +486,13 @@ export const DeskOverviewSection: React.FC<DeskOverviewSectionProps> = ({
             </div>
           </div>
           <button
+            type="button"
             onClick={() => {
               if (allocatedItems < totalItems) onNavigateToSection('SERVICES');
               else if (paymentSummary.paidAmount === 0) onNavigateToSection('PAYMENTS');
               else onNavigateToSection('PASSENGERS');
             }}
-            className="px-4 py-2.5 bg-amber-600 hover:bg-amber-700 text-white rounded-xl text-xs font-bold shrink-0 shadow-xs cursor-pointer flex items-center gap-1.5 self-start md:self-center transition-colors"
+            className="px-4 py-2 bg-amber-600 hover:bg-amber-700 text-white rounded-xl text-xs font-semibold shrink-0 cursor-pointer flex items-center gap-1.5 self-start md:self-center transition-colors"
           >
             <span>Resolve Next Item</span>
             <ArrowRight className="w-3.5 h-3.5" />
@@ -678,13 +502,13 @@ export const DeskOverviewSection: React.FC<DeskOverviewSectionProps> = ({
 
       {/* External User: Documentation Incomplete Banner */}
       {isExternal && registeredPax < maxPax && (
-        <div className="p-4 rounded-2xl bg-amber-50 border border-amber-200 text-amber-950 flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-xs">
+        <div className="p-4 rounded-2xl bg-amber-50 border border-amber-200 text-amber-950 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <div className="flex items-center gap-3">
             <div className="p-2 rounded-xl bg-amber-100 text-amber-700 shrink-0">
-              <FileCheck2 className="w-5 h-5" />
+              <FileCheck2 className="w-4 h-4" />
             </div>
             <div>
-              <h4 className="text-xs font-black uppercase tracking-wider text-amber-900">
+              <h4 className="text-xs font-semibold text-amber-900">
                 Passenger Documentation Required ({registeredPax}/{maxPax} Profiles Added)
               </h4>
               <p className="text-xs text-amber-800 mt-0.5">
@@ -693,8 +517,9 @@ export const DeskOverviewSection: React.FC<DeskOverviewSectionProps> = ({
             </div>
           </div>
           <button
+            type="button"
             onClick={() => onNavigateToSection('PASSENGERS')}
-            className="px-3.5 py-2 bg-amber-600 hover:bg-amber-700 text-white rounded-xl text-xs font-bold shrink-0 transition-colors cursor-pointer self-start sm:self-center flex items-center gap-1.5"
+            className="px-3.5 py-2 bg-amber-600 hover:bg-amber-700 text-white rounded-xl text-xs font-semibold shrink-0 transition-colors cursor-pointer self-start sm:self-center flex items-center gap-1.5"
           >
             <span>Manage Passengers</span>
             <ArrowRight className="w-3.5 h-3.5" />
@@ -702,236 +527,216 @@ export const DeskOverviewSection: React.FC<DeskOverviewSectionProps> = ({
         </div>
       )}
 
-      {/* 2. PROGRESS METRICS GRID */}
+      {/* 2. OPERATIONAL SUMMARY METRICS GRID */}
       {isInternal ? (
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+        <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
           {/* Supplier Allocation Progress */}
-          <div 
+          <button
+            type="button"
             onClick={() => onNavigateToSection('SERVICES')}
-            className="bg-white p-5 rounded-3xl border border-slate-200 shadow-xs hover:border-teal-400 transition-all cursor-pointer group"
+            className="text-left bg-white p-4 sm:p-5 rounded-2xl border border-slate-200 hover:border-[#008972]/50 transition-colors cursor-pointer group"
           >
             <div className="flex items-center justify-between mb-2">
-              <span className="text-[11px] font-black uppercase tracking-wider text-slate-500">Supplier Allocation</span>
-              <span className="p-1.5 rounded-xl bg-teal-50 text-[#008f77] group-hover:bg-[#008f77] group-hover:text-white transition-colors">
-                <Building2 className="w-4 h-4" />
-              </span>
+              <span className="text-xs font-medium text-slate-500">Supplier Allocation</span>
+              <Building2 className="w-4 h-4 text-[#008972]" />
             </div>
-            <div className="flex items-baseline gap-2">
-              <span className="text-2xl font-black text-slate-900">{allocatedItems}</span>
-              <span className="text-xs font-bold text-slate-400">/ {totalItems} Services</span>
+            <div className="flex items-baseline gap-1.5 tabular-nums">
+              <span className="text-2xl font-semibold text-slate-900">{allocatedItems}</span>
+              <span className="text-xs font-medium text-slate-400">/ {totalItems} services</span>
             </div>
-            <div className="w-full bg-slate-100 rounded-full h-2 mt-3 overflow-hidden">
-              <div 
-                className="bg-[#008f77] h-2 rounded-full transition-all duration-500"
+            <div className="w-full bg-slate-100 rounded-full h-1.5 mt-3 overflow-hidden">
+              <div
+                className="bg-[#00C6A6] h-1.5 rounded-full transition-all duration-300"
                 style={{ width: `${totalItems > 0 ? (allocatedItems / totalItems) * 100 : 0}%` }}
               />
             </div>
-            <span className="text-[10px] text-slate-400 font-bold block mt-2">
-              {totalItems - allocatedItems === 0 ? 'All services allocated' : `${totalItems - allocatedItems} unallocated services`}
+            <span className="text-[11px] text-slate-500 block mt-2">
+              {totalItems - allocatedItems === 0 ? 'All services allocated' : `${totalItems - allocatedItems} unallocated`}
             </span>
-          </div>
+          </button>
 
           {/* Confirmation Progress */}
-          <div 
+          <button
+            type="button"
             onClick={() => onNavigateToSection('SERVICES')}
-            className="bg-white p-5 rounded-3xl border border-slate-200 shadow-xs hover:border-emerald-400 transition-all cursor-pointer group"
+            className="text-left bg-white p-4 sm:p-5 rounded-2xl border border-slate-200 hover:border-emerald-300 transition-colors cursor-pointer group"
           >
             <div className="flex items-center justify-between mb-2">
-              <span className="text-[11px] font-black uppercase tracking-wider text-slate-500">Supplier Confirmation</span>
-              <span className="p-1.5 rounded-xl bg-emerald-50 text-emerald-700 group-hover:bg-emerald-600 group-hover:text-white transition-colors">
-                <CheckCircle2 className="w-4 h-4" />
-              </span>
+              <span className="text-xs font-medium text-slate-500">Supplier Confirmation</span>
+              <CheckCircle2 className="w-4 h-4 text-emerald-600" />
             </div>
-            <div className="flex items-baseline gap-2">
-              <span className="text-2xl font-black text-slate-900">{confirmedItems}</span>
-              <span className="text-xs font-bold text-slate-400">/ {totalItems} Confirmed</span>
+            <div className="flex items-baseline gap-1.5 tabular-nums">
+              <span className="text-2xl font-semibold text-slate-900">{confirmedItems}</span>
+              <span className="text-xs font-medium text-slate-400">/ {totalItems} confirmed</span>
             </div>
-            <div className="w-full bg-slate-100 rounded-full h-2 mt-3 overflow-hidden">
-              <div 
-                className="bg-emerald-600 h-2 rounded-full transition-all duration-500"
+            <div className="w-full bg-slate-100 rounded-full h-1.5 mt-3 overflow-hidden">
+              <div
+                className="bg-emerald-600 h-1.5 rounded-full transition-all duration-300"
                 style={{ width: `${totalItems > 0 ? (confirmedItems / totalItems) * 100 : 0}%` }}
               />
             </div>
-            <span className="text-[10px] text-slate-400 font-bold block mt-2">
-              {totalItems - confirmedItems === 0 ? '100% supplier confirmed' : `${totalItems - confirmedItems} pending confirmation`}
+            <span className="text-[11px] text-slate-500 block mt-2">
+              {totalItems - confirmedItems === 0 ? '100% confirmed' : `${totalItems - confirmedItems} pending confirmation`}
             </span>
-          </div>
+          </button>
 
           {/* Payment Collection Progress */}
-          <div 
+          <button
+            type="button"
             onClick={() => onNavigateToSection('PAYMENTS')}
-            className="bg-white p-5 rounded-3xl border border-slate-200 shadow-xs hover:border-blue-400 transition-all cursor-pointer group"
+            className="text-left bg-white p-4 sm:p-5 rounded-2xl border border-slate-200 hover:border-sky-300 transition-colors cursor-pointer group"
           >
             <div className="flex items-center justify-between mb-2">
-              <span className="text-[11px] font-black uppercase tracking-wider text-slate-500">Payments & Collection</span>
-              <span className="p-1.5 rounded-xl bg-blue-50 text-blue-700 group-hover:bg-blue-600 group-hover:text-white transition-colors">
-                <CreditCard className="w-4 h-4" />
+              <span className="text-xs font-medium text-slate-500">Verified Collections</span>
+              <CreditCard className="w-4 h-4 text-sky-600" />
+            </div>
+            <div className="flex items-baseline gap-1.5 tabular-nums">
+              <span className="text-xl sm:text-2xl font-semibold text-slate-900 font-mono truncate">
+                {formatCurrency(authoritativeFinancials.verifiedPaidAmount, authoritativeFinancials.currency)}
               </span>
             </div>
-            <div className="flex items-baseline gap-2">
-              <span className="text-2xl font-black text-slate-900">
-                {formatCurrency(paymentSummary.paidAmount, booking.currency)}
-              </span>
-            </div>
-            <div className="w-full bg-slate-100 rounded-full h-2 mt-3 overflow-hidden">
-              <div 
-                className={`h-2 rounded-full transition-all duration-500 ${
-                  paymentSummary.pendingAmount <= 0 ? 'bg-emerald-600' : 'bg-blue-600'
+            <div className="w-full bg-slate-100 rounded-full h-1.5 mt-3 overflow-hidden">
+              <div
+                className={`h-1.5 rounded-full transition-all duration-300 ${
+                  authoritativeFinancials.outstandingBalance <= 0 ? 'bg-emerald-600' : 'bg-sky-600'
                 }`}
                 style={{ width: `${Math.min(100, percentagePaid)}%` }}
               />
             </div>
-            <span className="text-[10px] text-slate-400 font-bold block mt-2">
-              {paymentSummary.pendingAmount <= 0 
-                ? 'Fully Settled' 
-                : `Pending: ${formatCurrency(paymentSummary.pendingAmount, booking.currency)}`}
+            <span className="text-[11px] text-slate-500 block mt-2 tabular-nums">
+              {authoritativeFinancials.outstandingBalance <= 0
+                ? 'Fully settled'
+                : `Balance: ${formatCurrency(authoritativeFinancials.outstandingBalance, authoritativeFinancials.currency)}`}
             </span>
-          </div>
+          </button>
 
           {/* Tasks & Follow-Ups */}
-          <div 
+          <button
+            type="button"
             onClick={() => onNavigateToSection('TASKS')}
-            className="bg-white p-5 rounded-3xl border border-slate-200 shadow-xs hover:border-purple-400 transition-all cursor-pointer group"
+            className="text-left bg-white p-4 sm:p-5 rounded-2xl border border-slate-200 hover:border-slate-300 transition-colors cursor-pointer group"
           >
             <div className="flex items-center justify-between mb-2">
-              <span className="text-[11px] font-black uppercase tracking-wider text-slate-500">Tasks & Follow-Ups</span>
-              <span className="p-1.5 rounded-xl bg-purple-50 text-purple-700 group-hover:bg-purple-600 group-hover:text-white transition-colors">
-                <CheckSquare className="w-4 h-4" />
-              </span>
+              <span className="text-xs font-medium text-slate-500">Tasks &amp; Follow-Ups</span>
+              <CheckSquare className="w-4 h-4 text-slate-600" />
             </div>
-            <div className="flex items-baseline gap-2">
-              <span className="text-2xl font-black text-slate-900">{openTasks.length}</span>
-              <span className="text-xs font-bold text-slate-400">Open ({bookingTasks.length} total)</span>
+            <div className="flex items-baseline gap-1.5 tabular-nums">
+              <span className="text-2xl font-semibold text-slate-900">{openTasks.length}</span>
+              <span className="text-xs font-medium text-slate-400">open ({bookingTasks.length} total)</span>
             </div>
-            <div className="w-full bg-slate-100 rounded-full h-2 mt-3 overflow-hidden">
-              <div 
-                className="bg-purple-600 h-2 rounded-full transition-all duration-500"
+            <div className="w-full bg-slate-100 rounded-full h-1.5 mt-3 overflow-hidden">
+              <div
+                className="bg-slate-700 h-1.5 rounded-full transition-all duration-300"
                 style={{ width: `${bookingTasks.length > 0 ? ((bookingTasks.length - openTasks.length) / bookingTasks.length) * 100 : 100}%` }}
               />
             </div>
-            <span className="text-[10px] text-slate-400 font-bold block mt-2">
-              {openTasks.length === 0 ? 'All tasks complete' : `${openTasks.length} action items pending`}
+            <span className="text-[11px] text-slate-500 block mt-2">
+              {openTasks.length === 0 ? 'All tasks complete' : `${openTasks.length} pending follow-ups`}
             </span>
-          </div>
+          </button>
         </div>
       ) : (
         /* External B2B Agent Metrics Grid - Clean, commercial-free & documentation focused */
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-          {/* Booking Confirmation Status */}
-          <div className="bg-white p-5 rounded-3xl border border-slate-200 shadow-xs">
+        <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
+          <div className="bg-white p-4 sm:p-5 rounded-2xl border border-slate-200">
             <div className="flex items-center justify-between mb-2">
-              <span className="text-[11px] font-black uppercase tracking-wider text-slate-500">Booking Status</span>
-              <span className="p-1.5 rounded-xl bg-teal-50 text-[#008f77]">
-                <ShieldCheck className="w-4 h-4" />
-              </span>
+              <span className="text-xs font-medium text-slate-500">Booking Status</span>
+              <ShieldCheck className="w-4 h-4 text-[#008972]" />
             </div>
-            <div className="flex items-baseline gap-2">
-              <span className="text-lg font-black text-slate-900">
-                {booking.customerFacingStatus || (booking.status === 'CONFIRMED' ? 'Confirmed' : 'Processing')}
-              </span>
+            <div className="text-lg font-semibold text-slate-900">
+              {booking.customerFacingStatus || (booking.status === 'CONFIRMED' ? 'Confirmed' : 'Processing')}
             </div>
-            <span className="text-[10px] text-slate-400 font-bold block mt-3">
-              Ref: <span className="font-mono text-slate-700">{booking.bookingReference || booking.id}</span>
+            <span className="text-[11px] text-slate-500 block mt-2 font-mono">
+              Ref: {booking.bookingReference || booking.id}
             </span>
           </div>
 
-          {/* Passenger Documentation Status */}
-          <div 
+          <button
+            type="button"
             onClick={() => onNavigateToSection('PASSENGERS')}
-            className="bg-white p-5 rounded-3xl border border-slate-200 shadow-xs hover:border-teal-400 transition-all cursor-pointer group"
+            className="text-left bg-white p-4 sm:p-5 rounded-2xl border border-slate-200 hover:border-[#008972]/50 transition-colors cursor-pointer"
           >
             <div className="flex items-center justify-between mb-2">
-              <span className="text-[11px] font-black uppercase tracking-wider text-slate-500">Passenger Manifest</span>
-              <span className="p-1.5 rounded-xl bg-teal-50 text-[#008f77] group-hover:bg-[#008f77] group-hover:text-white transition-colors">
-                <Users className="w-4 h-4" />
-              </span>
+              <span className="text-xs font-medium text-slate-500">Passenger Manifest</span>
+              <Users className="w-4 h-4 text-[#008972]" />
             </div>
-            <div className="flex items-baseline gap-2">
-              <span className="text-2xl font-black text-slate-900">{registeredPax}</span>
-              <span className="text-xs font-bold text-slate-400">/ {maxPax} Passengers</span>
+            <div className="flex items-baseline gap-1.5 tabular-nums">
+              <span className="text-2xl font-semibold text-slate-900">{registeredPax}</span>
+              <span className="text-xs text-slate-400">/ {maxPax} passengers</span>
             </div>
-            <div className="w-full bg-slate-100 rounded-full h-2 mt-3 overflow-hidden">
-              <div 
-                className={`h-2 rounded-full transition-all duration-500 ${registeredPax >= maxPax ? 'bg-emerald-600' : 'bg-amber-500'}`}
+            <div className="w-full bg-slate-100 rounded-full h-1.5 mt-3 overflow-hidden">
+              <div
+                className={`h-1.5 rounded-full transition-all duration-300 ${registeredPax >= maxPax ? 'bg-emerald-600' : 'bg-amber-500'}`}
                 style={{ width: `${Math.min(100, (registeredPax / Math.max(1, maxPax)) * 100)}%` }}
               />
             </div>
-            <span className="text-[10px] text-slate-400 font-bold block mt-2">
+            <span className="text-[11px] text-slate-500 block mt-2">
               {registeredPax >= maxPax ? 'All passenger profiles added' : `${maxPax - registeredPax} profiles remaining`}
             </span>
-          </div>
+          </button>
 
-          {/* Client Selling Price & Payments */}
-          <div 
+          <button
+            type="button"
             onClick={() => onNavigateToSection('PAYMENTS')}
-            className="bg-white p-5 rounded-3xl border border-slate-200 shadow-xs hover:border-blue-400 transition-all cursor-pointer group"
+            className="text-left bg-white p-4 sm:p-5 rounded-2xl border border-slate-200 hover:border-sky-300 transition-colors cursor-pointer"
           >
             <div className="flex items-center justify-between mb-2">
-              <span className="text-[11px] font-black uppercase tracking-wider text-slate-500">Client Payments</span>
-              <span className="p-1.5 rounded-xl bg-blue-50 text-blue-700 group-hover:bg-blue-600 group-hover:text-white transition-colors">
-                <CreditCard className="w-4 h-4" />
-              </span>
+              <span className="text-xs font-medium text-slate-500">Client Payments</span>
+              <CreditCard className="w-4 h-4 text-sky-600" />
             </div>
-            <div className="flex items-baseline gap-2">
-              <span className="text-2xl font-black text-slate-900">
-                {formatCurrency(paymentSummary.paidAmount, booking.currency)}
-              </span>
+            <div className="text-xl font-semibold text-slate-900 font-mono tabular-nums">
+              {formatCurrency(paymentSummary.paidAmount, booking.currency)}
             </div>
-            <div className="w-full bg-slate-100 rounded-full h-2 mt-3 overflow-hidden">
-              <div 
-                className={`h-2 rounded-full transition-all duration-500 ${
-                  paymentSummary.pendingAmount <= 0 ? 'bg-emerald-600' : 'bg-blue-600'
+            <div className="w-full bg-slate-100 rounded-full h-1.5 mt-3 overflow-hidden">
+              <div
+                className={`h-1.5 rounded-full transition-all duration-300 ${
+                  paymentSummary.pendingAmount <= 0 ? 'bg-emerald-600' : 'bg-sky-600'
                 }`}
                 style={{ width: `${Math.min(100, percentagePaid)}%` }}
               />
             </div>
-            <span className="text-[10px] text-slate-400 font-bold block mt-2">
+            <span className="text-[11px] text-slate-500 block mt-2 tabular-nums">
               Total: {formatCurrency(paymentSummary.totalAmount, booking.currency)} ({percentagePaid.toFixed(0)}% paid)
             </span>
-          </div>
+          </button>
 
-          {/* Travel Dates & Destination */}
-          <div 
+          <button
+            type="button"
             onClick={() => onNavigateToSection('SERVICES')}
-            className="bg-white p-5 rounded-3xl border border-slate-200 shadow-xs hover:border-teal-400 transition-all cursor-pointer group"
+            className="text-left bg-white p-4 sm:p-5 rounded-2xl border border-slate-200 hover:border-[#008972]/50 transition-colors cursor-pointer"
           >
             <div className="flex items-center justify-between mb-2">
-              <span className="text-[11px] font-black uppercase tracking-wider text-slate-500">Trip Itinerary</span>
-              <span className="p-1.5 rounded-xl bg-teal-50 text-[#008f77] group-hover:bg-[#008f77] group-hover:text-white transition-colors">
-                <Plane className="w-4 h-4" />
-              </span>
+              <span className="text-xs font-medium text-slate-500">Trip Itinerary</span>
+              <Plane className="w-4 h-4 text-[#008972]" />
             </div>
-            <div className="flex items-baseline gap-2 truncate">
-              <span className="text-base font-black text-slate-900 truncate">
-                {booking.destinationName || booking.destination || 'Japan Tour'}
-              </span>
+            <div className="text-base font-semibold text-slate-900 truncate">
+              {booking.destinationName || booking.destination || 'Japan Tour'}
             </div>
-            <span className="text-xs text-slate-500 font-mono block mt-2">
+            <span className="text-xs text-slate-500 font-mono tabular-nums block mt-1.5">
               {booking.travelStartDate || 'TBA'}
             </span>
-            <span className="text-[10px] text-[#008f77] font-bold block mt-1">
+            <span className="text-[11px] text-[#008972] font-medium block mt-1">
               View Itinerary Services →
             </span>
-          </div>
+          </button>
         </div>
       )}
 
-      {/* 3. CORE DETAILS & STAKEHOLDERS (3 COLUMNS) */}
-      <div className="grid grid-cols-1 lg:grid-cols-3 gap-5">
+      {/* 3. BOOKING INFORMATION & TRAVEL INFORMATION (3 COLUMNS) */}
+      <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
         {/* Customer & Guest Contacts */}
-        <div className="bg-white rounded-3xl p-6 border border-slate-200 shadow-xs space-y-4">
+        <div className="bg-white rounded-2xl p-5 border border-slate-200 space-y-4">
           <div className="flex items-center justify-between pb-3 border-b border-slate-100">
             <div className="flex items-center gap-2">
-              <div className="p-1.5 rounded-xl bg-teal-50 text-[#008f77]">
-                <UserIcon className="w-4 h-4" />
-              </div>
-              <h3 className="text-xs font-black uppercase tracking-wider text-slate-900">
-                Customer & Guests
+              <UserIcon className="w-4 h-4 text-[#008972]" />
+              <h3 className="text-xs font-semibold text-slate-900">
+                Customer &amp; Guests
               </h3>
             </div>
             <button
+              type="button"
               onClick={() => onNavigateToSection('PASSENGERS')}
-              className="text-[11px] font-bold text-[#008f77] hover:underline cursor-pointer flex items-center gap-1"
+              className="text-xs font-medium text-[#008972] hover:underline cursor-pointer inline-flex items-center gap-1"
             >
               <span>Manifest</span>
               <ArrowRight className="w-3 h-3" />
@@ -965,17 +770,17 @@ export const DeskOverviewSection: React.FC<DeskOverviewSectionProps> = ({
         </div>
 
         {/* B2B Agent & Booking Origin */}
-        <div className="bg-white rounded-3xl p-6 border border-slate-200 shadow-xs space-y-4">
+        <div className="bg-white rounded-2xl p-5 border border-slate-200 space-y-4">
           <div className="flex items-center justify-between pb-3 border-b border-slate-100">
             <div className="flex items-center gap-2">
-              <div className="p-1.5 rounded-xl bg-teal-50 text-[#008f77]">
+              <div className="p-1.5 rounded-lg bg-[#00C6A6]/12 text-[#008972]">
                 <Building2 className="w-4 h-4" />
               </div>
-              <h3 className="text-xs font-black uppercase tracking-wider text-slate-900">
+              <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-900">
                 Channel & Origin
               </h3>
             </div>
-            <span className="px-2 py-0.5 rounded-full bg-slate-100 text-slate-600 font-mono text-[10px] font-bold">
+            <span className="px-2 py-0.5 rounded-md bg-slate-100 text-slate-600 font-mono text-[10px] font-semibold">
               {booking.sourceType || booking.source || 'MANUAL'}
             </span>
           </div>
@@ -1233,20 +1038,20 @@ export const DeskOverviewSection: React.FC<DeskOverviewSectionProps> = ({
         </div>
 
         {/* Authoritative Travel Schedule & Logistics */}
-        <div className="bg-white rounded-3xl p-6 border border-slate-200 shadow-xs space-y-4">
+        <div className="bg-white rounded-2xl p-5 border border-slate-200 space-y-4">
           <div className="flex items-center justify-between pb-3 border-b border-slate-100">
             <div className="flex items-center gap-2">
-              <div className="p-1.5 rounded-xl bg-teal-50 text-[#008f77]">
+              <div className="p-1.5 rounded-lg bg-[#00C6A6]/12 text-[#008972]">
                 <Calendar className="w-4 h-4" />
               </div>
-              <h3 className="text-xs font-black uppercase tracking-wider text-slate-900">
+              <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-900">
                 Travel Schedule & Hub
               </h3>
             </div>
             {isInternal && canEditSubmittedBooking(currentUser, booking) && (
               <button
                 onClick={() => setIsDatesModalOpen(true)}
-                className="text-[11px] font-bold text-[#008f77] hover:underline cursor-pointer flex items-center gap-1"
+                className="text-[11px] font-semibold text-[#008972] hover:underline cursor-pointer flex items-center gap-1"
               >
                 <Edit3 className="w-3 h-3" />
                 <span>Edit Dates</span>
@@ -1285,68 +1090,74 @@ export const DeskOverviewSection: React.FC<DeskOverviewSectionProps> = ({
         </div>
       </div>
 
-      {/* 4. FINANCIAL & PROFITABILITY HEALTH (INTERNAL ONLY) */}
+      {/* 4. FINANCIAL & PROFITABILITY SUMMARY (INTERNAL ONLY) */}
       {isInternal && (
-        <div className="bg-white rounded-3xl p-6 border border-slate-200 shadow-xs space-y-4">
-          <div className="flex items-center justify-between pb-3 border-b border-slate-100">
+        <div className="bg-white rounded-2xl p-5 border border-slate-200 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-slate-100">
             <div className="flex items-center gap-2">
-              <div className="p-1.5 rounded-xl bg-teal-50 text-[#008f77]">
-                <TrendingUp className="w-4 h-4" />
-              </div>
-              <h3 className="text-xs font-black uppercase tracking-wider text-slate-900">
-                Commercial Pricing & Profitability Snapshot
+              <TrendingUp className="w-4 h-4 text-[#008972]" />
+              <h3 className="text-xs font-semibold text-slate-900">
+                Financial Summary
               </h3>
+              <span className="text-[11px] text-slate-400 font-mono">
+                ({booking.currency || 'USD'})
+              </span>
             </div>
-            <span className="text-[11px] text-slate-400 font-mono">
-              Authoritative Currency: {booking.currency || 'USD'}
-            </span>
+            <button
+              type="button"
+              onClick={() => onNavigateToSection('FINANCIALS')}
+              className="text-xs font-medium text-[#008972] hover:underline cursor-pointer inline-flex items-center gap-1"
+            >
+              <span>Full Financials</span>
+              <ArrowRight className="w-3 h-3" />
+            </button>
           </div>
 
-          <div className="grid grid-cols-2 sm:grid-cols-4 gap-4">
-            <div className="p-4 rounded-2xl bg-slate-50 border border-slate-100">
-              <span className="text-[10px] font-black uppercase text-slate-400 block">
+          <div className="grid grid-cols-2 lg:grid-cols-4 gap-3.5">
+            <div className="p-4 rounded-xl bg-slate-50 border border-slate-200/70">
+              <span className="text-[11px] font-medium text-slate-500 block">
                 {authoritativeFinancials.hasManualDiscount ? 'Revised Customer Price' : 'Total Customer Price'}
               </span>
-              <span className="text-lg font-black text-slate-900 mt-1 block font-mono">
+              <span className="text-base sm:text-lg font-semibold text-slate-900 mt-1 block font-mono tabular-nums">
                 {formatCurrency(authoritativeFinancials.revisedBookingAmount, authoritativeFinancials.currency)}
               </span>
               {authoritativeFinancials.hasManualDiscount ? (
-                <span className="text-[10px] text-indigo-700 font-bold block mt-0.5">
-                  Orig {formatCurrency(authoritativeFinancials.originalBookingAmount, authoritativeFinancials.currency)} • Disc -{formatCurrency(authoritativeFinancials.adminManualDiscountTotal, authoritativeFinancials.currency)}
+                <span className="text-[11px] text-indigo-700 font-medium block mt-0.5 tabular-nums">
+                  Orig {formatCurrency(authoritativeFinancials.originalBookingAmount, authoritativeFinancials.currency)} · Disc -{formatCurrency(authoritativeFinancials.adminManualDiscountTotal, authoritativeFinancials.currency)}
                 </span>
               ) : (
-                <span className="text-[10px] text-slate-500 font-bold block mt-0.5">
-                  Authoritative Selling (Snap v{authoritativeFinancials.latestSnapshotVersion})
+                <span className="text-[11px] text-slate-500 block mt-0.5 tabular-nums">
+                  Snapshot v{authoritativeFinancials.latestSnapshotVersion}
                 </span>
               )}
             </div>
 
-            <div className="p-4 rounded-2xl bg-slate-50 border border-slate-100">
-              <span className="text-[10px] font-black uppercase text-slate-400 block">Total Supplier Cost</span>
-              <span className="text-lg font-black text-slate-800 mt-1 block font-mono">
+            <div className="p-4 rounded-xl bg-slate-50 border border-slate-200/70">
+              <span className="text-[11px] font-medium text-slate-500 block">Total Supplier Cost</span>
+              <span className="text-base sm:text-lg font-semibold text-slate-800 mt-1 block font-mono tabular-nums">
                 {formatCurrency(authoritativeFinancials.supplierNettCost, authoritativeFinancials.currency)}
               </span>
-              <span className="text-[10px] text-slate-500 font-bold block mt-0.5">Protected Commercial Buy</span>
+              <span className="text-[11px] text-slate-500 block mt-0.5">Protected commercial buy</span>
             </div>
 
-            <div className={`p-4 rounded-2xl border ${authoritativeFinancials.isLossMaking ? 'bg-rose-50/60 border-rose-200' : 'bg-emerald-50/60 border-emerald-100'}`}>
-              <span className={`text-[10px] font-black uppercase block ${authoritativeFinancials.isLossMaking ? 'text-rose-800' : 'text-emerald-800'}`}>
+            <div className={`p-4 rounded-xl border ${authoritativeFinancials.isLossMaking ? 'bg-rose-50/70 border-rose-200' : 'bg-emerald-50/60 border-emerald-200/80'}`}>
+              <span className={`text-[11px] font-medium block ${authoritativeFinancials.isLossMaking ? 'text-rose-800' : 'text-emerald-800'}`}>
                 Remaining Margin
               </span>
-              <span className={`text-lg font-black mt-1 block font-mono ${authoritativeFinancials.isLossMaking ? 'text-rose-800' : 'text-emerald-800'}`}>
+              <span className={`text-base sm:text-lg font-semibold mt-1 block font-mono tabular-nums ${authoritativeFinancials.isLossMaking ? 'text-rose-800' : 'text-emerald-800'}`}>
                 {formatCurrency(authoritativeFinancials.remainingTheUnboundMargin, authoritativeFinancials.currency)}
               </span>
-              <span className={`text-[10px] font-bold block mt-0.5 ${authoritativeFinancials.isLossMaking ? 'text-rose-700' : 'text-emerald-700'}`}>
-                {authoritativeFinancials.grossMarginPercent.toFixed(1)}% Margin
+              <span className={`text-[11px] font-medium block mt-0.5 tabular-nums ${authoritativeFinancials.isLossMaking ? 'text-rose-700' : 'text-emerald-700'}`}>
+                {authoritativeFinancials.grossMarginPercent.toFixed(1)}% margin
               </span>
             </div>
 
-            <div className="p-4 rounded-2xl bg-slate-50 border border-slate-100">
-              <span className="text-[10px] font-black uppercase text-slate-400 block">Verified Collections</span>
-              <span className="text-lg font-black text-[#008f77] mt-1 block font-mono">
+            <div className="p-4 rounded-xl bg-slate-50 border border-slate-200/70">
+              <span className="text-[11px] font-medium text-slate-500 block">Verified Collections</span>
+              <span className="text-base sm:text-lg font-semibold text-[#007a66] mt-1 block font-mono tabular-nums">
                 {formatCurrency(authoritativeFinancials.verifiedPaidAmount, authoritativeFinancials.currency)}
               </span>
-              <span className="text-[10px] text-slate-500 font-bold block mt-0.5">
+              <span className="text-[11px] text-slate-500 block mt-0.5 tabular-nums">
                 {authoritativeFinancials.isOverpaid
                   ? `Credit ${formatCurrency(authoritativeFinancials.creditBalance, authoritativeFinancials.currency)}`
                   : `Balance ${formatCurrency(authoritativeFinancials.outstandingBalance, authoritativeFinancials.currency)} (${percentagePaid.toFixed(0)}%)`}
@@ -1356,7 +1167,185 @@ export const DeskOverviewSection: React.FC<DeskOverviewSectionProps> = ({
         </div>
       )}
 
-      {/* 4b. DAY-WISE ITINERARY NARRATIVE & OVERVIEW SUMMARY (SYNCHRONISED PER ITINERARY DAY) */}
+      {/* 4b. ADMIN BOOKING STATUS, OVERRIDE & LIFECYCLE CONTROL PANEL (INTERNAL ONLY) */}
+      {isInternal && (
+        <div
+          id="admin-booking-lifecycle-panel"
+          className="bg-white rounded-2xl p-5 border border-slate-200 space-y-4"
+        >
+          <div className="flex flex-col md:flex-row md:items-center justify-between gap-3 pb-3.5 border-b border-slate-100">
+            <div>
+              <div className="flex flex-wrap items-center gap-2">
+                <h3 className="text-xs font-semibold text-slate-900 flex items-center gap-1.5">
+                  <ShieldCheck className="w-4 h-4 text-[#008972]" />
+                  <span>Booking Status &amp; Lifecycle Control</span>
+                </h3>
+                <span
+                  className={`px-2 py-0.5 rounded-md text-[11px] font-semibold border ${
+                    booking.status === 'CONFIRMED'
+                      ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                      : booking.status === 'CANCELLED'
+                        ? 'bg-rose-50 text-rose-800 border-rose-200'
+                        : 'bg-amber-50 text-amber-800 border-amber-200'
+                  }`}
+                >
+                  {booking.status.replace(/_/g, ' ')}
+                </span>
+                <span
+                  className={`px-2 py-0.5 rounded-md text-[11px] font-medium border inline-flex items-center gap-1 ${
+                    manualOverrideActive
+                      ? 'bg-indigo-50 text-indigo-800 border-indigo-200'
+                      : 'bg-slate-50 text-slate-600 border-slate-200'
+                  }`}
+                >
+                  {manualOverrideActive ? <Lock className="w-3 h-3" /> : <Unlock className="w-3 h-3" />}
+                  {manualOverrideActive ? 'Manual Override Active' : 'Automatic Workflow'}
+                </span>
+              </div>
+              {manualOverrideActive && (
+                <p className="text-xs text-indigo-800 mt-1.5">
+                  Manually set by <strong>{booking.manualStatusOverrideByName || 'Admin'}</strong>
+                  {booking.manualStatusOverrideAt
+                    ? ` on ${new Date(booking.manualStatusOverrideAt).toLocaleString()}`
+                    : ''}.
+                  {booking.manualStatusOverrideReason
+                    ? ` Reason: "${booking.manualStatusOverrideReason}".`
+                    : ''}{' '}
+                  System events will not overwrite this status until released.
+                </p>
+              )}
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={handleOpenStatusHistoryModal}
+                className="px-3 py-1.5 rounded-xl bg-slate-50 hover:bg-slate-100 border border-slate-200 text-slate-700 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                <History className="w-3.5 h-3.5 text-slate-500" />
+                <span>Status History ({(booking.statusHistory || []).length})</span>
+              </button>
+
+              {manualOverrideActive && lifecyclePerms.canReleaseOverride && (
+                <button
+                  type="button"
+                  id="btn-release-status-override"
+                  onClick={() => setIsReleaseOverrideModalOpen(true)}
+                  className="px-3 py-1.5 rounded-xl bg-indigo-50 hover:bg-indigo-100 text-indigo-800 border border-indigo-200 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Unlock className="w-3.5 h-3.5" />
+                  <span>Resume Automatic Updates</span>
+                </button>
+              )}
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-end">
+            {/* Manual Status Update Form */}
+            {lifecyclePerms.canManageStatus && (
+              <div className="lg:col-span-7 grid grid-cols-1 sm:grid-cols-12 gap-3 items-end">
+                <div className="sm:col-span-4">
+                  <label className="text-[11px] font-medium text-slate-500 block mb-1">
+                    Booking Status
+                  </label>
+                  <select
+                    id="select-admin-booking-status"
+                    value={newStatus}
+                    onChange={(e) => setNewStatus(e.target.value as BookingStatus)}
+                    className="w-full px-3 py-2 rounded-xl bg-slate-50 border border-slate-200 text-xs font-semibold text-slate-900 focus:outline-none focus:border-[#008972]"
+                  >
+                    {VALID_BOOKING_STATUSES.map(st => (
+                      <option key={st.value} value={st.value}>
+                        {st.label} ({st.value})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div className="sm:col-span-5">
+                  <label className="text-[11px] font-medium text-slate-500 block mb-1">
+                    Internal Reason (Optional)
+                  </label>
+                  <input
+                    id="input-admin-status-reason"
+                    type="text"
+                    value={statusReason}
+                    onChange={(e) => setStatusReason(e.target.value)}
+                    placeholder="e.g. Verified offline via supplier contract..."
+                    className="w-full px-3 py-2 rounded-xl bg-slate-50 border border-slate-200 text-xs text-slate-900 focus:outline-none focus:border-[#008972]"
+                  />
+                </div>
+                <div className="sm:col-span-3">
+                  <button
+                    type="button"
+                    id="btn-update-booking-status"
+                    onClick={handleOpenStatusConfirmModal}
+                    className="w-full px-3.5 py-2 rounded-xl bg-[#008972] hover:bg-[#007360] text-white text-xs font-semibold cursor-pointer transition-colors"
+                  >
+                    Update Status
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {/* Archive / Restore / Delete Actions */}
+            <div className={`${lifecyclePerms.canManageStatus ? 'lg:col-span-5' : 'lg:col-span-12'} flex flex-wrap items-center justify-start lg:justify-end gap-2`}>
+              {!booking.isArchived && !booking.isDeleted && lifecyclePerms.canArchiveBooking && (
+                <button
+                  type="button"
+                  id="btn-archive-booking"
+                  onClick={() => {
+                    setArchiveReasonInput('');
+                    setIsArchiveModalOpen(true);
+                  }}
+                  className="px-3.5 py-2 rounded-xl bg-white hover:bg-slate-50 text-slate-700 border border-slate-200 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Archive className="w-3.5 h-3.5 text-slate-500" />
+                  <span>Archive</span>
+                </button>
+              )}
+
+              {booking.isArchived && !booking.isDeleted && lifecyclePerms.canRestoreArchivedBooking && (
+                <button
+                  type="button"
+                  id="btn-restore-archived-booking"
+                  onClick={() => setIsRestoreArchiveModalOpen(true)}
+                  className="px-3.5 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" />
+                  <span>Restore Archived</span>
+                </button>
+              )}
+
+              {booking.isDeleted && lifecyclePerms.canRestoreDeletedBooking && (
+                <button
+                  type="button"
+                  id="btn-restore-deleted-booking"
+                  onClick={() => setIsRestoreDeletedModalOpen(true)}
+                  className="px-3.5 py-2 rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" />
+                  <span>Restore Deleted</span>
+                </button>
+              )}
+
+              {(!booking.isDeleted && lifecyclePerms.canSoftDeleteBooking) ||
+              (booking.isDeleted && lifecyclePerms.canHardDeleteBooking) ? (
+                <button
+                  type="button"
+                  id="btn-delete-booking"
+                  onClick={handleOpenDeleteWorkflow}
+                  className="px-3.5 py-2 rounded-xl bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  <span>Delete</span>
+                </button>
+              ) : null}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* 4c. DAY-WISE ITINERARY NARRATIVE & OVERVIEW SUMMARY (SYNCHRONISED PER ITINERARY DAY) */}
       {(() => {
         const overviewDays = resolveBookingItineraryDays(booking).filter(
           d => Boolean(d.narrativeOverviewHtml || d.narrativeOverview || d.overview)
@@ -1365,19 +1354,17 @@ export const DeskOverviewSection: React.FC<DeskOverviewSectionProps> = ({
         return (
           <div
             id="booking-overview-day-narratives"
-            className="bg-white rounded-3xl p-6 border border-slate-200 shadow-xs space-y-4"
+            className="bg-white rounded-2xl p-5 border border-slate-200 space-y-4"
           >
             <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-slate-100">
               <div className="flex items-center gap-2">
-                <div className="p-1.5 rounded-xl bg-teal-50 text-[#008f77]">
-                  <BookOpen className="w-4 h-4" />
-                </div>
+                <BookOpen className="w-4 h-4 text-[#008972]" />
                 <div>
-                  <h3 className="text-xs font-black uppercase tracking-wider text-slate-900">
+                  <h3 className="text-xs font-semibold text-slate-900">
                     Day-Wise Itinerary Narrative &amp; Overview
                   </h3>
                   <p className="text-[11px] text-slate-500">
-                    Authoritative day-level overview synchronised with Service &amp; Product, Booking Orders, and Vouchers
+                    Synchronised with Service Items, Booking Orders, and Vouchers
                   </p>
                 </div>
               </div>
@@ -1385,15 +1372,15 @@ export const DeskOverviewSection: React.FC<DeskOverviewSectionProps> = ({
                 <button
                   type="button"
                   onClick={() => onNavigateToSection('SERVICES')}
-                  className="text-[11px] font-bold text-[#008f77] hover:underline cursor-pointer inline-flex items-center gap-1"
+                  className="text-xs font-medium text-[#008972] hover:underline cursor-pointer inline-flex items-center gap-1"
                 >
-                  <span>Manage in Service &amp; Product</span>
+                  <span>Manage in Service Items</span>
                   <ArrowRight className="w-3.5 h-3.5" />
                 </button>
               )}
             </div>
 
-            <div className="space-y-3">
+            <div className="space-y-2.5">
               {overviewDays.map(day => {
                 const loc = [day.hubName, day.destinationName]
                   .filter((v, idx, arr) => Boolean(v) && arr.findIndex(x => x?.toLowerCase() === v?.toLowerCase()) === idx)
@@ -1402,29 +1389,29 @@ export const DeskOverviewSection: React.FC<DeskOverviewSectionProps> = ({
                   <div
                     key={day.itineraryDayId}
                     data-overview-day-id={day.itineraryDayId}
-                    className="p-4 rounded-2xl bg-slate-50/70 border border-slate-200/80 space-y-2"
+                    className="p-4 rounded-xl bg-slate-50/70 border border-slate-200/80 space-y-2"
                   >
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <div className="flex items-center flex-wrap gap-2">
-                        <span className="px-2 py-0.5 rounded-md bg-slate-900 text-white text-[10px] font-black uppercase tracking-wider">
+                        <span className="px-2 py-0.5 rounded-md bg-slate-900 text-white text-[11px] font-semibold font-mono">
                           Day {String(day.dayNumber).padStart(2, '0')}
                         </span>
                         {loc && (
-                          <span className="text-xs font-bold text-slate-800">{loc}</span>
+                          <span className="text-xs font-semibold text-slate-800">{loc}</span>
                         )}
                         {day.theme && (
-                          <span className="text-[11px] font-semibold text-[#008972]">
-                            • {day.theme}
+                          <span className="text-xs font-medium text-[#008972]">
+                            · {day.theme}
                           </span>
                         )}
                         {day.isAdminNarrativeOverride && (
-                          <span className="px-1.5 py-0.5 rounded bg-teal-50 border border-teal-200 text-[#008972] text-[10px] font-bold">
+                          <span className="px-1.5 py-0.5 rounded bg-teal-50 border border-teal-200 text-[#008972] text-[10px] font-semibold">
                             Revised v{day.narrativeRevisionVersion || 2}
                           </span>
                         )}
                       </div>
                       {day.date && (
-                        <span className="text-[11px] font-mono text-slate-500">
+                        <span className="text-[11px] font-mono tabular-nums text-slate-500">
                           {day.date}
                         </span>
                       )}

@@ -103,23 +103,45 @@ export async function uploadBookingOrderArtifact(params: {
 
 /**
  * Triggers a clean browser file download via Blob ObjectURL + anchor click (no window.open).
+ * Returns true if the browser download trigger was initiated successfully.
  */
-export function triggerBrowserFileDownload(bytes: Uint8Array, filename: string, mimeType: string): void {
+export function triggerBrowserFileDownload(bytes: Uint8Array, filename: string, mimeType: string): boolean {
   if (typeof document === 'undefined' || typeof Blob === 'undefined' || typeof URL === 'undefined') {
-    return;
+    return false;
+  }
+  if (!bytes || bytes.byteLength <= 0) {
+    return false;
   }
   const normalizedBytes = new Uint8Array(bytes.byteLength);
   normalizedBytes.set(bytes);
-  const blob = new Blob([normalizedBytes.buffer], { type: mimeType });
+  const blob = new Blob([normalizedBytes.buffer], { type: mimeType || 'application/octet-stream' });
   const url = URL.createObjectURL(blob);
   const anchor = document.createElement('a');
   anchor.href = url;
-  anchor.download = filename;
+  anchor.download = filename || 'download';
+  anchor.rel = 'noopener noreferrer';
   anchor.style.display = 'none';
   document.body.appendChild(anchor);
-  anchor.click();
-  setTimeout(() => {
-    document.body.removeChild(anchor);
-    URL.revokeObjectURL(url);
-  }, 500);
+  try {
+    anchor.click();
+    return true;
+  } finally {
+    // Keep the Blob URL alive long enough for large multi-MB downloads and iframe download managers
+    // to finish reading the stream before revoking memory.
+    setTimeout(() => {
+      try {
+        if (anchor.parentNode) {
+          anchor.parentNode.removeChild(anchor);
+        }
+      } catch {
+        // Ignore DOM detachment cleanup errors
+      }
+      try {
+        URL.revokeObjectURL(url);
+      } catch {
+        // Ignore revoke errors
+      }
+    }, 30_000);
+  }
 }
+

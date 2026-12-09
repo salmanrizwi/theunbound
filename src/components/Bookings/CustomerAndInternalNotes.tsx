@@ -18,18 +18,21 @@ interface CustomerAndInternalNotesProps {
   booking: Booking;
   currentUser: User | null;
   onRefresh: () => void;
+  controlledTab?: 'INTERNAL' | 'CUSTOMER';
 }
 
 export const CustomerAndInternalNotes: React.FC<CustomerAndInternalNotesProps> = ({
   booking,
   currentUser,
-  onRefresh
+  onRefresh,
+  controlledTab
 }) => {
   const db = AppDatabase.getInstance();
   const internalNotes = booking.internalNotesList || [];
   const customerUpdates = booking.customerUpdates || [];
 
-  const [activeTab, setActiveTab] = useState<'INTERNAL' | 'CUSTOMER'>('INTERNAL');
+  const [localTab, setLocalTab] = useState<'INTERNAL' | 'CUSTOMER'>(controlledTab || 'INTERNAL');
+  const activeTab = controlledTab ?? localTab;
 
   // Internal Note Form State
   const [internalNoteText, setInternalNoteText] = useState('');
@@ -79,43 +82,47 @@ export const CustomerAndInternalNotes: React.FC<CustomerAndInternalNotesProps> =
   };
 
   return (
-    <div id="booking-notes-communications-section" className="bg-white rounded-3xl p-6 border border-slate-200 shadow-xs mb-6">
-      {/* Tab Switcher */}
-      <div className="flex items-center justify-between pb-4 border-b border-slate-100 mb-6">
-        <div className="flex items-center gap-2">
-          <button
-            onClick={() => setActiveTab('INTERNAL')}
-            className={`flex items-center gap-2 px-4 py-2.5 rounded-xl text-xs font-bold transition-all cursor-pointer ${
-              activeTab === 'INTERNAL'
-                ? 'bg-slate-900 text-white shadow-xs'
-                : 'text-slate-500 hover:text-slate-900 hover:bg-slate-100'
-            }`}
-          >
-            <Lock className="w-3.5 h-3.5 text-amber-500" />
-            <span>Internal Operations Notes ({internalNotes.length})</span>
-          </button>
+    <div id="booking-notes-communications-section" className="bg-white rounded-2xl p-5 sm:p-6 border border-slate-200">
+      {/* Tab Switcher (only shown when rendered standalone without parent controlledTab) */}
+      {!controlledTab && (
+        <div className="flex items-center justify-between pb-4 border-b border-slate-100 mb-5">
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setLocalTab('INTERNAL')}
+              className={`flex items-center gap-2 px-3.5 py-2 rounded-xl text-xs font-semibold transition-colors cursor-pointer ${
+                activeTab === 'INTERNAL'
+                  ? 'bg-[#00C6A6]/12 text-[#006b59]'
+                  : 'text-slate-600 hover:text-slate-900 hover:bg-slate-50'
+              }`}
+            >
+              <Lock className="w-3.5 h-3.5 text-amber-600" />
+              <span>Internal Operations Notes ({internalNotes.length})</span>
+            </button>
 
-          <button
-            onClick={() => setActiveTab('CUSTOMER')}
-            className={`flex items-center gap-2 px-4 py-2.5 rounded-xl text-xs font-bold transition-all cursor-pointer ${
-              activeTab === 'CUSTOMER'
-                ? 'bg-slate-900 text-white shadow-xs'
-                : 'text-slate-500 hover:text-slate-900 hover:bg-slate-100'
-            }`}
-          >
-            <Globe className="w-3.5 h-3.5 text-[#00C6A6]" />
-            <span>Customer-Facing Updates ({customerUpdates.length})</span>
-          </button>
+            <button
+              type="button"
+              onClick={() => setLocalTab('CUSTOMER')}
+              className={`flex items-center gap-2 px-3.5 py-2 rounded-xl text-xs font-semibold transition-colors cursor-pointer ${
+                activeTab === 'CUSTOMER'
+                  ? 'bg-[#00C6A6]/12 text-[#006b59]'
+                  : 'text-slate-600 hover:text-slate-900 hover:bg-slate-50'
+              }`}
+            >
+              <Globe className="w-3.5 h-3.5 text-[#008972]" />
+              <span>Customer-Facing Updates ({customerUpdates.length})</span>
+            </button>
+          </div>
         </div>
-      </div>
+      )}
 
       {/* INTERNAL NOTES VIEW */}
       {activeTab === 'INTERNAL' && (
         <div>
-          <div className="p-3.5 mb-4 rounded-2xl bg-amber-50 border border-amber-200 text-xs text-amber-900 flex items-center gap-2">
+          <div className="p-3.5 mb-5 rounded-xl bg-amber-50/70 border border-amber-200 text-xs text-amber-900 flex items-center gap-2">
             <Lock className="w-4 h-4 text-amber-600 shrink-0" />
             <span>
-              <strong>Confidential:</strong> Internal notes are visible only to DMC Staff and Operations Admins. Never exposed to buyers or agents.
+              <strong>Confidential:</strong> Internal notes are visible only to DMC Staff and Operations Admins. Never exposed to B2B agents or customers.
             </span>
           </div>
 

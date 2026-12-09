@@ -1,18 +1,19 @@
 rules_version = '2';
 
 // Complete Firebase Storage Security Rules for TheUnbound Portal
-// Covers all 11 upload paths across Booking Operations, Quotations, and Admin CMS:
+// Covers all 12 upload paths across Booking Operations, Financial Proofs, Quotations, and Admin CMS:
 // 1.  bookings/{bookingId}/passengers/{passengerId}/documents/{docId}/{fileName}
 // 2.  bookings/{bookingId}/proforma-invoices/{invoiceId}/{fileName}
 // 3.  bookings/{bookingId}/booking-orders/{orderId}/{fileName}
 // 4.  bookings/{bookingId}/serviceItems/{serviceItemId}/tickets/{docId}/{fileName}
-// 5.  quotations/{quoteId}/assets/{fileName}
-// 6.  websiteContent/aboutUs/meetOurTeam/{teamMemberId}/{fileName}
-// 7.  gallery/photos/{fileName}
-// 8.  partners/logos/{fileName}
-// 9.  affiliations/logos/{fileName}
-// 10. affiliations/banners/{fileName}
-// 11. homepage/video-thumbnails/{fileName}
+// 5.  bookings/{bookingId}/payments/{paymentId}/proofs/{proofId}/{fileName}
+// 6.  quotations/{quoteId}/assets/{fileName}
+// 7.  websiteContent/aboutUs/meetOurTeam/{teamMemberId}/{fileName}
+// 8.  gallery/photos/{fileName}
+// 9.  partners/logos/{fileName}
+// 10. affiliations/logos/{fileName}
+// 11. affiliations/banners/{fileName}
+// 12. homepage/video-thumbnails/{fileName}
 // Default-deny for all other paths.
 
 service firebase.storage {
@@ -38,6 +39,25 @@ service firebase.storage {
         'image/jpeg',
         'application/pdf',
         'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+      ];
+    }
+
+    function isValidPaymentProofFilename(fileName) {
+      return fileName is string
+        && fileName.size() > 0
+        && fileName.size() <= 160
+        && fileName.lower().matches('^[a-z0-9._-]+\\.(pdf|jpg|jpeg|png|webp|heic|heif)$');
+    }
+
+    function isValidPaymentProofMime() {
+      return request.resource.contentType in [
+        'application/pdf',
+        'image/jpeg',
+        'image/jpg',
+        'image/png',
+        'image/webp',
+        'image/heic',
+        'image/heif'
       ];
     }
 
@@ -281,6 +301,66 @@ service firebase.storage {
           isAuthorizedAdminStaff(bookingId)
           || (
             isAuthorizedInternalTicketStaff(bookingId)
+            && resource.metadata.uploadedByUid == request.auth.uid
+          )
+        );
+    }
+
+    function isAuthorizedPaymentProofStaff(bookingId) {
+      return isAuthorizedInternalTicketStaff(bookingId)
+        || (
+          isAuthenticated()
+          && !isExplicitExternalRole()
+          && !isAccountSuspendedOrRevoked()
+          && 'email' in request.auth.token
+          && request.auth.token.email is string
+          && request.auth.token.email.lower().matches('^[^@]+@theunbound\\.(in|com)$')
+          && isBookingAllowedByClaims(bookingId)
+        );
+    }
+
+    // 5. Booking Payment Proofs & Bank Remittance Slips (PDF, JPG/JPEG, PNG, WebP, HEIC/HEIF, max 15 MB):
+    // Path: bookings/{bookingId}/payments/{paymentId}/proofs/{proofId}/{fileName}
+    match /bookings/{bookingId}/payments/{paymentId}/proofs/{proofId}/{fileName} {
+      allow read: if isAuthorizedPaymentProofStaff(bookingId)
+        && isValidPathId(bookingId)
+        && isValidPathId(paymentId)
+        && isValidPathId(proofId)
+        && resource != null
+        && resource.metadata != null
+        && resource.metadata.bookingId == bookingId
+        && resource.metadata.paymentId == paymentId
+        && resource.metadata.proofId == proofId;
+
+      allow create: if isAuthorizedPaymentProofStaff(bookingId)
+        && isValidPathId(bookingId)
+        && isValidPathId(paymentId)
+        && isValidPathId(proofId)
+        && isValidPaymentProofFilename(fileName)
+        && request.resource != null
+        && request.resource.size > 0
+        && request.resource.size <= 15 * 1024 * 1024
+        && isValidPaymentProofMime()
+        && request.resource.metadata != null
+        && request.resource.metadata.bookingId == bookingId
+        && request.resource.metadata.paymentId == paymentId
+        && request.resource.metadata.proofId == proofId
+        && request.resource.metadata.uploadedByUid == request.auth.uid;
+
+      allow update: if false; // Disallow in-place overwrite so replaced/rejected remittance slips remain immutable for audit
+
+      allow delete: if isValidPathId(bookingId)
+        && isValidPathId(paymentId)
+        && isValidPathId(proofId)
+        && resource != null
+        && resource.metadata != null
+        && resource.metadata.bookingId == bookingId
+        && resource.metadata.paymentId == paymentId
+        && resource.metadata.proofId == proofId
+        && (
+          isAuthorizedAdminStaff(bookingId)
+          || (
+            isAuthorizedPaymentProofStaff(bookingId)
             && resource.metadata.uploadedByUid == request.auth.uid
           )
         );

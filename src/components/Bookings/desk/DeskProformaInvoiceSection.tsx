@@ -749,14 +749,68 @@ ${companyName}`
         </div>
       )}
 
+      {/* Commercial Accounts Summary Strip (Separates Commercial Reconciliation from Proforma Documents) */}
+      {(() => {
+        const paymentSummary = db.calculateBookingPaymentSummary(booking);
+        const authoritativeAmt = latestAuthoritative.finalBookingAmount;
+        const paidAmt = paymentSummary.paidAmount || 0;
+        const outstandingAmt = Math.max(0, authoritativeAmt - paidAmt);
+        const creditAmt = paidAmt > authoritativeAmt ? paidAmt - authoritativeAmt : 0;
+        return (
+          <div className="grid grid-cols-2 lg:grid-cols-4 gap-3.5">
+            <div className="bg-white rounded-2xl p-4 border border-slate-200">
+              <span className="text-[11px] font-medium text-slate-500 block">Authoritative Booking Amount</span>
+              <span className="text-base sm:text-lg font-semibold font-mono tabular-nums text-slate-900 mt-1 block">
+                {formatCurrency(authoritativeAmt, latestAuthoritative.currency)}
+              </span>
+              <span className="text-[11px] text-slate-400 block mt-0.5">
+                Snapshot v{latestAuthoritative.sourcePricingSnapshotVersion}
+              </span>
+            </div>
+            <div className="bg-white rounded-2xl p-4 border border-slate-200">
+              <span className="text-[11px] font-medium text-slate-500 block">Payments Received</span>
+              <span className="text-base sm:text-lg font-semibold font-mono tabular-nums text-emerald-700 mt-1 block">
+                {formatCurrency(paidAmt, latestAuthoritative.currency)}
+              </span>
+              <span className="text-[11px] text-slate-400 block mt-0.5">Verified commercial ledger</span>
+            </div>
+            <div className="bg-white rounded-2xl p-4 border border-slate-200">
+              <span className="text-[11px] font-medium text-slate-500 block">
+                {creditAmt > 0 ? 'Account Credit Balance' : 'Outstanding Receivable'}
+              </span>
+              <span className={`text-base sm:text-lg font-semibold font-mono tabular-nums mt-1 block ${
+                creditAmt > 0 ? 'text-indigo-700' : outstandingAmt > 0 ? 'text-amber-700' : 'text-emerald-700'
+              }`}>
+                {creditAmt > 0
+                  ? formatCurrency(creditAmt, latestAuthoritative.currency)
+                  : outstandingAmt > 0
+                    ? formatCurrency(outstandingAmt, latestAuthoritative.currency)
+                    : 'Settled'}
+              </span>
+              <span className="text-[11px] text-slate-400 block mt-0.5">Commercial account status</span>
+            </div>
+            <div className="bg-white rounded-2xl p-4 border border-slate-200">
+              <span className="text-[11px] font-medium text-slate-500 block">Invoice Documents</span>
+              <span className="text-base sm:text-lg font-semibold font-mono tabular-nums text-slate-900 mt-1 block">
+                {allInvoices.length} Proforma · {uploadedInvoices.length} Manual
+              </span>
+              <span className="text-[11px] text-slate-400 block mt-0.5">
+                {needsRevisedProforma ? 'Revised proforma recommended' : 'Synchronised with latest pricing'}
+              </span>
+            </div>
+          </div>
+        );
+      })()}
+
       {/* Sub-Tab Navigation Bar */}
-      <div className="flex items-center gap-2 bg-white p-2 rounded-2xl border border-slate-200 shadow-2xs">
+      <div className="inline-flex flex-wrap items-center gap-1 bg-white p-1.5 rounded-2xl border border-slate-200">
         <button
+          type="button"
           onClick={() => setActiveInvoiceTab('proforma')}
-          className={`px-4 py-2 rounded-xl text-xs font-bold transition-all flex items-center gap-2 cursor-pointer ${
+          className={`px-3.5 py-2 rounded-xl text-xs font-semibold transition-colors flex items-center gap-2 cursor-pointer ${
             activeInvoiceTab === 'proforma'
-              ? 'bg-[#008f77] text-white shadow-2xs'
-              : 'bg-slate-50 text-slate-600 hover:bg-slate-100 border border-slate-200'
+              ? 'bg-[#00C6A6]/12 text-[#006b59]'
+              : 'text-slate-600 hover:bg-slate-50 hover:text-slate-900'
           }`}
         >
           <Receipt className="w-4 h-4" />
@@ -764,33 +818,34 @@ ${companyName}`
         </button>
 
         <button
+          type="button"
           onClick={() => setActiveInvoiceTab('manual')}
-          className={`px-4 py-2 rounded-xl text-xs font-bold transition-all flex items-center gap-2 cursor-pointer ${
+          className={`px-3.5 py-2 rounded-xl text-xs font-semibold transition-colors flex items-center gap-2 cursor-pointer ${
             activeInvoiceTab === 'manual'
-              ? 'bg-[#008f77] text-white shadow-2xs'
-              : 'bg-slate-50 text-slate-600 hover:bg-slate-100 border border-slate-200'
+              ? 'bg-[#00C6A6]/12 text-[#006b59]'
+              : 'text-slate-600 hover:bg-slate-50 hover:text-slate-900'
           }`}
         >
           <UploadCloud className="w-4 h-4" />
-          <span>Manual Uploaded Invoices ({uploadedInvoices.length})</span>
+          <span>Manual Uploaded Commercial Bills ({uploadedInvoices.length})</span>
         </button>
       </div>
 
       {/* SUB-TAB 1: SYSTEM-GENERATED PROFORMA INVOICES */}
       {activeInvoiceTab === 'proforma' && (
-        <div className="space-y-6">
+        <div className="space-y-5">
           {needsRevisedProforma && isInternal && (
             <div className="p-4 rounded-2xl bg-amber-50 border border-amber-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
               <div className="flex items-start gap-2.5 text-xs text-amber-900">
                 <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
                 <div>
-                  <p className="font-bold">
+                  <p className="font-semibold">
                     Booking Pricing Revised After Earlier Proforma Invoice (Snapshot v{latestAuthoritative.sourcePricingSnapshotVersion})
                   </p>
-                  <p className="text-[11px] text-amber-800 mt-0.5">
+                  <p className="text-xs text-amber-800 mt-0.5">
                     {activeInvoiceFreshness?.reason ||
                       booking.revisedPricingNotice ||
-                      `Previously issued proforma invoices remain preserved and immutable. Current authoritative Final Booking Amount is ${formatCurrency(latestAuthoritative.finalBookingAmount, latestAuthoritative.currency)}. Issue a Revised Proforma Invoice reflecting the latest committed snapshot.`}
+                      `Previously issued proforma invoices remain preserved and immutable. Current authoritative Final Booking Amount is ${formatCurrency(latestAuthoritative.finalBookingAmount, latestAuthoritative.currency)}.`}
                   </p>
                 </div>
               </div>
@@ -798,56 +853,44 @@ ${companyName}`
                 type="button"
                 disabled={isGenerating}
                 onClick={handleGenerateInvoice}
-                className="px-4 py-2 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-xs font-bold inline-flex items-center gap-1.5 shrink-0 cursor-pointer"
+                className="px-4 py-2 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-xs font-semibold inline-flex items-center gap-1.5 shrink-0 cursor-pointer"
               >
                 <RefreshCw className={`w-3.5 h-3.5 ${isGenerating ? 'animate-spin' : ''}`} />
                 <span>Generate Revised Proforma Invoice</span>
               </button>
             </div>
           )}
-          {/* Top Banner */}
-          <div className="bg-white rounded-3xl p-6 border border-slate-200 shadow-xs flex flex-col md:flex-row md:items-center justify-between gap-4">
+
+          {/* Proforma Action Header */}
+          <div className="bg-white rounded-2xl p-5 border border-slate-200 flex flex-col md:flex-row md:items-center justify-between gap-4">
             <div>
-              <div className="flex items-center gap-2 mb-1">
-                <span className="text-xs font-black uppercase tracking-wider text-teal-700 flex items-center gap-1.5">
-                  <Receipt className="w-4 h-4" />
-                  Authoritative Proforma Billing
-                </span>
-                <span className="text-slate-300">•</span>
-                <span className="font-mono text-xs text-slate-500 font-bold">
-                  {allInvoices.length} Invoices Generated
-                </span>
-                <span className="text-slate-300">•</span>
-                <span className="font-mono text-xs text-teal-700 font-bold">
-                  Current Booking Total: {formatCurrency(latestAuthoritative.finalBookingAmount, latestAuthoritative.currency)} (Snap v{latestAuthoritative.sourcePricingSnapshotVersion})
-                </span>
-              </div>
-              <h2 className="text-xl font-black text-slate-900 tracking-tight">
-                Proforma Invoices & Commercial Accounts
-              </h2>
+              <h3 className="text-sm font-semibold text-slate-900">
+                Authoritative Proforma Invoices
+              </h3>
               <p className="text-xs text-slate-500 max-w-2xl mt-0.5">
-                Auto-generated from authoritative committed booking pricing snapshots. Historical issued versions remain strictly immutable and are marked outdated if a later discount or pricing revision occurs.
+                Generated from committed booking pricing snapshots. Issued invoices remain immutable and are flagged if subsequent discounts or pricing updates occur.
               </p>
             </div>
 
             {isInternal && (
-              <div className="flex items-center gap-2 flex-wrap">
+              <div className="flex items-center gap-2 flex-wrap shrink-0">
                 <button
                   type="button"
                   onClick={() => setShowAuditHistoryPanel(prev => !prev)}
-                  className={`px-3.5 py-2 rounded-xl text-xs font-bold transition-all flex items-center gap-1.5 border cursor-pointer ${
+                  className={`px-3.5 py-2 rounded-xl text-xs font-semibold transition-colors flex items-center gap-1.5 border cursor-pointer ${
                     showAuditHistoryPanel
-                      ? 'bg-purple-600 text-white border-purple-600'
-                      : 'bg-purple-50 text-purple-800 border-purple-200 hover:bg-purple-100'
+                      ? 'bg-slate-900 text-white border-slate-900'
+                      : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
                   }`}
                 >
                   <History className="w-3.5 h-3.5" />
                   <span>Audit History ({combinedAuditHistory.length})</span>
                 </button>
                 <button
+                  type="button"
                   onClick={handleGenerateInvoice}
                   disabled={isGenerating}
-                  className={`px-4 py-2 rounded-xl bg-teal-600 hover:bg-teal-700 text-white text-xs font-bold transition-all flex items-center gap-1.5 shadow-xs ${
+                  className={`px-4 py-2 rounded-xl bg-[#008972] hover:bg-[#007360] text-white text-xs font-semibold transition-colors flex items-center gap-1.5 ${
                     isGenerating ? 'opacity-60 cursor-not-allowed' : 'cursor-pointer'
                   }`}
                 >

@@ -1964,6 +1964,83 @@ service cloud.firestore {
 
         allow delete: if isValidId(bookingId) && isValidId(docId) && isSuperAdmin();
       }
+
+      // Payment Proof & Bank Remittance Metadata Subcollection (Internal Operations / Finance / Admin ONLY)
+      // Authoritative binary files live exclusively in Firebase Storage at:
+      //   bookings/{bookingId}/payments/{paymentId}/proofs/{proofId}/{sanitizedFileName}
+      // Zero Base64/blobs stored in Firestore; zero public/Buyer/B2B Agent access.
+      match /payment_proofs/{proofId} {
+        allow get: if isValidId(bookingId) &&
+          isValidId(proofId) &&
+          canAccessBookingPaymentProofs(bookingId);
+
+        allow list: if isValidId(bookingId) &&
+          canAccessBookingPaymentProofs(bookingId);
+
+        allow create: if isValidId(bookingId) &&
+          isValidId(proofId) &&
+          canAccessBookingPaymentProofs(bookingId) &&
+          isValidBookingPaymentProofDocument(request.resource.data, bookingId, proofId) &&
+          request.resource.data.uploadedByUid == request.auth.uid &&
+          request.resource.data.verificationStatus == 'PENDING_VERIFICATION' &&
+          request.resource.data.isCurrent == true &&
+          exists(/databases/$(database)/documents/bookings/$(bookingId));
+
+        allow update: if isValidId(bookingId) &&
+          isValidId(proofId) &&
+          canAccessBookingPaymentProofs(bookingId) &&
+          isValidBookingPaymentProofDocument(request.resource.data, bookingId, proofId) &&
+          request.resource.data.id == resource.data.id &&
+          request.resource.data.proofId == resource.data.proofId &&
+          request.resource.data.bookingId == resource.data.bookingId &&
+          request.resource.data.paymentId == resource.data.paymentId &&
+          request.resource.data.storagePath == resource.data.storagePath &&
+          request.resource.data.originalFileName == resource.data.originalFileName &&
+          request.resource.data.sanitizedFileName == resource.data.sanitizedFileName &&
+          request.resource.data.mimeType == resource.data.mimeType &&
+          request.resource.data.fileExtension == resource.data.fileExtension &&
+          request.resource.data.fileSize == resource.data.fileSize &&
+          request.resource.data.uploadedByUid == resource.data.uploadedByUid &&
+          request.resource.data.uploadedAt == resource.data.uploadedAt &&
+          request.resource.data.documentVersion == resource.data.documentVersion &&
+          request.resource.data.createdAt == resource.data.createdAt && (
+            // Action 1: Finalize uploadStatus transition (METADATA_SAVED -> ATTACHED) after booking sync
+            (
+              request.resource.data.verificationStatus == resource.data.verificationStatus &&
+              request.resource.data.isCurrent == resource.data.isCurrent &&
+              request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+                'uploadStatus', 'updatedAt'
+              ])
+            ) ||
+            // Action 2: Mark prior proof version SUPERSEDED when a replacement version is uploaded (preserves prior file & audit history)
+            (
+              resource.data.isCurrent == true &&
+              request.resource.data.isCurrent == false &&
+              request.resource.data.verificationStatus in ['SUPERSEDED', 'REJECTED'] &&
+              ('replacedByProofId' in request.resource.data) &&
+              request.resource.data.replacedByProofId is string &&
+              request.resource.data.replacedByProofId.size() > 0 &&
+              request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+                'isCurrent', 'verificationStatus', 'replacedByProofId', 'replacedAt',
+                'replacedByUid', 'replacedByName', 'replaceReason', 'updatedAt'
+              ])
+            ) ||
+            // Action 3: Financial Verification (UNDER_REVIEW / VERIFIED / REJECTED / REPLACEMENT_REQUIRED) by authorised Finance/Admin
+            (
+              canVerifyBookingPaymentProofs() &&
+              request.resource.data.isCurrent == resource.data.isCurrent &&
+              request.resource.data.verificationStatus in [
+                'PENDING_VERIFICATION', 'UNDER_REVIEW', 'VERIFIED', 'REJECTED', 'REPLACEMENT_REQUIRED'
+              ] &&
+              request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+                'verificationStatus', 'verificationNotes', 'rejectionReason',
+                'verifiedByUid', 'verifiedByName', 'verifiedAt', 'updatedAt'
+              ])
+            )
+          );
+
+        allow delete: if isValidId(bookingId) && isValidId(proofId) && isSuperAdmin();
+      }
     }
 
     function bookingFieldMatchesEmail(bookingData, fieldName) {
@@ -2075,6 +2152,101 @@ service cloud.firestore {
         (!('deleteReason' in data) || isOptStringOrNull(data.deleteReason, 400)) &&
         (!('idempotencyKey' in data) || isOptStringOrNull(data.idempotencyKey, 256)) &&
         data.isInternalOnly == true;
+    }
+
+    function canAccessBookingPaymentProofs(bookingId) {
+      return canAccessBookingTickets(bookingId);
+    }
+
+    function canVerifyBookingPaymentProofs() {
+      return isSuperAdmin() || (
+        isAuthenticated() &&
+        hasUserDoc(request.auth.uid) &&
+        isUserApprovedDoc(currentUserData()) && (
+          (isUserMasterAdminDoc(currentUserData()) && !userAdminFinancialRevoked(currentUserData())) ||
+          userHasCmsFinance(currentUserData())
+        )
+      );
+    }
+
+    function isValidBookingPaymentProofDocument(data, bookingId, proofId) {
+      return isValidId(bookingId) &&
+        isValidId(proofId) &&
+        data != null &&
+        data.keys().hasAll([
+          'id', 'proofId', 'bookingId', 'paymentId', 'storagePath',
+          'originalFileName', 'sanitizedFileName', 'mimeType', 'fileExtension', 'fileSize',
+          'uploadedByUid', 'uploadedByName', 'uploadedByRole', 'uploadedAt',
+          'uploadStatus', 'verificationStatus', 'documentVersion', 'isCurrent',
+          'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'proofId', 'bookingId', 'bookingReference', 'paymentId',
+          'paymentScheduleId', 'trancheId', 'trancheLabel',
+          'storagePath', 'downloadUrl', 'originalFileName', 'sanitizedFileName',
+          'mimeType', 'fileExtension', 'fileSize',
+          'uploadedByUid', 'uploadedByName', 'uploadedByRole', 'uploadedAt',
+          'uploadStatus', 'verificationStatus', 'verificationNotes', 'rejectionReason',
+          'verifiedByUid', 'verifiedByName', 'verifiedAt',
+          'documentVersion', 'isCurrent', 'replacesProofId', 'replacedByProofId',
+          'replaceReason', 'replacedAt', 'replacedByUid', 'replacedByName',
+          'idempotencyKey', 'createdAt', 'updatedAt'
+        ]) &&
+        data.id is string && data.id == proofId &&
+        data.proofId is string && data.proofId == proofId &&
+        data.bookingId is string && data.bookingId == bookingId &&
+        (!('bookingReference' in data) || isOptStringOrNull(data.bookingReference, 80)) &&
+        data.paymentId is string && data.paymentId.size() > 0 && data.paymentId.size() <= 128 &&
+        (!('paymentScheduleId' in data) || isOptStringOrNull(data.paymentScheduleId, 128)) &&
+        (!('trancheId' in data) || isOptStringOrNull(data.trancheId, 128)) &&
+        (!('trancheLabel' in data) || isOptStringOrNull(data.trancheLabel, 160)) &&
+        data.storagePath is string && data.storagePath.size() > 0 && data.storagePath.size() <= 512 &&
+        (
+          data.storagePath.matches('^bookings/[^/]+/payments/[^/]+/proofs/[^/]+/.+$') ||
+          data.storagePath.matches('^bookings/[^/]+/passengers/payment_[^/]+/documents/[^/]+/.+$')
+        ) &&
+        (!('downloadUrl' in data) || (
+          isOptStringOrNull(data.downloadUrl, 1024) &&
+          (data.downloadUrl == null || !data.downloadUrl.matches('^data:.*'))
+        )) &&
+        data.originalFileName is string && data.originalFileName.size() > 0 && data.originalFileName.size() <= 255 &&
+        data.sanitizedFileName is string && data.sanitizedFileName.size() > 0 && data.sanitizedFileName.size() <= 160 &&
+        data.mimeType in [
+          'application/pdf',
+          'image/jpeg',
+          'image/png',
+          'image/webp',
+          'image/heic',
+          'image/heif'
+        ] &&
+        data.fileExtension in ['pdf', 'jpg', 'jpeg', 'png', 'webp', 'heic', 'heif'] &&
+        (data.fileSize is int || data.fileSize is number) &&
+        data.fileSize > 0 && data.fileSize <= 15728640 &&
+        data.uploadedByUid is string && data.uploadedByUid.size() > 0 && data.uploadedByUid.size() <= 128 &&
+        data.uploadedByName is string && data.uploadedByName.size() > 0 && data.uploadedByName.size() <= 160 &&
+        data.uploadedByRole is string && data.uploadedByRole.size() > 0 && data.uploadedByRole.size() <= 64 &&
+        data.uploadedAt is string && data.uploadedAt.size() > 0 && data.uploadedAt.size() <= 64 &&
+        data.uploadStatus in ['UPLOADED_TO_STORAGE', 'METADATA_SAVED', 'ATTACHED'] &&
+        data.verificationStatus in [
+          'PENDING_VERIFICATION', 'UNDER_REVIEW', 'VERIFIED', 'REJECTED', 'REPLACEMENT_REQUIRED', 'SUPERSEDED'
+        ] &&
+        (!('verificationNotes' in data) || isOptStringOrNull(data.verificationNotes, 2000)) &&
+        (!('rejectionReason' in data) || isOptStringOrNull(data.rejectionReason, 2000)) &&
+        (!('verifiedByUid' in data) || isOptStringOrNull(data.verifiedByUid, 128)) &&
+        (!('verifiedByName' in data) || isOptStringOrNull(data.verifiedByName, 160)) &&
+        (!('verifiedAt' in data) || isOptStringOrNull(data.verifiedAt, 64)) &&
+        (data.documentVersion is int || data.documentVersion is number) &&
+        data.documentVersion >= 1 && data.documentVersion <= 1000 &&
+        data.isCurrent is bool &&
+        (!('replacesProofId' in data) || isOptStringOrNull(data.replacesProofId, 128)) &&
+        (!('replacedByProofId' in data) || isOptStringOrNull(data.replacedByProofId, 128)) &&
+        (!('replaceReason' in data) || isOptStringOrNull(data.replaceReason, 400)) &&
+        (!('replacedAt' in data) || isOptStringOrNull(data.replacedAt, 64)) &&
+        (!('replacedByUid' in data) || isOptStringOrNull(data.replacedByUid, 128)) &&
+        (!('replacedByName' in data) || isOptStringOrNull(data.replacedByName, 160)) &&
+        (!('idempotencyKey' in data) || isOptStringOrNull(data.idempotencyKey, 256)) &&
+        data.createdAt is string && data.createdAt.size() > 0 && data.createdAt.size() <= 64 &&
+        data.updatedAt is string && data.updatedAt.size() > 0 && data.updatedAt.size() <= 64;
     }
 
     // =========================================================================

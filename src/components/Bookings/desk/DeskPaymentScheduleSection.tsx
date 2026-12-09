@@ -429,7 +429,7 @@ export const DeskPaymentScheduleSection: React.FC<DeskPaymentScheduleSectionProp
       user: currentUser
     });
     setIsLoadingPreview(false);
-    if (!res.ok) {
+    if (res.ok === false) {
       setStatusNotice({ type: 'error', message: res.error });
       return;
     }
@@ -473,7 +473,7 @@ export const DeskPaymentScheduleSection: React.FC<DeskPaymentScheduleSectionProp
     });
     setIsSaving(false);
 
-    if (!saveRes.ok) {
+    if (saveRes.ok === false) {
       setStatusNotice({ type: 'error', message: saveRes.error });
       return;
     }
@@ -544,7 +544,8 @@ export const DeskPaymentScheduleSection: React.FC<DeskPaymentScheduleSectionProp
       });
       onRefresh();
     } else {
-      setFormError(res.error || 'Failed to save payment schedule.');
+      const errorMsg = 'error' in res ? res.error : 'Failed to save payment schedule.';
+      setFormError(errorMsg || 'Failed to save payment schedule.');
     }
   };
 
@@ -809,121 +810,118 @@ export const DeskPaymentScheduleSection: React.FC<DeskPaymentScheduleSectionProp
         </div>
       )}
 
-      {/* Header & Summary KPIs */}
-      <div className="bg-white rounded-3xl p-6 border border-slate-200 shadow-xs space-y-5">
+      {/* A. Payment Schedule Summary & Controls */}
+      <div className="bg-white rounded-2xl p-5 border border-slate-200 space-y-5">
         <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 pb-4 border-b border-slate-100">
           <div>
-            <div className="flex items-center gap-2 flex-wrap mb-1">
-              <span className="text-xs font-black uppercase tracking-wider text-teal-700 flex items-center gap-1.5">
-                <Calendar className="w-4 h-4" />
-                Commercial Payment Governance
-              </span>
-              <span className="px-2 py-0.5 rounded-md bg-slate-100 text-slate-700 border border-slate-200 text-[10px] font-mono font-bold">
+            <div className="flex items-center gap-2 flex-wrap">
+              <h3 className="text-sm font-semibold text-slate-900 flex items-center gap-1.5">
+                <Calendar className="w-4 h-4 text-[#008972]" />
+                <span>Payment Schedule Overview</span>
+              </h3>
+              <span className="px-2 py-0.5 rounded-md bg-slate-100 text-slate-700 border border-slate-200 text-[11px] font-mono font-medium">
                 Snapshot v{financials.latestSnapshotVersion}
               </span>
               {currentSchedule?.scheduleVersion && (
-                <span className="px-2 py-0.5 rounded-md bg-indigo-50 text-indigo-800 border border-indigo-200 text-[10px] font-mono font-bold">
+                <span className="px-2 py-0.5 rounded-md bg-indigo-50 text-indigo-800 border border-indigo-200 text-[11px] font-mono font-medium">
                   Schedule v{currentSchedule.scheduleVersion}
                 </span>
               )}
               {currentSchedule?.isPartialSchedule && (
-                <span className="px-2 py-0.5 rounded-md bg-sky-50 text-sky-800 border border-sky-200 text-[10px] font-black uppercase">
+                <span className="px-2 py-0.5 rounded-md bg-sky-50 text-sky-800 border border-sky-200 text-[11px] font-semibold">
                   Partial Schedule
                 </span>
               )}
             </div>
-            <h2 className="text-xl font-black text-slate-900 tracking-tight">
-              Payment Schedule &amp; Instalment Tranches
-            </h2>
-            <p className="text-xs text-slate-500 mt-0.5">
-              Synchronized with Latest Committed Booking Financial Snapshot ({financials.latestSnapshotId}).
+            <p className="text-xs text-slate-500 mt-1">
+              Authoritative schedule synchronised with Snapshot {financials.latestSnapshotId}.
             </p>
           </div>
 
-          <div className="flex items-center gap-2 flex-wrap">
+          <div className="flex items-center gap-2 flex-wrap shrink-0">
             {scheduleVersions.length > 0 && (
               <button
                 type="button"
                 onClick={() => setShowVersionHistory(prev => !prev)}
-                className="px-3.5 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 border border-slate-200 text-slate-800 text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
+                className="px-3 py-2 rounded-xl bg-slate-50 hover:bg-slate-100 border border-slate-200 text-slate-700 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
               >
-                <Layers className="w-3.5 h-3.5" />
+                <Layers className="w-3.5 h-3.5 text-slate-500" />
                 <span>Versions ({scheduleVersions.length})</span>
               </button>
             )}
             <button
               type="button"
               onClick={() => setShowAuditLog(prev => !prev)}
-              className="px-3.5 py-2 rounded-xl bg-purple-50 hover:bg-purple-100 border border-purple-200 text-purple-800 text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
+              className="px-3 py-2 rounded-xl bg-slate-50 hover:bg-slate-100 border border-slate-200 text-slate-700 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
             >
-              <History className="w-3.5 h-3.5" />
+              <History className="w-3.5 h-3.5 text-slate-500" />
               <span>Audit Log ({auditHistory.length})</span>
             </button>
             {canManageSchedule && !isEditing && (
               <button
                 type="button"
                 onClick={() => startEditing()}
-                className="px-4 py-2 rounded-xl bg-[#008f77] hover:bg-[#007360] text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer shadow-xs"
+                className="px-4 py-2 rounded-xl bg-[#008972] hover:bg-[#007360] text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
               >
                 <Edit3 className="w-3.5 h-3.5" />
-                <span>Manage / Edit Tranches</span>
+                <span>Manage Tranches</span>
               </button>
             )}
           </div>
         </div>
 
         {/* Authoritative KPI Cards */}
-        <div className="grid grid-cols-2 lg:grid-cols-6 gap-3">
-          <div className="p-3.5 rounded-2xl bg-slate-50 border border-slate-200">
-            <span className="text-[10px] font-bold uppercase text-slate-400 block">Original Amount</span>
-            <span className="text-sm font-black font-mono text-slate-800 mt-0.5 block">
+        <div className="grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-6 gap-3">
+          <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200/80">
+            <span className="text-[11px] font-medium text-slate-500 block">Original Amount</span>
+            <span className="text-sm font-semibold font-mono tabular-nums text-slate-800 mt-1 block">
               {formatCurrency(originalBookingAmount, currency)}
             </span>
             {totalDiscountApplied > 0 && (
-              <span className="text-[10px] text-amber-700 font-mono font-bold block mt-0.5">
-                Discount: -{formatCurrency(totalDiscountApplied, currency)}
+              <span className="text-[11px] text-amber-700 font-mono font-medium block mt-0.5 tabular-nums">
+                -{formatCurrency(totalDiscountApplied, currency)}
               </span>
             )}
           </div>
 
-          <div className="p-3.5 rounded-2xl bg-slate-900 text-white border border-slate-800">
-            <span className="text-[10px] font-bold uppercase text-teal-300 block">Revised Booking Amount</span>
-            <span className="text-base font-black font-mono mt-0.5 block">
+          <div className="p-3.5 rounded-xl bg-slate-900 text-white border border-slate-800">
+            <span className="text-[11px] font-medium text-[#00C6A6] block">Booking Amount</span>
+            <span className="text-sm sm:text-base font-semibold font-mono tabular-nums mt-1 block">
               {formatCurrency(authoritativeTotal, currency)}
             </span>
-            <span className="text-[10px] text-slate-400 font-mono block mt-0.5">
+            <span className="text-[11px] text-slate-400 font-mono block mt-0.5">
               Snapshot v{financials.latestSnapshotVersion}
             </span>
           </div>
 
-          <div className="p-3.5 rounded-2xl bg-slate-50 border border-slate-200">
-            <span className="text-[10px] font-bold uppercase text-slate-400 block">Total Scheduled</span>
-            <span className="text-base font-black font-mono text-slate-900 mt-0.5 block">
+          <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200/80">
+            <span className="text-[11px] font-medium text-slate-500 block">Total Scheduled</span>
+            <span className="text-sm sm:text-base font-semibold font-mono tabular-nums text-slate-900 mt-1 block">
               {formatCurrency(isEditing ? editTotalScheduled : totalScheduledActive, currency)}
             </span>
-            <span className="text-[10px] text-slate-500 font-mono block mt-0.5">
+            <span className="text-[11px] text-slate-500 block mt-0.5 tabular-nums">
               {isEditing ? rows.length : currentInstallments.length} tranche(s)
             </span>
           </div>
 
-          <div className="p-3.5 rounded-2xl bg-emerald-50/70 border border-emerald-200">
-            <span className="text-[10px] font-bold uppercase text-emerald-700 block">Payments Applied</span>
-            <span className="text-base font-black font-mono text-emerald-800 mt-0.5 block">
+          <div className="p-3.5 rounded-xl bg-emerald-50/70 border border-emerald-200/80">
+            <span className="text-[11px] font-medium text-emerald-800 block">Payments Applied</span>
+            <span className="text-sm sm:text-base font-semibold font-mono tabular-nums text-emerald-800 mt-1 block">
               {formatCurrency(amountReceived, currency)}
             </span>
             {financials.pendingVerificationAmount > 0 && (
-              <span className="text-[10px] text-amber-700 font-mono block mt-0.5">
-                Pending verify: {formatCurrency(financials.pendingVerificationAmount, currency)}
+              <span className="text-[11px] text-amber-700 font-mono block mt-0.5 tabular-nums">
+                Pending: {formatCurrency(financials.pendingVerificationAmount, currency)}
               </span>
             )}
           </div>
 
-          <div className="p-3.5 rounded-2xl bg-amber-50/70 border border-amber-200">
-            <span className="text-[10px] font-bold uppercase text-amber-700 block">
-              {creditBalance > 0 ? 'Credit / Overpayment' : 'Outstanding Balance'}
+          <div className="p-3.5 rounded-xl bg-amber-50/70 border border-amber-200/80">
+            <span className="text-[11px] font-medium text-amber-800 block">
+              {creditBalance > 0 ? 'Credit Balance' : 'Outstanding'}
             </span>
             <span
-              className={`text-base font-black font-mono mt-0.5 block ${
+              className={`text-sm sm:text-base font-semibold font-mono tabular-nums mt-1 block ${
                 creditBalance > 0 ? 'text-indigo-700' : 'text-amber-800'
               }`}
             >
@@ -932,7 +930,7 @@ export const DeskPaymentScheduleSection: React.FC<DeskPaymentScheduleSectionProp
           </div>
 
           <div
-            className={`p-3.5 rounded-2xl border ${
+            className={`p-3.5 rounded-xl border ${
               isEditing
                 ? isEditValidAllocation
                   ? 'bg-teal-50/70 border-teal-200'
@@ -942,7 +940,7 @@ export const DeskPaymentScheduleSection: React.FC<DeskPaymentScheduleSectionProp
                   : 'bg-amber-50 border-amber-300'
             }`}
           >
-            <span className="text-[10px] font-bold uppercase text-slate-500 block">Schedule Status</span>
+            <span className="text-[11px] font-medium text-slate-500 block">Schedule Status</span>
             {isEditing ? (
               isEditExactMatch ? (
                 <span className="text-xs font-black text-teal-800 flex items-center gap-1 mt-1">

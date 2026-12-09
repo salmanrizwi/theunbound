@@ -293,51 +293,51 @@ export const BookingTasksSection: React.FC<BookingTasksSectionProps> = ({
   return (
     <div className="space-y-5" id="booking-tasks-section">
       {/* 1. BOOKING TASK SUMMARY METRICS */}
-      <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-6 gap-3">
-        <div className="bg-white p-3.5 rounded-2xl border border-slate-200 shadow-2xs">
-          <span className="text-[11px] font-semibold text-slate-500 uppercase tracking-wider block">Total Tasks</span>
+      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
+        <div className="bg-white p-3.5 rounded-2xl border border-slate-200">
+          <span className="text-[11px] font-medium text-slate-500 block">Total Tasks</span>
           <div className="flex items-baseline gap-1.5 mt-1">
-            <span className="text-xl font-black text-slate-900">{summary.totalTasks}</span>
+            <span className="text-xl font-semibold text-slate-900 tabular-nums">{summary.totalTasks}</span>
             <span className="text-[11px] text-slate-400">logged</span>
           </div>
         </div>
 
-        <div className="bg-white p-3.5 rounded-2xl border border-slate-200 shadow-2xs">
-          <span className="text-[11px] font-semibold text-amber-700 uppercase tracking-wider block">Open Tasks</span>
+        <div className="bg-white p-3.5 rounded-2xl border border-slate-200">
+          <span className="text-[11px] font-medium text-amber-700 block">Open Tasks</span>
           <div className="flex items-baseline gap-1.5 mt-1">
-            <span className="text-xl font-black text-amber-600">{summary.openTasksCount}</span>
+            <span className="text-xl font-semibold text-amber-600 tabular-nums">{summary.openTasksCount}</span>
             <span className="text-[11px] text-slate-400">pending</span>
           </div>
         </div>
 
-        <div className="bg-white p-3.5 rounded-2xl border border-slate-200 shadow-2xs">
-          <span className="text-[11px] font-semibold text-blue-700 uppercase tracking-wider block">Due Today</span>
+        <div className="bg-white p-3.5 rounded-2xl border border-slate-200">
+          <span className="text-[11px] font-medium text-blue-700 block">Due Today</span>
           <div className="flex items-baseline gap-1.5 mt-1">
-            <span className="text-xl font-black text-blue-600">{summary.dueTodayCount}</span>
+            <span className="text-xl font-semibold text-blue-600 tabular-nums">{summary.dueTodayCount}</span>
             <span className="text-[11px] text-slate-400">today</span>
           </div>
         </div>
 
-        <div className="bg-white p-3.5 rounded-2xl border border-slate-200 shadow-2xs">
-          <span className="text-[11px] font-semibold text-rose-700 uppercase tracking-wider block">Overdue</span>
+        <div className="bg-white p-3.5 rounded-2xl border border-slate-200">
+          <span className="text-[11px] font-medium text-rose-700 block">Overdue</span>
           <div className="flex items-baseline gap-1.5 mt-1">
-            <span className="text-xl font-black text-rose-600">{summary.overdueCount}</span>
+            <span className="text-xl font-semibold text-rose-600 tabular-nums">{summary.overdueCount}</span>
             <span className="text-[11px] text-slate-400">urgent</span>
           </div>
         </div>
 
-        <div className="bg-white p-3.5 rounded-2xl border border-slate-200 shadow-2xs">
-          <span className="text-[11px] font-semibold text-emerald-700 uppercase tracking-wider block">Completed</span>
+        <div className="bg-white p-3.5 rounded-2xl border border-slate-200">
+          <span className="text-[11px] font-medium text-emerald-700 block">Completed</span>
           <div className="flex items-baseline gap-1.5 mt-1">
-            <span className="text-xl font-black text-emerald-600">{summary.completedTasksCount}</span>
+            <span className="text-xl font-semibold text-emerald-600 tabular-nums">{summary.completedTasksCount}</span>
             <span className="text-[11px] text-slate-400">done</span>
           </div>
         </div>
 
-        <div className="bg-white p-3.5 rounded-2xl border border-slate-200 shadow-2xs">
-          <span className="text-[11px] font-semibold text-[#008f77] uppercase tracking-wider block">My Tasks</span>
+        <div className="bg-white p-3.5 rounded-2xl border border-slate-200">
+          <span className="text-[11px] font-medium text-[#008972] block">My Tasks</span>
           <div className="flex items-baseline gap-1.5 mt-1">
-            <span className="text-xl font-black text-[#008f77]">{summary.myTasksCount}</span>
+            <span className="text-xl font-semibold text-[#008972] tabular-nums">{summary.myTasksCount}</span>
             <span className="text-[11px] text-slate-400">assigned</span>
           </div>
         </div>
@@ -347,14 +347,14 @@ export const BookingTasksSection: React.FC<BookingTasksSectionProps> = ({
       {(summary.nextUpcomingTask || summary.pendingOperationalActionsCount > 0) && (
         <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
           {summary.nextUpcomingTask && (
-            <div className="bg-gradient-to-r from-amber-50 to-orange-50/40 p-3.5 rounded-2xl border border-amber-200/80 flex items-start gap-3 text-xs">
+            <div className="bg-amber-50/80 p-3.5 rounded-2xl border border-amber-200 flex items-start gap-3 text-xs">
               <Clock className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
               <div className="space-y-0.5 min-w-0">
-                <span className="text-[10px] font-bold text-amber-800 uppercase tracking-wider block">Next Upcoming Task</span>
-                <p className="font-bold text-slate-900 truncate">{summary.nextUpcomingTask.title || summary.nextUpcomingTask.taskName}</p>
-                <div className="text-[11px] text-slate-600 flex items-center gap-2">
-                  <span>Due: <strong>{summary.nextUpcomingTask.dueDate || summary.nextUpcomingTask.startDate} at {summary.nextUpcomingTask.dueTime || summary.nextUpcomingTask.startTime}</strong></span>
-                  <span>•</span>
+                <span className="text-[10px] font-semibold text-amber-800 uppercase tracking-wider block">Next Upcoming Task</span>
+                <p className="font-semibold text-slate-900 truncate">{summary.nextUpcomingTask.title || summary.nextUpcomingTask.taskName}</p>
+                <div className="text-[11px] text-slate-600 flex items-center gap-2 flex-wrap">
+                  <span>Due: <strong className="tabular-nums">{summary.nextUpcomingTask.dueDate || summary.nextUpcomingTask.startDate} at {summary.nextUpcomingTask.dueTime || summary.nextUpcomingTask.startTime}</strong></span>
+                  <span>·</span>
                   <span>Assigned to: <strong>{summary.nextUpcomingTask.assignedToName || 'Unassigned'}</strong></span>
                 </div>
               </div>
@@ -362,13 +362,13 @@ export const BookingTasksSection: React.FC<BookingTasksSectionProps> = ({
           )}
 
           {summary.pendingOperationalActionsCount > 0 && (
-            <div className="bg-gradient-to-r from-rose-50 to-pink-50/40 p-3.5 rounded-2xl border border-rose-200/80 flex items-start gap-3 text-xs">
+            <div className="bg-rose-50/80 p-3.5 rounded-2xl border border-rose-200 flex items-start gap-3 text-xs">
               <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
               <div className="space-y-0.5 min-w-0">
-                <span className="text-[10px] font-bold text-rose-800 uppercase tracking-wider block">
+                <span className="text-[10px] font-semibold text-rose-800 uppercase tracking-wider block">
                   Pending Operational Actions ({summary.pendingOperationalActionsCount})
                 </span>
-                <p className="font-bold text-slate-900 truncate">
+                <p className="font-semibold text-slate-900 truncate">
                   {summary.pendingOperationalActions[0]?.title || 'Ground dispatch or supplier cutoff pending'}
                 </p>
                 <span className="text-[11px] text-slate-600">

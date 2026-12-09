@@ -122,6 +122,7 @@ export const PassengerManifestManager: React.FC<PassengerManifestManagerProps> =
   const [statusBanner, setStatusBanner] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
   const [recoverableDrafts, setRecoverableDrafts] = useState<RecoverablePassengerDocumentDraft[]>([]);
   const [isRetryingDraftId, setIsRetryingDraftId] = useState<string | null>(null);
+  const [selectedPassengerFilterId, setSelectedPassengerFilterId] = useState<string>('ALL');
 
   // Hydrate persisted documents from Firestore on mount / booking switch
   useEffect(() => {
@@ -1072,48 +1073,56 @@ export const PassengerManifestManager: React.FC<PassengerManifestManagerProps> =
     );
   };
 
+  const visiblePassengers =
+    selectedPassengerFilterId === 'ALL'
+      ? currentPassengers
+      : currentPassengers.filter(p => p.id === selectedPassengerFilterId);
+
+  const displayedPassengers =
+    visiblePassengers.length > 0 ? visiblePassengers : currentPassengers;
+
   return (
     <div
       id="booking-passenger-manifest-section"
-      className="bg-white rounded-3xl p-6 border border-slate-200 shadow-xs mb-6"
+      className="bg-white rounded-2xl p-5 sm:p-6 border border-slate-200 space-y-5"
     >
       {/* Section Header */}
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pb-4 border-b border-slate-100 mb-5">
-        <div>
-          <div className="flex items-center gap-2 flex-wrap">
-            <div className="p-1.5 rounded-xl bg-teal-50 text-[#008f77]">
-              <Users className="w-5 h-5 text-[#008f77]" />
+      <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-4 pb-4 border-b border-slate-100">
+        <div className="space-y-2">
+          <div className="flex items-center gap-2.5 flex-wrap">
+            <div className="p-1.5 rounded-lg bg-[#00C6A6]/12 text-[#008972]">
+              <Users className="w-4 h-4" />
             </div>
-            <h3 className="text-lg font-black text-slate-900">
+            <h3 className="text-base font-semibold text-slate-900">
               Passenger Manifest & Compliance Documents
             </h3>
-            <span
-              className={`px-2.5 py-0.5 rounded-full text-xs font-bold font-mono border ${
-                isFull
-                  ? 'bg-emerald-50 text-emerald-900 border-emerald-300'
-                  : 'bg-amber-50 text-amber-900 border-amber-300'
-              }`}
-            >
-              {currentPassengers.length} / {maxPax} Passengers
-            </span>
-            <span className="px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-teal-50 text-[#008f77] border border-teal-200 font-mono">
-              {persistedDocs.length} Saved Docs
-            </span>
             {isLoadingDocs && (
               <span className="text-[11px] text-slate-400 inline-flex items-center gap-1">
                 <Loader2 className="w-3 h-3 animate-spin" /> Syncing...
               </span>
             )}
+          </div>
+          <p className="text-xs text-slate-500">
+            Compliance documents are stored per passenger and scoped strictly to this booking.
+          </p>
+          <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs pt-0.5">
+            <span className={`font-semibold tabular-nums ${isFull ? 'text-emerald-700' : 'text-amber-700'}`}>
+              {currentPassengers.length} / {maxPax} Passengers Registered
+            </span>
+            <span className="text-slate-300">·</span>
+            <span className="font-semibold text-[#008972] tabular-nums">
+              {persistedDocs.length} Saved Compliance {persistedDocs.length === 1 ? 'Doc' : 'Docs'}
+            </span>
             {!canAddOrDelete && (
-              <span className="px-2.5 py-0.5 rounded-full text-[10px] font-bold bg-slate-100 text-slate-700 border border-slate-200 flex items-center gap-1">
-                <Lock className="w-3 h-3 text-slate-500" />
-                Submitted (Identity Locked)
-              </span>
+              <>
+                <span className="text-slate-300">·</span>
+                <span className="inline-flex items-center gap-1 text-slate-600 font-medium">
+                  <Lock className="w-3 h-3 text-slate-400" />
+                  Submitted (Identity Locked)
+                </span>
+              </>
             )}
           </div>
-          <p className="text-xs text-slate-500 mt-1">
-            Documents are stored permanently in Firebase Storage with Firestore metadata strictly scoped to this booking and individual passenger.
-          </p>
         </div>
 
         {canAddOrDelete && (
@@ -1122,13 +1131,13 @@ export const PassengerManifestManager: React.FC<PassengerManifestManagerProps> =
             type="button"
             onClick={openAddModal}
             disabled={isFull}
-            className={`flex items-center px-4 py-2 rounded-xl text-xs font-bold shadow-xs transition-all cursor-pointer ${
+            className={`flex items-center px-4 py-2 rounded-xl text-xs font-semibold transition-colors cursor-pointer shrink-0 ${
               isFull
                 ? 'bg-slate-100 text-slate-400 cursor-not-allowed border border-slate-200'
-                : 'bg-[#00C6A6] hover:bg-[#00b094] text-slate-950 shadow-md shadow-[#00C6A6]/20'
+                : 'bg-[#00C6A6] hover:bg-[#00b094] text-slate-950'
             }`}
           >
-            <span>
+            <span className="tabular-nums">
               Add Passenger Profile ({currentPassengers.length}/{maxPax})
             </span>
           </button>
@@ -1138,7 +1147,7 @@ export const PassengerManifestManager: React.FC<PassengerManifestManagerProps> =
       {/* Operation Status Banner */}
       {statusBanner && (
         <div
-          className={`p-3.5 mb-4 rounded-2xl border text-xs flex items-center justify-between gap-3 ${
+          className={`p-3.5 rounded-xl border text-xs flex items-center justify-between gap-3 ${
             statusBanner.type === 'success'
               ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
               : 'bg-rose-50 border-rose-200 text-rose-900'
@@ -1164,8 +1173,8 @@ export const PassengerManifestManager: React.FC<PassengerManifestManagerProps> =
 
       {/* Recoverable Metadata Save Failure Banner */}
       {recoverableDrafts.length > 0 && (
-        <div className="p-4 mb-5 rounded-2xl bg-amber-50 border border-amber-300 space-y-2.5">
-          <div className="flex items-center gap-2 text-xs font-black text-amber-950">
+        <div className="p-4 rounded-xl bg-amber-50 border border-amber-300 space-y-2.5">
+          <div className="flex items-center gap-2 text-xs font-semibold text-amber-950">
             <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
             <span>
               Action Required: {recoverableDrafts.length} Document(s) Uploaded to Storage Pending Metadata Save
@@ -1177,7 +1186,7 @@ export const PassengerManifestManager: React.FC<PassengerManifestManagerProps> =
               className="p-3 rounded-xl bg-white border border-amber-200 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs"
             >
               <div>
-                <p className="font-bold text-slate-900">
+                <p className="font-semibold text-slate-900">
                   {draft.document.documentType} — {draft.document.originalFileName} ({draft.document.passengerName})
                 </p>
                 <p className="text-[11px] text-rose-700 mt-0.5">{draft.failureReason}</p>
@@ -1186,7 +1195,7 @@ export const PassengerManifestManager: React.FC<PassengerManifestManagerProps> =
                 type="button"
                 disabled={isRetryingDraftId === draft.document.id}
                 onClick={() => handleRetryRecoverableDraft(draft)}
-                className="px-3 py-1.5 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-xs font-bold inline-flex items-center gap-1.5 shrink-0 cursor-pointer disabled:opacity-60"
+                className="px-3 py-1.5 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-xs font-semibold inline-flex items-center gap-1.5 shrink-0 cursor-pointer disabled:opacity-60"
               >
                 <RefreshCw
                   className={`w-3.5 h-3.5 ${isRetryingDraftId === draft.document.id ? 'animate-spin' : ''}`}
@@ -1200,21 +1209,58 @@ export const PassengerManifestManager: React.FC<PassengerManifestManagerProps> =
 
       {/* Submitted Booking Read-Only Notice for External Agents */}
       {!canEditIdentity && (
-        <div className="p-3.5 mb-5 rounded-2xl bg-sky-50/70 border border-sky-200 flex items-start gap-3">
+        <div className="p-3.5 rounded-xl bg-sky-50/70 border border-sky-200 flex items-start gap-3">
           <Lock className="w-4 h-4 text-sky-600 shrink-0 mt-0.5" />
           <div className="text-xs text-sky-900">
-            <span className="font-bold">Passenger Identity Locked:</span> This booking has been submitted. Passenger names, nationality, and birth dates are locked. You may still upload or replace travel compliance documents (Passport, Visa, PAN Card) at any time.
+            <span className="font-semibold">Passenger Identity Locked:</span> This booking has been submitted. Passenger names, nationality, and birth dates are locked. You may still upload or replace travel compliance documents (Passport, Visa, PAN Card) at any time.
           </div>
+        </div>
+      )}
+
+      {/* Passenger Focus Selector (for multi-passenger manifests) */}
+      {currentPassengers.length > 1 && (
+        <div className="flex items-center gap-2 overflow-x-auto pb-1">
+          <button
+            type="button"
+            onClick={() => setSelectedPassengerFilterId('ALL')}
+            className={`px-3 py-1.5 rounded-lg text-xs font-medium whitespace-nowrap transition-colors cursor-pointer border ${
+              selectedPassengerFilterId === 'ALL'
+                ? 'bg-[#00C6A6]/12 text-[#006b59] border-[#00C6A6]/40 font-semibold'
+                : 'bg-slate-50 text-slate-600 border-slate-200 hover:bg-slate-100'
+            }`}
+          >
+            All Passengers ({currentPassengers.length})
+          </button>
+          {currentPassengers.map(pax => {
+            const paxDocCount = (docsByPassenger.get(pax.id) || []).length;
+            const isSelected = selectedPassengerFilterId === pax.id;
+            return (
+              <button
+                key={pax.id}
+                type="button"
+                onClick={() => setSelectedPassengerFilterId(pax.id)}
+                className={`px-3 py-1.5 rounded-lg text-xs whitespace-nowrap transition-colors cursor-pointer border inline-flex items-center gap-1.5 ${
+                  isSelected
+                    ? 'bg-[#00C6A6]/12 text-[#006b59] border-[#00C6A6]/40 font-semibold'
+                    : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-50 font-medium'
+                }`}
+              >
+                <span className="font-mono text-[11px] text-slate-400">#{pax.passengerNumber}</span>
+                <span>{pax.fullName || `${pax.firstName} ${pax.lastName}`}</span>
+                <span className="text-[10px] text-slate-400 tabular-nums">({paxDocCount})</span>
+              </button>
+            );
+          })}
         </div>
       )}
 
       {/* Manifest Cards List */}
       {currentPassengers.length === 0 ? (
-        <div className="p-8 text-center border-2 border-dashed border-slate-200 rounded-3xl bg-slate-50/50">
-          <div className="p-2.5 rounded-2xl bg-teal-50 text-[#008f77] w-fit mx-auto mb-2">
-            <Users className="w-8 h-8 text-[#008f77]" />
+        <div className="p-8 text-center border-2 border-dashed border-slate-200 rounded-2xl bg-slate-50/50">
+          <div className="p-2.5 rounded-xl bg-[#00C6A6]/12 text-[#008972] w-fit mx-auto mb-2">
+            <Users className="w-7 h-7" />
           </div>
-          <p className="text-sm font-bold text-slate-800">No Passenger Profiles Configured Yet</p>
+          <p className="text-sm font-semibold text-slate-800">No Passenger Profiles Configured Yet</p>
           <p className="text-xs text-slate-500 max-w-md mx-auto mt-1 mb-4">
             {canAddOrDelete
               ? `Add all ${maxPax} passengers to fulfill document verification compliance.`
@@ -1224,15 +1270,15 @@ export const PassengerManifestManager: React.FC<PassengerManifestManagerProps> =
             <button
               type="button"
               onClick={openAddModal}
-              className="px-4 py-2 bg-[#00C6A6] hover:bg-[#00b094] text-slate-950 rounded-xl text-xs font-bold shadow-md shadow-[#00C6A6]/20 inline-flex items-center cursor-pointer"
+              className="px-4 py-2 bg-[#00C6A6] hover:bg-[#00b094] text-slate-950 rounded-xl text-xs font-semibold inline-flex items-center cursor-pointer"
             >
               <span>Add First Passenger (Lead)</span>
             </button>
           )}
         </div>
       ) : (
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-          {currentPassengers.map(pax => {
+        <div className={`grid grid-cols-1 ${displayedPassengers.length > 1 ? 'xl:grid-cols-2' : ''} gap-4`}>
+          {displayedPassengers.map(pax => {
             const paxDocs = docsByPassenger.get(pax.id) || [];
             const frontDoc = findActiveDocByCategory(pax.id, 'PASSPORT_FRONT');
             const backDoc = findActiveDocByCategory(pax.id, 'PASSPORT_BACK');

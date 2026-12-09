@@ -244,6 +244,15 @@ export interface ServiceItemTicketEligibility {
   reason?: string;
 }
 
+export interface TicketDownloadContext {
+  bookingId?: string;
+  documentId?: string;
+  serviceItemId?: string;
+  intent?: 'PREVIEW' | 'DOWNLOAD';
+  forceRefresh?: boolean;
+  userId?: string;
+}
+
 export interface ServiceItemTicketBinaryAdapter {
   uploadFile(params: {
     storagePath: string;
@@ -255,7 +264,7 @@ export interface ServiceItemTicketBinaryAdapter {
     onTaskReady?: (handle: ServiceItemTicketUploadHandle) => void;
     uploadConfig?: Partial<ServiceItemTicketUploadConfig>;
   }): Promise<{ storagePath: string; fileSize: number }>;
-  downloadBlob(storagePath: string, mimeType: string): Promise<Blob>;
+  downloadBlob(storagePath: string, mimeType: string, context?: TicketDownloadContext): Promise<Blob>;
   deleteFile(storagePath: string): Promise<void>;
 }
 
@@ -355,8 +364,61 @@ export interface DeleteServiceItemTicketInput {
 // In-flight deduplication guard (prevents duplicate uploads from double-clicks / rapid retries)
 const inFlightUploads = new Map<string, Promise<ServiceItemTicketOperationResult>>();
 
-// Session-scoped binary cache for fast authenticated previews/downloads within the active tab
-const sessionTicketBinaryCache = new Map<string, { bytes: Uint8Array; mimeType: string }>();
+// Session-scoped, user-bound, TTL-limited binary cache for fast authenticated previews/downloads.
+// Temporary auth/binaries are NEVER cached indefinitely and never leak across user accounts.
+const SESSION_TICKET_CACHE_TTL_MS = 10 * 60 * 1000; // 10 minutes
+const SESSION_TICKET_CACHE_MAX_ENTRIES = 25;
+
+interface CachedTicketBinaryEntry {
+  bytes: Uint8Array;
+  mimeType: string;
+  cachedAt: number;
+  uid: string;
+  storagePath: string;
+}
+
+const sessionTicketBinaryCache = new Map<string, CachedTicketBinaryEntry>();
+
+function buildTicketCacheKey(storagePath: string, uid?: string): string {
+  const activeUid = uid || auth.currentUser?.uid || 'anon';
+  return `${activeUid}::${storagePath}`;
+}
+
+function getCachedTicketBinary(storagePath: string, uid?: string): CachedTicketBinaryEntry | null {
+  const key = buildTicketCacheKey(storagePath, uid);
+  const entry = sessionTicketBinaryCache.get(key);
+  if (!entry) return null;
+  if (Date.now() - entry.cachedAt > SESSION_TICKET_CACHE_TTL_MS) {
+    sessionTicketBinaryCache.delete(key);
+    return null;
+  }
+  return entry;
+}
+
+function setCachedTicketBinary(storagePath: string, bytes: Uint8Array, mimeType: string, uid?: string): void {
+  const activeUid = uid || auth.currentUser?.uid || 'anon';
+  const key = buildTicketCacheKey(storagePath, activeUid);
+  // Evict oldest entry when cache exceeds bounded capacity
+  if (sessionTicketBinaryCache.size >= SESSION_TICKET_CACHE_MAX_ENTRIES && !sessionTicketBinaryCache.has(key)) {
+    const oldestKey = sessionTicketBinaryCache.keys().next().value;
+    if (oldestKey) sessionTicketBinaryCache.delete(oldestKey);
+  }
+  sessionTicketBinaryCache.set(key, {
+    bytes,
+    mimeType,
+    cachedAt: Date.now(),
+    uid: activeUid,
+    storagePath
+  });
+}
+
+function deleteCachedTicketBinaryByPath(storagePath: string): void {
+  for (const [key, entry] of sessionTicketBinaryCache.entries()) {
+    if (entry.storagePath === storagePath) {
+      sessionTicketBinaryCache.delete(key);
+    }
+  }
+}
 
 function sanitizePathSegment(raw: string, maxLen = 80): string {
   const cleaned = String(raw || '')
@@ -455,6 +517,310 @@ export function getTicketFormatBadgeLabel(ext: string): 'PDF' | 'JPG' | 'XLSX' {
   if (lowered === 'pdf') return 'PDF';
   if (lowered === 'xlsx') return 'XLSX';
   return 'JPG';
+}
+
+export type TicketAttachmentPreviewKind = 'PDF' | 'IMAGE' | 'XLSX' | 'UNSUPPORTED';
+
+const IMAGE_TICKET_EXTENSIONS = new Set(['jpg', 'jpeg', 'png', 'webp', 'gif']);
+
+/**
+ * Authoritatively classifies an attachment's preview kind using extension, original filename,
+ * MIME type, and (optionally) leading binary magic bytes. Never blindly forces unknown
+ * document formats into an image tag.
+ */
+export function resolveTicketAttachmentKind(
+  docRecord: Partial<Pick<ServiceItemTicketDocument, 'fileExtension' | 'originalFilename' | 'mimeType'>>,
+  bytes?: Uint8Array | null
+): TicketAttachmentPreviewKind {
+  const extFromField = String(docRecord.fileExtension || '').trim().toLowerCase().replace(/^\./, '');
+  const extFromName = extractExtension(String(docRecord.originalFilename || ''));
+  const ext = extFromField || extFromName;
+  const mime = String(docRecord.mimeType || '').trim().toLowerCase();
+
+  if (ext === 'pdf' || mime === 'application/pdf') return 'PDF';
+  if (
+    ext === 'xlsx' ||
+    mime === 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+  ) {
+    return 'XLSX';
+  }
+  if (
+    IMAGE_TICKET_EXTENSIONS.has(ext) ||
+    mime === 'image/jpeg' ||
+    mime === 'image/jpg' ||
+    mime === 'image/png' ||
+    mime === 'image/webp' ||
+    mime === 'image/gif'
+  ) {
+    return 'IMAGE';
+  }
+
+  // Fallback magic-byte sniffing ONLY if metadata had no usable extension or MIME type
+  if (!ext && (!mime || mime === 'application/octet-stream') && bytes && bytes.byteLength >= 4) {
+    if (hasPdfMagicBytes(bytes)) return 'PDF';
+    if (hasJpegMagicBytes(bytes)) return 'IMAGE';
+    if (
+      bytes[0] === 0x89 &&
+      bytes[1] === 0x50 &&
+      bytes[2] === 0x4e &&
+      bytes[3] === 0x47
+    ) {
+      return 'IMAGE';
+    }
+    if (hasZipLocalHeaderMagicBytes(bytes) && isValidXlsxWorkbook(bytes)) return 'XLSX';
+  }
+
+  return 'UNSUPPORTED';
+}
+
+export function getTicketFormatDisplayLabel(
+  docRecord: Partial<Pick<ServiceItemTicketDocument, 'fileExtension' | 'originalFilename' | 'mimeType'>>
+): string {
+  const extFromField = String(docRecord.fileExtension || '').trim().toLowerCase().replace(/^\./, '');
+  const extFromName = extractExtension(String(docRecord.originalFilename || ''));
+  const ext = extFromField || extFromName;
+  if (ext) {
+    if (ext === 'jpeg') return 'JPG';
+    return ext.toUpperCase().slice(0, 8);
+  }
+  const kind = resolveTicketAttachmentKind(docRecord);
+  if (kind === 'PDF') return 'PDF';
+  if (kind === 'XLSX') return 'XLSX';
+  if (kind === 'IMAGE') return 'IMAGE';
+  return 'FILE';
+}
+
+/**
+ * Preserves the originally uploaded filename verbatim (removing any accidental directory prefix)
+ * and appends the authoritative file extension ONLY if the stored filename had no extension.
+ */
+export function resolveTicketDownloadFilename(
+  docRecord: Partial<Pick<ServiceItemTicketDocument, 'originalFilename' | 'title' | 'fileExtension' | 'id'>>
+): string {
+  const leaf = String(docRecord.originalFilename || docRecord.title || `ticket_${docRecord.id || 'file'}`)
+    .trim()
+    .replace(/^.*[\\/]/, '')
+    .replace(/[\r\n\x00-\x1f\x7f]/g, '')
+    .trim();
+
+  const cleanExt = String(docRecord.fileExtension || '')
+    .trim()
+    .toLowerCase()
+    .replace(/^\./, '')
+    .replace(/[^a-z0-9]/g, '');
+
+  const base = leaf || (cleanExt ? `ticket.${cleanExt}` : 'ticket');
+  if (cleanExt && !/\.[a-z0-9]{2,6}$/i.test(base)) {
+    return `${base}.${cleanExt}`;
+  }
+  return base;
+}
+
+/**
+ * Normalizes and validates a Firebase Storage object path (strips `storage://`, `gs://<bucket>/`,
+ * and leading slashes; blocks path traversal and non-Storage external URLs).
+ */
+export function normalizeTicketStoragePath(
+  rawPath: string | undefined | null,
+  expectedBookingId?: string
+): { valid: true; storagePath: string } | { valid: false; error: string } {
+  if (typeof rawPath !== 'string') {
+    return { valid: false, error: 'Attachment metadata is missing its Firebase Storage path.' };
+  }
+  let cleaned = rawPath.trim();
+  if (!cleaned) {
+    return { valid: false, error: 'Attachment metadata has an empty Firebase Storage path.' };
+  }
+  if (/^https?:\/\//i.test(cleaned)) {
+    return {
+      valid: false,
+      error: 'Invalid Storage path: temporary or external HTTP URLs cannot be used as Storage object paths.'
+    };
+  }
+  if (/^storage:\/\//i.test(cleaned)) {
+    cleaned = cleaned.replace(/^storage:\/\//i, '');
+  } else if (/^gs:\/\//i.test(cleaned)) {
+    const withoutScheme = cleaned.replace(/^gs:\/\//i, '');
+    const slashIdx = withoutScheme.indexOf('/');
+    if (slashIdx <= 0) {
+      return { valid: false, error: 'Malformed gs:// Firebase Storage path on attachment metadata.' };
+    }
+    cleaned = withoutScheme.slice(slashIdx + 1);
+  }
+  cleaned = cleaned.replace(/^\/+/, '');
+
+  if (
+    !cleaned ||
+    cleaned.includes('..') ||
+    cleaned.includes('\\') ||
+    cleaned.includes('?') ||
+    cleaned.includes('#') ||
+    /[\x00-\x1f\x7f]/.test(cleaned)
+  ) {
+    return { valid: false, error: 'Attachment Storage path contains invalid or unsafe characters.' };
+  }
+
+  if (expectedBookingId) {
+    const safeBooking = sanitizePathSegment(expectedBookingId, 96);
+    const allowedPrefixes = [`bookings/${expectedBookingId}/`, `bookings/${safeBooking}/`];
+    if (!allowedPrefixes.some(prefix => cleaned.startsWith(prefix))) {
+      return {
+        valid: false,
+        error: `Attachment Storage path does not match booking "${expectedBookingId}".`
+      };
+    }
+  }
+
+  return { valid: true, storagePath: cleaned };
+}
+
+/**
+ * Verifies downloaded binary bytes are non-empty and are NOT an HTML error page or
+ * Firebase JSON error payload accidentally returned under a document filename.
+ */
+export function validateDownloadedTicketBytes(
+  bytes: Uint8Array,
+  declaredMimeType?: string
+): { valid: true } | { valid: false; error: string } {
+  if (!bytes || bytes.byteLength <= 0) {
+    return { valid: false, error: 'The retrieved file is empty (0 bytes) and cannot be previewed or downloaded.' };
+  }
+  const lowerMime = String(declaredMimeType || '').toLowerCase();
+  if (lowerMime.includes('text/html')) {
+    return {
+      valid: false,
+      error: 'Received an HTML error page instead of the original attachment file.'
+    };
+  }
+  const probeLen = Math.min(bytes.byteLength, 256);
+  let head = '';
+  for (let i = 0; i < probeLen; i++) {
+    const b = bytes[i];
+    if (b === 0) break;
+    head += String.fromCharCode(b);
+  }
+  const trimmed = head.trim().toLowerCase();
+  if (
+    trimmed.startsWith('<!doctype html') ||
+    trimmed.startsWith('<html') ||
+    (trimmed.startsWith('{"error"') && !lowerMime.includes('json'))
+  ) {
+    return {
+      valid: false,
+      error: 'Received an error response instead of the original attachment binary.'
+    };
+  }
+  return { valid: true };
+}
+
+export type TicketRetrievalErrorCode =
+  | 'PERMISSION_DENIED'
+  | 'AUTH_REQUIRED'
+  | 'BOOKING_MISMATCH'
+  | 'SERVICE_ITEM_MISMATCH'
+  | 'METADATA_NOT_FOUND'
+  | 'OBJECT_NOT_FOUND'
+  | 'INVALID_STORAGE_PATH'
+  | 'INVALID_FILE_PAYLOAD'
+  | 'NETWORK_UNAVAILABLE'
+  | 'STORAGE_UPLOAD_FAILED';
+
+export class TicketRetrievalError extends Error {
+  public readonly code: TicketRetrievalErrorCode;
+  public readonly firebaseErrorCode?: string;
+  public readonly isRetryable: boolean;
+
+  constructor(params: {
+    code: TicketRetrievalErrorCode;
+    message: string;
+    firebaseErrorCode?: string;
+    isRetryable?: boolean;
+  }) {
+    super(params.message);
+    this.name = 'TicketRetrievalError';
+    this.code = params.code;
+    this.firebaseErrorCode = params.firebaseErrorCode;
+    this.isRetryable = Boolean(params.isRetryable);
+  }
+}
+
+function classifyTicketRetrievalError(err: unknown, context?: { documentId?: string; bookingId?: string; storagePath?: string }): TicketRetrievalError {
+  if (err instanceof TicketRetrievalError) {
+    return err;
+  }
+  if (err instanceof ClassifiedTicketUploadError) {
+    const mapped: TicketRetrievalErrorCode =
+      err.category === 'AUTH_REQUIRED'
+        ? 'AUTH_REQUIRED'
+        : err.category === 'PERMISSION_DENIED'
+        ? 'PERMISSION_DENIED'
+        : err.category === 'NETWORK_UNAVAILABLE'
+        ? 'NETWORK_UNAVAILABLE'
+        : 'STORAGE_UPLOAD_FAILED';
+    return new TicketRetrievalError({
+      code: mapped,
+      message: err.message,
+      firebaseErrorCode: err.firebaseErrorCode,
+      isRetryable: err.isRetryable
+    });
+  }
+
+  const rawCode = String((err as any)?.code || '').trim();
+  const rawMessage = String((err as any)?.message || err || '').trim();
+  const lower = rawMessage.toLowerCase();
+  const docLabel = context?.documentId ? ` (Attachment ID: ${context.documentId})` : '';
+
+  if (rawCode === 'storage/object-not-found' || lower.includes('object does not exist') || lower.includes('not found')) {
+    return new TicketRetrievalError({
+      code: 'OBJECT_NOT_FOUND',
+      firebaseErrorCode: rawCode || 'storage/object-not-found',
+      isRetryable: false,
+      message: `Original file not found in Firebase Storage${docLabel}. It may have been deleted or not finished uploading.`
+    });
+  }
+
+  if (rawCode === 'storage/unauthenticated' || rawCode.startsWith('auth/') || lower.includes('unauthenticated') || lower.includes('expired')) {
+    return new TicketRetrievalError({
+      code: 'AUTH_REQUIRED',
+      firebaseErrorCode: rawCode || 'storage/unauthenticated',
+      isRetryable: false,
+      message: 'Your Firebase sign-in session is missing or expired. Please sign in again and retry.'
+    });
+  }
+
+  if (rawCode === 'storage/unauthorized' || rawCode === 'permission-denied' || lower.includes('permission denied') || lower.includes('not authorized')) {
+    return new TicketRetrievalError({
+      code: 'PERMISSION_DENIED',
+      firebaseErrorCode: rawCode || 'storage/unauthorized',
+      isRetryable: false,
+      message: `Permission denied by Firebase Storage${docLabel}. Ensure your account is authorised for this booking and storage.rules is published.`
+    });
+  }
+
+  const isOffline = typeof navigator !== 'undefined' && navigator.onLine === false;
+  if (
+    isOffline ||
+    rawCode === 'storage/network-offline' ||
+    rawCode === 'storage/retry-limit-exceeded' ||
+    lower.includes('network') ||
+    lower.includes('offline') ||
+    lower.includes('failed to fetch') ||
+    lower.includes('timed out')
+  ) {
+    return new TicketRetrievalError({
+      code: 'NETWORK_UNAVAILABLE',
+      firebaseErrorCode: rawCode || 'storage/network-offline',
+      isRetryable: true,
+      message: 'Network interruption while retrieving the attachment. Please check your connection and retry.'
+    });
+  }
+
+  return new TicketRetrievalError({
+    code: 'STORAGE_UPLOAD_FAILED',
+    firebaseErrorCode: rawCode || 'storage/unknown',
+    isRetryable: true,
+    message: rawMessage || 'Failed to retrieve attachment from Firebase Storage. Please retry.'
+  });
 }
 
 function runWithTimeout<T>(promise: Promise<T>, timeoutMs: number, label: string): Promise<T> {
@@ -1482,7 +1848,7 @@ const defaultFirebaseStorageAdapter: ServiceItemTicketBinaryAdapter = {
           currentTaskState = 'success';
           const finalPath = uploadTask.snapshot.ref.fullPath || storagePath;
           const uploadedSize = uploadTask.snapshot.metadata?.size ?? bytes.byteLength;
-          sessionTicketBinaryCache.set(finalPath, { bytes, mimeType });
+          setCachedTicketBinary(finalPath, bytes, mimeType, auth.currentUser?.uid);
           onTransferProgress?.({
             bytesTransferred: uploadedSize,
             totalBytes: uploadedSize,
@@ -1499,46 +1865,278 @@ const defaultFirebaseStorageAdapter: ServiceItemTicketBinaryAdapter = {
     });
   },
 
-  async downloadBlob(storagePath: string, mimeType: string) {
-    const cached = sessionTicketBinaryCache.get(storagePath);
-    if (cached) {
-      return new Blob([cached.bytes.slice().buffer as ArrayBuffer], {
-        type: cached.mimeType || mimeType
+  async downloadBlob(storagePath: string, mimeType: string, context?: TicketDownloadContext) {
+    const pathCheck = normalizeTicketStoragePath(storagePath, context?.bookingId);
+    if (!pathCheck.valid) {
+      throw new TicketRetrievalError({
+        code: 'INVALID_STORAGE_PATH',
+        message: 'error' in pathCheck ? pathCheck.error : 'Invalid attachment storage path.',
+        isRetryable: false
+      });
+    }
+    const cleanPath = pathCheck.storagePath;
+    const activeUid = auth.currentUser?.uid || context?.userId;
+
+    if (!context?.forceRefresh) {
+      const cached = getCachedTicketBinary(cleanPath, activeUid);
+      if (cached) {
+        return new Blob([cached.bytes.slice().buffer as ArrayBuffer], {
+          type: cached.mimeType || mimeType || 'application/octet-stream'
+        });
+      }
+    }
+
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      throw new TicketRetrievalError({
+        code: 'NETWORK_UNAVAILABLE',
+        firebaseErrorCode: 'storage/network-offline',
+        isRetryable: true,
+        message: 'Your browser appears to be offline. Reconnect to the internet and retry.'
       });
     }
 
-    await verifyStorageUploadPreflightAsync();
+    // Verify active non-anonymous Firebase Auth session and obtain fresh ID token
+    let idToken = '';
+    if (typeof window !== 'undefined') {
+      const currentAuthUser = auth.currentUser;
+      if (!currentAuthUser || !currentAuthUser.uid || currentAuthUser.isAnonymous) {
+        throw new TicketRetrievalError({
+          code: 'AUTH_REQUIRED',
+          firebaseErrorCode: 'storage/unauthenticated',
+          isRetryable: false,
+          message: 'Authentication required: please sign in with your authorised staff account to access booking attachments.'
+        });
+      }
+      try {
+        idToken = await currentAuthUser.getIdToken(false);
+      } catch {
+        try {
+          idToken = await currentAuthUser.getIdToken(true);
+        } catch (tokenErr: any) {
+          throw new TicketRetrievalError({
+            code: 'AUTH_REQUIRED',
+            firebaseErrorCode: tokenErr?.code || 'auth/id-token-expired',
+            isRetryable: false,
+            message: 'Your Firebase sign-in token expired and could not be refreshed. Please sign in again.'
+          });
+        }
+      }
+    }
 
+    // PRIMARY PATH (Browser): Authoritative same-origin Express streaming proxy.
+    // Bypasses GCS bucket CORS restrictions on `?alt=media` while forwarding the caller's exact
+    // Firebase ID token to both Firestore rules and Firebase Storage rules (zero public exposure).
+    if (
+      typeof window !== 'undefined' &&
+      typeof fetch !== 'undefined' &&
+      idToken &&
+      context?.bookingId &&
+      context?.documentId
+    ) {
+      const proxyUrl = new URL(
+        `/api/admin/service-item-tickets/bookings/${encodeURIComponent(
+          context.bookingId
+        )}/tickets/${encodeURIComponent(context.documentId)}/content`,
+        window.location.origin
+      );
+      if (context.serviceItemId) {
+        proxyUrl.searchParams.set('serviceItemId', context.serviceItemId);
+      }
+      proxyUrl.searchParams.set('intent', context.intent || 'PREVIEW');
+
+      const invokeProxy = async (token: string) => {
+        const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+        const timer = controller ? setTimeout(() => controller.abort(), 45_000) : null;
+        try {
+          return await fetch(proxyUrl.toString(), {
+            method: 'GET',
+            headers: {
+              Authorization: `Bearer ${token}`
+            },
+            credentials: 'same-origin',
+            signal: controller?.signal
+          });
+        } finally {
+          if (timer) clearTimeout(timer);
+        }
+      };
+
+      try {
+        let res = await invokeProxy(idToken);
+        // If Firebase token was just invalidated/expired, force-refresh once and retry
+        if (res.status === 401 && auth.currentUser) {
+          try {
+            const refreshed = await auth.currentUser.getIdToken(true);
+            if (refreshed && refreshed !== idToken) {
+              idToken = refreshed;
+              res = await invokeProxy(idToken);
+            }
+          } catch {
+            // Fall through to 401 error handling
+          }
+        }
+
+        const resContentType = String(res.headers.get('content-type') || '').toLowerCase();
+
+        if (res.ok) {
+          const buf = await res.arrayBuffer();
+          const bytes = new Uint8Array(buf);
+          const payloadCheck = validateDownloadedTicketBytes(bytes, resContentType || mimeType);
+          if (!payloadCheck.valid) {
+            throw new TicketRetrievalError({
+              code: 'INVALID_FILE_PAYLOAD',
+              message: 'error' in payloadCheck ? payloadCheck.error : 'Storage returned an invalid file payload.',
+              isRetryable: false
+            });
+          }
+          const finalMime =
+            (mimeType && mimeType !== 'application/octet-stream' ? mimeType : '') ||
+            (resContentType && !resContentType.includes('application/octet-stream') ? resContentType : '') ||
+            'application/octet-stream';
+          setCachedTicketBinary(cleanPath, bytes, finalMime, activeUid);
+          return new Blob([bytes.slice().buffer as ArrayBuffer], { type: finalMime });
+        }
+
+        // Parse structured JSON errors from our authoritative backend route
+        if (resContentType.includes('application/json')) {
+          const payload = (await res.json().catch(() => null)) as Record<string, any> | null;
+          const serverCode = String(payload?.errorCode || '');
+          const serverError = String(payload?.error || '');
+
+          if (serverCode === 'STORAGE_OBJECT_NOT_FOUND') {
+            throw new TicketRetrievalError({
+              code: 'OBJECT_NOT_FOUND',
+              firebaseErrorCode: 'storage/object-not-found',
+              isRetryable: false,
+              message:
+                serverError ||
+                `Original file for attachment "${context.documentId}" was not found in Firebase Storage.`
+            });
+          }
+          if (serverCode === 'METADATA_NOT_FOUND' || serverCode === 'ATTACHMENT_DELETED') {
+            throw new TicketRetrievalError({
+              code: 'METADATA_NOT_FOUND',
+              isRetryable: false,
+              message:
+                serverError ||
+                `Attachment metadata record "${context.documentId}" was not found on booking "${context.bookingId}".`
+            });
+          }
+          if (serverCode === 'BOOKING_MISMATCH') {
+            throw new TicketRetrievalError({
+              code: 'BOOKING_MISMATCH',
+              isRetryable: false,
+              message: serverError || 'Attachment does not belong to this booking.'
+            });
+          }
+          if (serverCode === 'SERVICE_ITEM_MISMATCH') {
+            throw new TicketRetrievalError({
+              code: 'SERVICE_ITEM_MISMATCH',
+              isRetryable: false,
+              message: serverError || 'Attachment does not belong to this service item.'
+            });
+          }
+          if (serverCode === 'INVALID_STORAGE_PATH') {
+            throw new TicketRetrievalError({
+              code: 'INVALID_STORAGE_PATH',
+              isRetryable: false,
+              message: serverError || 'Attachment references an invalid Storage path.'
+            });
+          }
+          if (serverCode === 'AUTH_REQUIRED' || serverCode === 'AUTH_INVALID' || serverCode === 'AUTH_EXPIRED' || res.status === 401) {
+            throw new TicketRetrievalError({
+              code: 'AUTH_REQUIRED',
+              firebaseErrorCode: 'storage/unauthenticated',
+              isRetryable: false,
+              message: serverError || 'Your Firebase authentication session has expired. Please sign in again.'
+            });
+          }
+          if (
+            res.status === 403 ||
+            serverCode === 'PERMISSION_DENIED' ||
+            serverCode === 'STORAGE_PERMISSION_DENIED' ||
+            serverCode === 'EXTERNAL_ROLE_DENIED' ||
+            serverCode === 'BOOKING_ACCESS_RESTRICTED'
+          ) {
+            throw new TicketRetrievalError({
+              code: 'PERMISSION_DENIED',
+              firebaseErrorCode: 'storage/unauthorized',
+              isRetryable: false,
+              message:
+                serverError ||
+                'Permission denied while retrieving this booking attachment.'
+            });
+          }
+          if (serverCode === 'INVALID_FILE_PAYLOAD') {
+            throw new TicketRetrievalError({
+              code: 'INVALID_FILE_PAYLOAD',
+              isRetryable: false,
+              message: serverError || 'Storage returned an invalid file payload.'
+            });
+          }
+        }
+        // For unexpected 5xx / unmounted route HTML responses, fall through to direct Firebase Storage SDK fallback
+      } catch (proxyErr: unknown) {
+        if (proxyErr instanceof TicketRetrievalError) {
+          throw proxyErr;
+        }
+        // Network/abort error reaching Express proxy: fall through to direct SDK fallback below
+        logTicketUploadDiagnostic('warn', 'ticket_proxy_fetch_fallback_to_sdk', {
+          bookingId: context.bookingId,
+          documentId: context.documentId,
+          storagePath: cleanPath,
+          reason: proxyErr instanceof Error ? proxyErr.message : String(proxyErr)
+        });
+      }
+    }
+
+    // FALLBACK PATH: Direct authenticated Firebase Storage SDK `getBlob()`
     const [storageInstance, { ref, getBlob }] = await Promise.all([
       getFirebaseStorageAsync(),
       import('firebase/storage')
     ]);
     if (!storageInstance) {
-      throw new ClassifiedTicketUploadError({
-        category: 'BUCKET_NOT_CONFIGURED',
+      throw new TicketRetrievalError({
+        code: 'STORAGE_UPLOAD_FAILED',
         firebaseErrorCode: 'storage/bucket-not-found',
         isRetryable: false,
         message: 'Storage bucket configuration error: Firebase Storage is not initialised.'
       });
     }
 
-    const storageRef = ref(storageInstance, storagePath);
-    const blob = await runWithTimeout(
-      getBlob(storageRef),
-      FIRESTORE_OP_TIMEOUT_MS,
-      'Downloading service ticket from Firebase Storage'
-    );
     try {
+      const storageRef = ref(storageInstance, cleanPath);
+      const blob = await runWithTimeout(
+        getBlob(storageRef),
+        25_000,
+        'Downloading service ticket from Firebase Storage'
+      );
       const arr = new Uint8Array(await blob.arrayBuffer());
-      sessionTicketBinaryCache.set(storagePath, { bytes: arr, mimeType: blob.type || mimeType });
-      return new Blob([arr.buffer as ArrayBuffer], { type: blob.type || mimeType });
-    } catch {
-      return blob;
+      const payloadCheck = validateDownloadedTicketBytes(arr, blob.type || mimeType);
+      if (!payloadCheck.valid) {
+        throw new TicketRetrievalError({
+          code: 'INVALID_FILE_PAYLOAD',
+          isRetryable: false,
+          message: 'error' in payloadCheck ? payloadCheck.error : 'Storage returned an invalid file payload.'
+        });
+      }
+      const resolvedMime =
+        (mimeType && mimeType !== 'application/octet-stream' ? mimeType : '') ||
+        blob.type ||
+        'application/octet-stream';
+      setCachedTicketBinary(cleanPath, arr, resolvedMime, activeUid);
+      return new Blob([arr.slice().buffer as ArrayBuffer], { type: resolvedMime });
+    } catch (sdkErr: unknown) {
+      throw classifyTicketRetrievalError(sdkErr, {
+        documentId: context?.documentId,
+        bookingId: context?.bookingId,
+        storagePath: cleanPath
+      });
     }
   },
 
   async deleteFile(storagePath: string) {
-    sessionTicketBinaryCache.delete(storagePath);
+    deleteCachedTicketBinaryByPath(storagePath);
     const [storageInstance, { ref, deleteObject }] = await Promise.all([
       getFirebaseStorageAsync(),
       import('firebase/storage')
@@ -3123,28 +3721,146 @@ export async function deleteServiceItemTicketAsync(
   }
 }
 
+export interface FetchServiceItemTicketBlobOptions {
+  booking?: Booking;
+  expectedBookingId?: string;
+  expectedServiceItemId?: string;
+  forceRefresh?: boolean;
+}
+
+export interface FetchServiceItemTicketBlobResult {
+  success: boolean;
+  blob?: Blob;
+  mimeType?: string;
+  filename?: string;
+  fileSize?: number;
+  error?: string;
+  errorCode?: TicketRetrievalErrorCode;
+  isRetryable?: boolean;
+}
+
 /**
- * Authenticated binary download (for Preview or Download) via Firebase Storage SDK `getBlob()`.
- * Zero public URLs are exposed. Records Preview/Download audit events.
+ * Records a DOWNLOAD audit event without triggering a redundant duplicate binary network fetch
+ * when the modal already holds verified original bytes from the active preview session.
+ */
+export function recordServiceItemTicketDownloadAudit(
+  docRecord: ServiceItemTicketDocument,
+  user: User | null
+): void {
+  recordServiceItemTicketAudit({
+    bookingId: docRecord.bookingId,
+    bookingReference: docRecord.bookingReference,
+    serviceItemId: docRecord.serviceItemId,
+    serviceItemName: docRecord.serviceItemNameSnapshot,
+    documentId: docRecord.id,
+    operation: 'DOWNLOAD',
+    user,
+    status: 'SUCCESS',
+    detailMessage: `Downloaded ticket "${docRecord.title}" (${resolveTicketDownloadFilename(docRecord)}).`
+  });
+}
+
+/**
+ * Authoritative authenticated binary retrieval (for Preview or Download Original File).
+ * - Enforces internal RBAC + assigned-booking permissions.
+ * - Verifies bookingId and serviceItemId association against the active booking context.
+ * - Validates Storage path integrity and retrieved payload bytes (rejects 0-byte or HTML error pages).
+ * - Uses CORS-free same-origin authenticated backend streaming proxy (with Firebase Storage SDK fallback).
+ * - Zero public URLs are exposed; records Preview/Download audit events.
  */
 export async function fetchServiceItemTicketBlobAsync(
   docRecord: ServiceItemTicketDocument,
   user: User | null,
   intent: 'PREVIEW' | 'DOWNLOAD',
-  deps: ServiceItemTicketServiceDeps = {}
-): Promise<{ success: boolean; blob?: Blob; error?: string; errorCode?: 'PERMISSION_DENIED' | 'STORAGE_UPLOAD_FAILED' }> {
-  const perms = resolveServiceItemTicketPermissions(user);
+  deps: ServiceItemTicketServiceDeps = {},
+  options?: FetchServiceItemTicketBlobOptions
+): Promise<FetchServiceItemTicketBlobResult> {
+  if (!docRecord || !docRecord.id) {
+    return {
+      success: false,
+      errorCode: 'METADATA_NOT_FOUND',
+      isRetryable: false,
+      error: 'Attachment metadata record is missing or incomplete.'
+    };
+  }
+
+  const perms = resolveServiceItemTicketPermissions(user, options?.booking);
   if (!user || !perms.canView) {
     return {
       success: false,
       errorCode: 'PERMISSION_DENIED',
-      error: 'You do not have permission to access service item tickets.'
+      isRetryable: false,
+      error: 'You do not have permission to access service item tickets for this booking.'
+    };
+  }
+
+  const expectedBookingId = options?.expectedBookingId || options?.booking?.id;
+  if (expectedBookingId && docRecord.bookingId !== expectedBookingId) {
+    return {
+      success: false,
+      errorCode: 'BOOKING_MISMATCH',
+      isRetryable: false,
+      error: `Attachment "${docRecord.id}" does not belong to booking "${expectedBookingId}".`
+    };
+  }
+
+  if (options?.expectedServiceItemId && docRecord.serviceItemId !== options.expectedServiceItemId) {
+    return {
+      success: false,
+      errorCode: 'SERVICE_ITEM_MISMATCH',
+      isRetryable: false,
+      error: `Attachment "${docRecord.id}" does not belong to the selected service item.`
+    };
+  }
+
+  if (docRecord.status === 'DELETED') {
+    return {
+      success: false,
+      errorCode: 'METADATA_NOT_FOUND',
+      isRetryable: false,
+      error: `Attachment "${docRecord.id}" has been deleted and is no longer available.`
+    };
+  }
+
+  const pathCheck = normalizeTicketStoragePath(docRecord.storagePath, docRecord.bookingId);
+  if (!pathCheck.valid) {
+    return {
+      success: false,
+      errorCode: 'INVALID_STORAGE_PATH',
+      isRetryable: false,
+      error: 'error' in pathCheck ? pathCheck.error : 'Invalid attachment storage path.'
     };
   }
 
   const binaryAdapter = deps.binaryAdapter || defaultFirebaseStorageAdapter;
   try {
-    const blob = await binaryAdapter.downloadBlob(docRecord.storagePath, docRecord.mimeType);
+    const blob = await binaryAdapter.downloadBlob(pathCheck.storagePath, docRecord.mimeType, {
+      bookingId: docRecord.bookingId,
+      documentId: docRecord.id,
+      serviceItemId: docRecord.serviceItemId,
+      intent,
+      forceRefresh: options?.forceRefresh,
+      userId: user.id
+    });
+
+    const bytes = new Uint8Array(await blob.arrayBuffer());
+    const payloadCheck = validateDownloadedTicketBytes(bytes, blob.type || docRecord.mimeType);
+    if (!payloadCheck.valid) {
+      return {
+        success: false,
+        errorCode: 'INVALID_FILE_PAYLOAD',
+        isRetryable: false,
+        error: 'error' in payloadCheck ? payloadCheck.error : 'Storage returned an invalid file payload.'
+      };
+    }
+
+    const resolvedMime =
+      (docRecord.mimeType && (docRecord.mimeType as string) !== 'application/octet-stream' ? docRecord.mimeType : '') ||
+      blob.type ||
+      'application/octet-stream';
+    const resolvedFilename = resolveTicketDownloadFilename(docRecord);
+    const verifiedBlob = new Blob([bytes.buffer as ArrayBuffer], { type: resolvedMime });
+
     recordServiceItemTicketAudit({
       bookingId: docRecord.bookingId,
       bookingReference: docRecord.bookingReference,
@@ -3156,15 +3872,39 @@ export async function fetchServiceItemTicketBlobAsync(
       status: 'SUCCESS',
       detailMessage:
         intent === 'PREVIEW'
-          ? `Previewed ticket "${docRecord.title}" (${docRecord.originalFilename}).`
-          : `Downloaded ticket "${docRecord.title}" (${docRecord.originalFilename}).`
+          ? `Previewed ticket "${docRecord.title}" (${resolvedFilename}).`
+          : `Downloaded ticket "${docRecord.title}" (${resolvedFilename}).`
     });
-    return { success: true, blob };
-  } catch (err: any) {
+
+    return {
+      success: true,
+      blob: verifiedBlob,
+      mimeType: resolvedMime,
+      filename: resolvedFilename,
+      fileSize: bytes.byteLength
+    };
+  } catch (err: unknown) {
+    const classified = classifyTicketRetrievalError(err, {
+      documentId: docRecord.id,
+      bookingId: docRecord.bookingId,
+      storagePath: pathCheck.storagePath
+    });
+    recordServiceItemTicketAudit({
+      bookingId: docRecord.bookingId,
+      bookingReference: docRecord.bookingReference,
+      serviceItemId: docRecord.serviceItemId,
+      serviceItemName: docRecord.serviceItemNameSnapshot,
+      documentId: docRecord.id,
+      operation: intent,
+      user,
+      status: 'FAILED',
+      detailMessage: `${intent} failed (${classified.code}) for "${docRecord.originalFilename}": ${classified.message}`
+    });
     return {
       success: false,
-      errorCode: 'STORAGE_UPLOAD_FAILED',
-      error: err?.message || 'Failed to retrieve ticket file from Firebase Storage.'
+      errorCode: classified.code,
+      isRetryable: classified.isRetryable,
+      error: classified.message
     };
   }
 }

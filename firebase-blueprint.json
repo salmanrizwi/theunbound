@@ -1976,6 +1976,65 @@
         "updatedByUid": { "type": "string", "required": false, "maxLength": 128 },
         "updatedByName": { "type": "string", "required": false, "maxLength": 160 }
       }
+    },
+    "BookingPaymentProofDocument": {
+      "collection": "bookings/{bookingId}/payment_proofs",
+      "description": "Persisted metadata for booking payment proofs and bank remittance slips stored in Firebase Storage at bookings/{bookingId}/payments/{paymentId}/proofs/{proofId}/{sanitizedFileName}. Zero binary/Base64 data in Firestore; supports multi-tranche binding, multiple proofs per payment, versioned replacements, and full verification audit history.",
+      "fields": {
+        "id": { "type": "string", "required": true, "maxLength": 128 },
+        "proofId": { "type": "string", "required": true, "maxLength": 128 },
+        "bookingId": { "type": "string", "required": true, "maxLength": 128 },
+        "bookingReference": { "type": "string", "required": false, "maxLength": 80 },
+        "paymentId": { "type": "string", "required": true, "maxLength": 128 },
+        "paymentScheduleId": { "type": "string", "required": false, "maxLength": 128 },
+        "trancheId": { "type": "string", "required": false, "maxLength": 128 },
+        "trancheLabel": { "type": "string", "required": false, "maxLength": 160 },
+        "storagePath": { "type": "string", "required": true, "maxLength": 512 },
+        "downloadUrl": { "type": "string", "required": false, "maxLength": 1024 },
+        "originalFileName": { "type": "string", "required": true, "maxLength": 255 },
+        "sanitizedFileName": { "type": "string", "required": true, "maxLength": 160 },
+        "mimeType": {
+          "type": "string",
+          "required": true,
+          "enum": ["application/pdf", "image/jpeg", "image/png", "image/webp", "image/heic", "image/heif"]
+        },
+        "fileExtension": {
+          "type": "string",
+          "required": true,
+          "enum": ["pdf", "jpg", "jpeg", "png", "webp", "heic", "heif"]
+        },
+        "fileSize": { "type": "number", "required": true },
+        "uploadedByUid": { "type": "string", "required": true, "maxLength": 128 },
+        "uploadedByName": { "type": "string", "required": true, "maxLength": 160 },
+        "uploadedByRole": { "type": "string", "required": true, "maxLength": 64 },
+        "uploadedAt": { "type": "string", "required": true, "maxLength": 64 },
+        "uploadStatus": {
+          "type": "string",
+          "required": true,
+          "enum": ["UPLOADED_TO_STORAGE", "METADATA_SAVED", "ATTACHED"]
+        },
+        "verificationStatus": {
+          "type": "string",
+          "required": true,
+          "enum": ["PENDING_VERIFICATION", "UNDER_REVIEW", "VERIFIED", "REJECTED", "REPLACEMENT_REQUIRED", "SUPERSEDED"]
+        },
+        "verificationNotes": { "type": "string", "required": false, "maxLength": 2000 },
+        "rejectionReason": { "type": "string", "required": false, "maxLength": 2000 },
+        "verifiedByUid": { "type": "string", "required": false, "maxLength": 128 },
+        "verifiedByName": { "type": "string", "required": false, "maxLength": 160 },
+        "verifiedAt": { "type": "string", "required": false, "maxLength": 64 },
+        "documentVersion": { "type": "number", "required": true },
+        "isCurrent": { "type": "boolean", "required": true },
+        "replacesProofId": { "type": "string", "required": false, "maxLength": 128 },
+        "replacedByProofId": { "type": "string", "required": false, "maxLength": 128 },
+        "replaceReason": { "type": "string", "required": false, "maxLength": 400 },
+        "replacedAt": { "type": "string", "required": false, "maxLength": 64 },
+        "replacedByUid": { "type": "string", "required": false, "maxLength": 128 },
+        "replacedByName": { "type": "string", "required": false, "maxLength": 160 },
+        "idempotencyKey": { "type": "string", "required": false, "maxLength": 256 },
+        "createdAt": { "type": "string", "required": true, "maxLength": 64 },
+        "updatedAt": { "type": "string", "required": true, "maxLength": 64 }
+      }
     }
   }
 }

@@ -43,12 +43,16 @@ import {
   discardRecoverableServiceItemTicketDraftAsync,
   evaluateServiceItemTicketEligibility,
   fetchServiceItemTicketBlobAsync,
+  getTicketFormatDisplayLabel,
   listBookingServiceItemTicketsAsync,
   listServiceItemTicketsAsync,
   MAX_SERVICE_ITEM_TICKET_SIZE_BYTES,
+  normalizeTicketStoragePath,
   parseXlsxBlobForSafePreviewAsync,
   renameServiceItemTicketAsync,
   replaceServiceItemTicketAsync,
+  resolveTicketAttachmentKind,
+  resolveTicketDownloadFilename,
   retrySaveServiceItemTicketMetadataAsync,
   sanitizeTicketFilename,
   ServiceItemTicketBinaryAdapter,
@@ -58,6 +62,7 @@ import {
   ServiceItemTicketUploadProgress,
   uploadMultipleServiceItemTicketsAsync,
   uploadServiceItemTicketAsync,
+  validateDownloadedTicketBytes,
   validateServiceItemTicketFileAsync
 } from '../services/serviceItemTicketService';
 import { serviceItemTicketUploadStore } from '../services/serviceItemTicketUploadStore';
@@ -71,7 +76,12 @@ import {
   canUserAccessBookingForTickets,
   resolveServiceItemTicketPermissions
 } from '../services/permissionEngine';
-import { evaluateServiceItemTicketAuthorization } from '../../server/serviceItemTicketAuthService';
+import {
+  buildSafeContentDispositionHeader,
+  evaluateServiceItemTicketAuthorization,
+  normalizeAndValidateTicketStoragePath,
+  validateRetrievedTicketPayload
+} from '../../server/serviceItemTicketAuthService';
 
 let passed = 0;
 let failed = 0;
@@ -1685,6 +1695,256 @@ async function main() {
       deps
     );
     assert(!deniedUpload.success && deniedUpload.errorCode === 'PERMISSION_DENIED', 'Upload service must reject unassigned restricted team member');
+  });
+
+  // --------------------------------------------------------------------------
+  // TC28: Format Classification, Original Filename Preservation & Path Confinement
+  // --------------------------------------------------------------------------
+  await runCase('TC28: Format classification (PDF/Images/XLSX/Unsupported), filename preservation & server path confinement', async () => {
+    assert(resolveTicketAttachmentKind({ fileExtension: 'pdf' }) === 'PDF', 'PDF extension resolves to PDF');
+    assert(resolveTicketAttachmentKind({ fileExtension: 'jpg' }) === 'IMAGE', 'JPG extension resolves to IMAGE');
+    assert(resolveTicketAttachmentKind({ fileExtension: 'jpeg' }) === 'IMAGE', 'JPEG extension resolves to IMAGE');
+    assert(resolveTicketAttachmentKind({ fileExtension: 'png' as any }) === 'IMAGE', 'PNG extension resolves to IMAGE');
+    assert(resolveTicketAttachmentKind({ fileExtension: 'webp' as any }) === 'IMAGE', 'WebP extension resolves to IMAGE');
+    assert(resolveTicketAttachmentKind({ fileExtension: 'xlsx' }) === 'XLSX', 'XLSX extension resolves to XLSX');
+    assert(
+      resolveTicketAttachmentKind({ fileExtension: '' as any, originalFilename: 'Ticket_Without_Ext_Field.PDF', mimeType: 'application/pdf' }) === 'PDF',
+      'Missing fileExtension falls back to originalFilename/mimeType (never blindly JPG)'
+    );
+    assert(
+      resolveTicketAttachmentKind({ fileExtension: 'docx' as any, originalFilename: 'instructions.docx', mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' as any }) === 'UNSUPPORTED',
+      'Unsupported preview formats classify cleanly as UNSUPPORTED (never misrendered as JPG)'
+    );
+    assert(getTicketFormatDisplayLabel({ fileExtension: 'png' as any }) === 'PNG', 'PNG displays PNG badge');
+    assert(
+      resolveTicketDownloadFilename({ originalFilename: 'TeamLab_Entry_Pass.pdf', fileExtension: 'pdf', id: 'doc1' }) === 'TeamLab_Entry_Pass.pdf',
+      'Original filename and extension preserved verbatim'
+    );
+    assert(
+      resolveTicketDownloadFilename({ originalFilename: 'Shinkansen_QR', fileExtension: 'pdf', id: 'doc2' }) === 'Shinkansen_QR.pdf',
+      'Missing extension appended from authoritative metadata without altering name'
+    );
+
+    // Server path confinement checks
+    const validPath = normalizeAndValidateTicketStoragePath(
+      `bookings/${booking.id}/serviceItems/svc-1/tickets/doc-1/pass.pdf`,
+      booking.id,
+      FIREBASE_STORAGE_BUCKET
+    );
+    assert(validPath.valid && validPath.storagePath === `bookings/${booking.id}/serviceItems/svc-1/tickets/doc-1/pass.pdf`, 'Valid booking-scoped path accepted');
+
+    const gsPath = normalizeAndValidateTicketStoragePath(
+      `gs://${FIREBASE_STORAGE_BUCKET}/bookings/${booking.id}/serviceItems/svc-1/tickets/doc-1/pass.pdf`,
+      booking.id,
+      FIREBASE_STORAGE_BUCKET
+    );
+    assert(gsPath.valid && gsPath.storagePath === `bookings/${booking.id}/serviceItems/svc-1/tickets/doc-1/pass.pdf`, 'gs:// path normalized cleanly');
+
+    const traversalPath = normalizeAndValidateTicketStoragePath(
+      `bookings/${booking.id}/../other-booking/serviceItems/svc-1/tickets/doc-1/secret.pdf`,
+      booking.id
+    );
+    assert(!traversalPath.valid, 'Path traversal with .. must be rejected');
+
+    const crossBookingPath = normalizeAndValidateTicketStoragePath(
+      `bookings/other-booking-999/serviceItems/svc-1/tickets/doc-1/secret.pdf`,
+      booking.id
+    );
+    assert(!crossBookingPath.valid, 'Cross-booking Storage path must be rejected');
+
+    const externalUrlPath = normalizeAndValidateTicketStoragePath(
+      'https://evil.example.com/fake.pdf',
+      booking.id
+    );
+    assert(!externalUrlPath.valid, 'External HTTP URL must never be accepted as Storage path');
+
+    const dispHeader = buildSafeContentDispositionHeader('DOWNLOAD', 'Tokyo Pass (Adults) v1.pdf', 'pdf');
+    assert(dispHeader.startsWith('attachment; filename="Tokyo Pass (Adults) v1.pdf"'), 'Content-Disposition header preserves filename for download');
+    assert(
+      !buildSafeContentDispositionHeader('DOWNLOAD', 'bad\r\nX-Injected: 1.pdf', 'pdf').includes('\r') &&
+        !buildSafeContentDispositionHeader('DOWNLOAD', 'bad\r\nX-Injected: 1.pdf', 'pdf').includes('\n'),
+      'Content-Disposition strips CRLF header injection characters'
+    );
+  });
+
+  // --------------------------------------------------------------------------
+  // TC29: Ownership Enforcement on Preview & Download (Cross-Booking / Cross-Item / Restricted Staff)
+  // --------------------------------------------------------------------------
+  await runCase('TC29: Preview & Download enforce booking/service-item ownership and assigned-booking RBAC', async () => {
+    const activeTicket = (await listServiceItemTicketsAsync(booking.id, 'svc-shibuya-kart', adminUser, deps))[0];
+    assert(Boolean(activeTicket), 'Expected an active ticket on svc-shibuya-kart');
+
+    // Correct booking + service item succeeds for both PREVIEW and DOWNLOAD
+    const okPreview = await fetchServiceItemTicketBlobAsync(activeTicket, adminUser, 'PREVIEW', deps, {
+      booking,
+      expectedBookingId: booking.id,
+      expectedServiceItemId: 'svc-shibuya-kart'
+    });
+    assert(okPreview.success && Boolean(okPreview.blob) && Boolean(okPreview.filename), 'Authorized preview succeeds with verified blob and filename');
+
+    const okDownload = await fetchServiceItemTicketBlobAsync(activeTicket, adminUser, 'DOWNLOAD', deps, {
+      booking,
+      expectedBookingId: booking.id,
+      expectedServiceItemId: 'svc-shibuya-kart'
+    });
+    assert(okDownload.success && Boolean(okDownload.blob) && okDownload.filename === activeTicket.originalFilename, 'Authorized download succeeds with original filename');
+
+    // Cross-booking manipulation rejected
+    const crossBookingRes = await fetchServiceItemTicketBlobAsync(activeTicket, adminUser, 'DOWNLOAD', deps, {
+      expectedBookingId: 'bkg-completely-different-999'
+    });
+    assert(!crossBookingRes.success && crossBookingRes.errorCode === 'BOOKING_MISMATCH', 'Cross-booking document access must be rejected');
+
+    // Cross-service-item manipulation rejected
+    const crossItemRes = await fetchServiceItemTicketBlobAsync(activeTicket, adminUser, 'PREVIEW', deps, {
+      booking,
+      expectedBookingId: booking.id,
+      expectedServiceItemId: 'svc-teamlab-planets'
+    });
+    assert(!crossItemRes.success && crossItemRes.errorCode === 'SERVICE_ITEM_MISMATCH', 'Cross-service-item document access must be rejected');
+
+    // Restricted unassigned Team Member denied even with valid ticket metadata
+    const unassignedRestrictedBooking: Booking = {
+      ...booking,
+      assignedTeamMemberId: 'usr-assigned-only-999',
+      assignedTeamMemberEmailSnapshot: 'assigned999@theunbound.in'
+    };
+    const restrictedTeamMember: User = {
+      ...teamMemberNoDelete,
+      id: 'usr-unassigned-team',
+      email: 'unassigned@theunbound.in',
+      permissions: {
+        ...teamMemberNoDelete.permissions,
+        bookingOperations: {
+          ...(teamMemberNoDelete.permissions?.bookingOperations || {}),
+          view_service_item_tickets: true,
+          assigned_bookings_only: true
+        }
+      }
+    };
+    const deniedRestricted = await fetchServiceItemTicketBlobAsync(activeTicket, restrictedTeamMember, 'DOWNLOAD', deps, {
+      booking: unassignedRestrictedBooking
+    });
+    assert(!deniedRestricted.success && deniedRestricted.errorCode === 'PERMISSION_DENIED', 'Unassigned restricted team member must be denied download');
+  });
+
+  // --------------------------------------------------------------------------
+  // TC30: Failure Handling (Missing Object, Invalid Path, HTML Error Page, Network, Missing Metadata)
+  // --------------------------------------------------------------------------
+  await runCase('TC30: Retrieval failure handling (missing object, invalid path, HTML error page, network, missing metadata)', async () => {
+    const sampleTicket = (await listServiceItemTicketsAsync(booking.id, 'svc-shibuya-kart', adminUser, deps))[0];
+    assert(Boolean(sampleTicket), 'Expected sample ticket');
+    const baseBinaryAdapter = deps.binaryAdapter!;
+
+    // 1. Missing Firestore metadata
+    const missingMeta = await fetchServiceItemTicketBlobAsync(null as any, adminUser, 'PREVIEW', deps);
+    assert(!missingMeta.success && missingMeta.errorCode === 'METADATA_NOT_FOUND', 'Missing metadata returns METADATA_NOT_FOUND');
+
+    // 2. Invalid Storage path (external URL / traversal)
+    const badPathTicket: ServiceItemTicketDocument = {
+      ...sampleTicket,
+      storagePath: 'https://firebasestorage.googleapis.com/expired-token-url'
+    };
+    const badPathRes = await fetchServiceItemTicketBlobAsync(badPathTicket, adminUser, 'DOWNLOAD', deps);
+    assert(!badPathRes.success && badPathRes.errorCode === 'INVALID_STORAGE_PATH', 'HTTP URL in storagePath rejected with INVALID_STORAGE_PATH');
+
+    // 3. Missing Storage object (storage/object-not-found)
+    const missingObjAdapter: ServiceItemTicketBinaryAdapter = {
+      ...baseBinaryAdapter,
+      async downloadBlob() {
+        const e: any = new Error('Object does not exist');
+        e.code = 'storage/object-not-found';
+        throw e;
+      }
+    };
+    const missingObjRes = await fetchServiceItemTicketBlobAsync(sampleTicket, adminUser, 'DOWNLOAD', {
+      ...deps,
+      binaryAdapter: missingObjAdapter
+    });
+    assert(!missingObjRes.success && missingObjRes.errorCode === 'OBJECT_NOT_FOUND', 'Missing Storage object returns OBJECT_NOT_FOUND');
+    assert(Boolean(missingObjRes.error?.includes(sampleTicket.id)), 'Missing Storage object error reports exact attachment ID');
+
+    // 4. HTML error page disguised as PDF must NEVER be returned as a valid download
+    const htmlErrorBytes = new TextEncoder().encode('<!DOCTYPE html><html><body>404 Not Found</body></html>');
+    assert(!validateDownloadedTicketBytes(htmlErrorBytes, 'application/pdf').valid, 'Client payload validator rejects HTML disguised as PDF');
+    assert(!validateRetrievedTicketPayload(htmlErrorBytes, 'text/html', 'application/pdf').valid, 'Server payload validator rejects HTML error page');
+    assert(!validateRetrievedTicketPayload(new Uint8Array(0), 'application/pdf', 'application/pdf').valid, 'Server payload validator rejects 0-byte payload');
+
+    const htmlReturningAdapter: ServiceItemTicketBinaryAdapter = {
+      ...baseBinaryAdapter,
+      async downloadBlob() {
+        return new Blob([htmlErrorBytes], { type: 'application/pdf' });
+      }
+    };
+    const htmlRes = await fetchServiceItemTicketBlobAsync(sampleTicket, adminUser, 'DOWNLOAD', {
+      ...deps,
+      binaryAdapter: htmlReturningAdapter
+    });
+    assert(!htmlRes.success && htmlRes.errorCode === 'INVALID_FILE_PAYLOAD', 'HTML error page disguised as PDF is rejected before download');
+
+    // 5. Network interruption is classified as retryable NETWORK_UNAVAILABLE
+    const offlineAdapter: ServiceItemTicketBinaryAdapter = {
+      ...baseBinaryAdapter,
+      async downloadBlob() {
+        const e: any = new Error('Failed to fetch due to network reset');
+        e.code = 'storage/network-offline';
+        throw e;
+      }
+    };
+    const offlineRes = await fetchServiceItemTicketBlobAsync(sampleTicket, adminUser, 'PREVIEW', {
+      ...deps,
+      binaryAdapter: offlineAdapter
+    });
+    assert(!offlineRes.success && offlineRes.errorCode === 'NETWORK_UNAVAILABLE' && offlineRes.isRetryable === true, 'Network interruption returns retryable NETWORK_UNAVAILABLE');
+
+    // 6. Verify failures never deleted or corrupted existing ticket metadata
+    const stillPresent = await listServiceItemTicketsAsync(booking.id, 'svc-shibuya-kart', adminUser, deps);
+    assert(stillPresent.some(t => t.id === sampleTicket.id && t.status === 'ACTIVE'), 'Retrieval failures never delete or corrupt attachment metadata');
+  });
+
+  // --------------------------------------------------------------------------
+  // TC31: Persistence Across Cache Clear + Multi-Attachment Exact Byte Isolation
+  // --------------------------------------------------------------------------
+  await runCase('TC31: Post-refresh cache clear and multi-attachment exact byte isolation', async () => {
+    const itemTickets = await listServiceItemTicketsAsync(booking.id, 'svc-shibuya-kart', adminUser, deps);
+    assert(itemTickets.length >= 2, 'Expected multiple attachments on svc-shibuya-kart');
+
+    // Simulate browser refresh by clearing in-memory binary cache
+    clearSessionTicketBinaryCache();
+
+    const retrievedById = new Map<string, Uint8Array>();
+    for (const t of itemTickets) {
+      const prevRes = await fetchServiceItemTicketBlobAsync(t, adminUser, 'PREVIEW', deps, {
+        booking,
+        expectedBookingId: booking.id,
+        expectedServiceItemId: 'svc-shibuya-kart'
+      });
+      const dlRes = await fetchServiceItemTicketBlobAsync(t, adminUser, 'DOWNLOAD', deps, {
+        booking,
+        expectedBookingId: booking.id,
+        expectedServiceItemId: 'svc-shibuya-kart'
+      });
+      assert(prevRes.success && Boolean(prevRes.blob), `Post-refresh preview failed for ${t.id}`);
+      assert(dlRes.success && Boolean(dlRes.blob), `Post-refresh download failed for ${t.id}`);
+      const prevBytes = new Uint8Array(await prevRes.blob!.arrayBuffer());
+      const dlBytes = new Uint8Array(await dlRes.blob!.arrayBuffer());
+      assert(uint8Equal(prevBytes, dlBytes), `Preview and Download bytes must match identically for ${t.id}`);
+      const storedObj = infra.storageObjects.get(t.storagePath);
+      assert(Boolean(storedObj), `Expected stored binary in simulator for ${t.storagePath}`);
+      assert(uint8Equal(dlBytes, storedObj!.bytes), `Downloaded bytes must match original Storage bytes for ${t.id}`);
+      retrievedById.set(t.id, dlBytes);
+    }
+
+    // Confirm distinct attachments returned distinct original payloads (no cross-contamination)
+    const [first, second] = itemTickets;
+    assert(
+      !uint8Equal(retrievedById.get(first.id)!, retrievedById.get(second.id)!),
+      'Distinct attachments on the same service item must return their own unique original bytes'
+    );
+
+    // Verify normalizeTicketStoragePath handles storage:// prefix cleanly
+    const norm = normalizeTicketStoragePath(`storage://bookings/${booking.id}/serviceItems/svc-shibuya-kart/tickets/t1/pass.pdf`, booking.id);
+    assert(norm.valid && norm.storagePath === `bookings/${booking.id}/serviceItems/svc-shibuya-kart/tickets/t1/pass.pdf`, 'storage:// prefix normalized cleanly');
   });
 
   console.log('========================================================================');

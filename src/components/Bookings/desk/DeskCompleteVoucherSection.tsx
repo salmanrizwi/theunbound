@@ -227,63 +227,63 @@ TheUnbound Operations Team`
   };
 
   return (
-    <div id="desk-complete-voucher-section" className="space-y-6">
+    <div id="desk-complete-voucher-section" className="space-y-5">
       {/* Top Banner */}
-      <div className="bg-white rounded-3xl p-6 border border-slate-200 shadow-xs flex flex-col md:flex-row md:items-center justify-between gap-4">
+      <div className="bg-white rounded-2xl p-5 border border-slate-200 flex flex-col md:flex-row md:items-center justify-between gap-4">
         <div>
           <div className="flex items-center gap-2 mb-1">
-            <span className="text-xs font-black uppercase tracking-wider text-teal-700 flex items-center gap-1.5">
-              <FileCheck className="w-4 h-4" />
+            <span className="text-[11px] font-semibold uppercase tracking-wider text-[#008972] flex items-center gap-1.5">
+              <FileCheck className="w-3.5 h-3.5 text-[#00C6A6]" />
               Complete Booking Master Voucher
             </span>
-            <span className="text-slate-300">•</span>
-            <span className="font-mono text-xs text-slate-500 font-bold">
-              {completeVoucher ? `#${completeVoucher.voucherNumber}` : 'Pending Generation'}
+            <span className="text-slate-300">·</span>
+            <span className="font-mono text-xs text-slate-500 font-semibold">
+              {completeVoucher ? `#${completeVoucher.voucherNumber}` : 'Not Generated'}
             </span>
           </div>
-          <h2 className="text-xl font-black text-slate-900 tracking-tight">
+          <h2 className="text-base font-semibold text-slate-900">
             Consolidated Itinerary & Ground Master Voucher
           </h2>
           <p className="text-xs text-slate-500 max-w-2xl mt-0.5">
-            The single authoritative master document presented to travelers and ground representatives. Consolidates all confirmed hotel stays, transfers, daily excursions, and 24/7 emergency dispatch lines.
+            Single master document consolidating confirmed hotel stays, transfers, excursions, and 24/7 emergency dispatch lines.
           </p>
         </div>
 
         {completeVoucher ? (
-          <div className="flex flex-wrap items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
             <button
               onClick={async () => {
                 const { generateCompleteVoucherPDF } = await import('../../../services/bookingDocumentPdfService');
                 const pdfRes = generateCompleteVoucherPDF(completeVoucher, booking, db.getCentralCompanyProfile());
                 pdfRes.download();
               }}
-              className="px-4 py-2 rounded-xl bg-[#008972] hover:bg-[#007360] text-white text-xs font-bold transition-all flex items-center gap-1.5 cursor-pointer shadow-xs"
+              className="px-3.5 py-2 rounded-xl bg-[#008972] hover:bg-[#007360] text-white text-xs font-semibold transition-colors flex items-center gap-1.5 cursor-pointer"
             >
               <Download className="w-3.5 h-3.5" />
-              <span>Download Complete PDF</span>
+              <span>Download PDF</span>
             </button>
 
             <button
               onClick={() => setIsPreviewOpen(true)}
-              className="px-4 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold transition-all flex items-center gap-1.5 cursor-pointer shadow-xs"
+              className="px-3.5 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold transition-colors flex items-center gap-1.5 cursor-pointer"
             >
               <Eye className="w-3.5 h-3.5" />
-              <span>Preview Master Voucher</span>
+              <span>Preview</span>
             </button>
 
             {isInternal && (
               <button
                 onClick={openEditModal}
-                className="px-3.5 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold transition-all flex items-center gap-1.5 cursor-pointer"
+                className="px-3 py-2 rounded-xl bg-white hover:bg-slate-50 border border-slate-200 text-slate-700 text-xs font-semibold transition-colors flex items-center gap-1.5 cursor-pointer"
               >
                 <Edit3 className="w-3.5 h-3.5" />
-                <span>Edit Details</span>
+                <span>Edit</span>
               </button>
             )}
 
             <button
               onClick={openEmailModal}
-              className="px-3.5 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold transition-all flex items-center gap-1.5 cursor-pointer"
+              className="px-3 py-2 rounded-xl bg-white hover:bg-slate-50 border border-slate-200 text-slate-700 text-xs font-semibold transition-colors flex items-center gap-1.5 cursor-pointer"
             >
               <Mail className="w-3.5 h-3.5" />
               <span>Email</span>
@@ -291,7 +291,7 @@ TheUnbound Operations Team`
 
             <button
               onClick={handleShareWhatsApp}
-              className="px-3.5 py-2 rounded-xl bg-emerald-50 hover:bg-emerald-100 text-emerald-800 text-xs font-bold transition-all flex items-center gap-1.5 cursor-pointer"
+              className="px-3 py-2 rounded-xl bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 text-emerald-800 text-xs font-semibold transition-colors flex items-center gap-1.5 cursor-pointer"
             >
               <MessageCircle className="w-3.5 h-3.5" />
               <span>WhatsApp</span>
@@ -302,38 +302,77 @@ TheUnbound Operations Team`
             <button
               onClick={handleGenerateCompleteVoucher}
               disabled={!readiness.isReady}
-              className="px-5 py-2.5 rounded-xl bg-teal-600 hover:bg-teal-700 text-white text-xs font-bold transition-all inline-flex items-center gap-2 cursor-pointer shadow-xs disabled:opacity-50"
+              className="px-4 py-2.5 rounded-xl bg-[#00C6A6] hover:bg-[#00b094] text-slate-950 text-xs font-semibold transition-colors inline-flex items-center gap-2 cursor-pointer disabled:opacity-50 shrink-0"
             >
               <Sparkles className="w-4 h-4" />
-              <span>Generate Complete Voucher Now</span>
+              <span>Generate Complete Voucher</span>
             </button>
           )
         )}
       </div>
 
+      {/* Master Voucher Readiness & Status Strip */}
+      <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+        <div className="bg-white rounded-2xl p-3.5 border border-slate-200">
+          <span className="text-[11px] font-medium text-slate-500 block">Voucher Status</span>
+          <span className={`text-sm font-semibold mt-0.5 block ${
+            completeVoucher?.isOutdated
+              ? 'text-amber-700'
+              : completeVoucher
+              ? 'text-emerald-700'
+              : 'text-slate-700'
+          }`}>
+            {completeVoucher ? (completeVoucher.isOutdated ? 'Outdated — Reissue' : (completeVoucher.status || 'ISSUED')) : 'Pending Generation'}
+          </span>
+        </div>
+        <div className="bg-white rounded-2xl p-3.5 border border-slate-200">
+          <span className="text-[11px] font-medium text-slate-500 block">Last Generated</span>
+          <span className="text-sm font-semibold text-slate-900 tabular-nums mt-0.5 block">
+            {completeVoucher
+              ? new Date(completeVoucher.issuedAt || completeVoucher.generatedAt || Date.now()).toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' })
+              : '—'}
+          </span>
+        </div>
+        <div className="bg-white rounded-2xl p-3.5 border border-slate-200">
+          <span className="text-[11px] font-medium text-slate-500 block">Included Services</span>
+          <span className="text-sm font-semibold text-slate-900 tabular-nums mt-0.5 block">
+            {confirmedItems.length} Confirmed / {items.length} Total
+          </span>
+        </div>
+        <div className="bg-white rounded-2xl p-3.5 border border-slate-200">
+          <span className="text-[11px] font-medium text-slate-500 block">Version</span>
+          <span className="text-sm font-semibold text-slate-900 font-mono tabular-nums mt-0.5 block">
+            {completeVoucher ? `v${completeVoucher.version || 1}` : '—'}
+            {completeVoucher?.versionHistory && completeVoucher.versionHistory.length > 0
+              ? ` (${completeVoucher.versionHistory.length} saved)`
+              : ''}
+          </span>
+        </div>
+      </div>
+
       {/* Pre-Generation Completeness & Operational Readiness Warnings */}
       {(readiness.warnings.length > 0 || completeVoucher?.isOutdated) && (
-        <div className="p-4 rounded-2xl bg-amber-50/90 border border-amber-200 text-xs text-amber-950 space-y-2">
+        <div className="p-4 rounded-xl bg-amber-50/90 border border-amber-200 text-xs text-amber-950 space-y-2">
           <div className="flex items-center justify-between gap-2">
-            <div className="font-black text-amber-900 flex items-center gap-1.5">
-              <AlertTriangle className="w-4 h-4 text-amber-600" />
+            <div className="font-semibold text-amber-900 flex items-center gap-1.5">
+              <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
               <span>
                 {completeVoucher?.isOutdated
-                  ? 'Master Voucher Outdated -- Reissue Required'
+                  ? 'Master Voucher Outdated — Reissue Required'
                   : `Operational Completeness Pre-Check (${confirmedItems.length} Confirmed, ${pendingItems.length} Pending)`}
               </span>
             </div>
             {completeVoucher?.isOutdated && isInternal && (
               <button
                 onClick={handleReissue}
-                className="px-3 py-1 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-[11px] font-bold cursor-pointer"
+                className="px-3 py-1 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-[11px] font-semibold cursor-pointer"
               >
                 Reissue Updated Voucher
               </button>
             )}
           </div>
           {completeVoucher?.isOutdated && completeVoucher.outdatedReason && (
-            <p className="font-semibold text-amber-900">{completeVoucher.outdatedReason}</p>
+            <p className="font-medium text-amber-900">{completeVoucher.outdatedReason}</p>
           )}
           {readiness.warnings.length > 0 && (
             <ul className="list-disc pl-5 space-y-0.5 text-[11px] text-amber-900">
@@ -346,30 +385,30 @@ TheUnbound Operations Team`
       )}
 
       {completeVoucher ? (
-        <div className="bg-white rounded-3xl border border-slate-200 shadow-xs p-6 space-y-6">
+        <div className="bg-white rounded-2xl border border-slate-200 p-5 sm:p-6 space-y-5">
           {/* Status & Version Bar */}
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between pb-5 border-b border-slate-100 gap-3">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between pb-4 border-b border-slate-100 gap-3">
             <div className="flex items-center gap-3">
-              <div className="w-12 h-12 rounded-2xl bg-teal-50 text-teal-700 flex items-center justify-center font-black">
-                <FileCheck className="w-6 h-6" />
+              <div className="w-10 h-10 rounded-xl bg-[#00C6A6]/12 text-[#008972] flex items-center justify-center shrink-0">
+                <FileCheck className="w-5 h-5" />
               </div>
               <div>
                 <div className="flex items-center gap-2">
-                  <h3 className="text-base font-black text-slate-900">
+                  <h3 className="text-sm font-semibold text-slate-900">
                     {completeVoucher.serviceName || 'Complete Master Booking Voucher'}
                   </h3>
-                  <span className="px-2 py-0.5 rounded-full text-xs font-bold bg-slate-100 text-slate-700 border border-slate-200 font-mono">
+                  <span className="px-2 py-0.5 rounded-md text-[11px] font-semibold bg-slate-100 text-slate-700 border border-slate-200 font-mono">
                     v{completeVoucher.version || 1}
                   </span>
                 </div>
                 <p className="text-xs text-slate-500 mt-0.5">
-                  Issued: {new Date(completeVoucher.issuedAt || completeVoucher.generatedAt || Date.now()).toLocaleDateString()} by {completeVoucher.generatedByName || 'Operations Desk'}
+                  Issued {new Date(completeVoucher.issuedAt || completeVoucher.generatedAt || Date.now()).toLocaleDateString()} by {completeVoucher.generatedByName || 'Operations Desk'}
                 </p>
               </div>
             </div>
 
             <div className="flex items-center gap-2">
-              <span className="px-3 py-1 rounded-full text-xs font-bold bg-emerald-100 text-emerald-800 border border-emerald-300 flex items-center gap-1.5">
+              <span className="px-2.5 py-1 rounded-md text-xs font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200 flex items-center gap-1.5">
                 <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" />
                 <span>{completeVoucher.status || 'ISSUED'}</span>
               </span>
@@ -377,7 +416,7 @@ TheUnbound Operations Team`
               {isInternal && (
                 <button
                   onClick={handleReissue}
-                  className="px-3 py-1.5 rounded-xl bg-purple-50 hover:bg-purple-100 text-purple-700 text-xs font-bold transition-all flex items-center gap-1 cursor-pointer border border-purple-200"
+                  className="px-3 py-1.5 rounded-xl bg-purple-50 hover:bg-purple-100 text-purple-700 text-xs font-semibold transition-colors flex items-center gap-1 cursor-pointer border border-purple-200"
                 >
                   <RotateCcw className="w-3.5 h-3.5" />
                   <span>Reissue</span>
@@ -387,10 +426,10 @@ TheUnbound Operations Team`
               {completeVoucher.versionHistory && completeVoucher.versionHistory.length > 0 && (
                 <button
                   onClick={() => setIsHistoryOpen(true)}
-                  className="px-3 py-1.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold transition-all flex items-center gap-1 cursor-pointer"
+                  className="px-3 py-1.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-semibold transition-colors flex items-center gap-1 cursor-pointer"
                 >
                   <History className="w-3.5 h-3.5" />
-                  <span>History ({completeVoucher.versionHistory.length})</span>
+                  <span className="tabular-nums">History ({completeVoucher.versionHistory.length})</span>
                 </button>
               )}
             </div>

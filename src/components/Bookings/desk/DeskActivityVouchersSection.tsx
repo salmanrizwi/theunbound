@@ -281,46 +281,36 @@ TheUnbound Operations Team`
     window.open(url, '_blank');
   };
 
+  const nonActivityItemsCount = Math.max(0, items.length - activityEligibleItems.length);
+
   return (
-    <div id="desk-activity-vouchers-section" className="space-y-6">
+    <div id="desk-activity-vouchers-section" className="space-y-5">
       {/* Top Banner */}
-      <div className="bg-white rounded-3xl p-6 border border-slate-200 shadow-xs flex flex-col md:flex-row md:items-center justify-between gap-4">
+      <div className="bg-white rounded-2xl p-5 border border-slate-200 flex flex-col md:flex-row md:items-center justify-between gap-4">
         <div>
           <div className="flex items-center gap-2 mb-1">
-            <span className="text-xs font-black uppercase tracking-wider text-[#008972] flex items-center gap-1.5">
-              <FileText className="w-4 h-4 text-[#00C6A6]" />
+            <span className="text-[11px] font-semibold uppercase tracking-wider text-[#008972] flex items-center gap-1.5">
+              <FileText className="w-3.5 h-3.5 text-[#00C6A6]" />
               Activity-Level Ground Vouchers
             </span>
-            <span className="text-slate-300">•</span>
-            <span className="font-mono text-xs text-slate-500 font-bold">
-              {activityVouchers.length} Issued
-            </span>
-            {pendingItems.length > 0 && (
-              <>
-                <span className="text-slate-300">•</span>
-                <span className="text-xs text-amber-700 font-bold">
-                  {pendingItems.length} Pending Supplier Confirmation
-                </span>
-              </>
-            )}
           </div>
-          <h2 className="text-xl font-black text-slate-900 tracking-tight">
+          <h2 className="text-base font-semibold text-slate-900">
             Activity & Excursion Service Vouchers
           </h2>
           <p className="text-xs text-slate-500 max-w-2xl mt-0.5">
-            Individual and grouped vouchers for excursions, daily tours, cultural activities, and attractions. Generated directly from historical booking snapshots with exact vehicle, guide, and passenger allocations.
+            Individual and grouped vouchers for excursions, daily tours, cultural activities, and attractions generated from confirmed booking snapshots.
           </p>
         </div>
 
         {isInternal && (
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-2 shrink-0">
             <button
               onClick={() => {
                 setSelectedItemIds([]);
                 setIsGenerateModalOpen(true);
               }}
               disabled={isGenerating}
-              className="px-4 py-2 rounded-xl bg-[#00C6A6] hover:bg-[#00b094] text-slate-950 text-xs font-bold transition-all flex items-center cursor-pointer shadow-xs disabled:opacity-50"
+              className="px-4 py-2 rounded-xl bg-[#00C6A6] hover:bg-[#00b094] text-slate-950 text-xs font-semibold transition-colors flex items-center cursor-pointer disabled:opacity-50"
             >
               <span>{isGenerating ? 'Generating Vouchers...' : 'Generate Activity-Level Vouchers'}</span>
             </button>
@@ -328,9 +318,38 @@ TheUnbound Operations Team`
         )}
       </div>
 
+      {/* Service Eligibility Summary Strip */}
+      <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+        <div className="bg-white rounded-2xl p-3.5 border border-slate-200">
+          <span className="text-[11px] font-medium text-slate-500 block">Issued Activity Vouchers</span>
+          <span className="text-lg font-semibold text-slate-900 tabular-nums mt-0.5 block">
+            {activityVouchers.length}
+          </span>
+        </div>
+        <div className="bg-white rounded-2xl p-3.5 border border-slate-200">
+          <span className="text-[11px] font-medium text-slate-500 block">Eligible & Confirmed</span>
+          <span className="text-lg font-semibold text-emerald-700 tabular-nums mt-0.5 block">
+            {confirmedItems.length} / {activityEligibleItems.length}
+          </span>
+        </div>
+        <div className="bg-white rounded-2xl p-3.5 border border-slate-200">
+          <span className="text-[11px] font-medium text-slate-500 block">Pending Supplier Confirm</span>
+          <span className={`text-lg font-semibold tabular-nums mt-0.5 block ${pendingItems.length > 0 ? 'text-amber-700' : 'text-slate-400'}`}>
+            {pendingItems.length}
+          </span>
+        </div>
+        <div className="bg-white rounded-2xl p-3.5 border border-slate-200">
+          <span className="text-[11px] font-medium text-slate-500 block">Non-Activity Services</span>
+          <span className="text-lg font-semibold text-slate-700 tabular-nums mt-0.5 block">
+            {nonActivityItemsCount}
+          </span>
+          <span className="text-[10px] text-slate-400 block">Covered in Complete Voucher</span>
+        </div>
+      </div>
+
       {/* Generation Result Banner */}
       {generationFeedback && (
-        <div className={`p-4 rounded-2xl border flex items-start justify-between gap-3 text-xs ${
+        <div className={`p-4 rounded-xl border flex items-start justify-between gap-3 text-xs ${
           generationFeedback.type === 'success'
             ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
             : generationFeedback.type === 'partial'
@@ -344,7 +363,7 @@ TheUnbound Operations Team`
               <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
             )}
             <div>
-              <div className="font-bold">{generationFeedback.message}</div>
+              <div className="font-semibold">{generationFeedback.message}</div>
               {generationFeedback.details && generationFeedback.details.length > 0 && (
                 <ul className="mt-1 space-y-0.5 list-disc list-inside text-[11px] opacity-90">
                   {generationFeedback.details.map((d, i) => (
@@ -356,7 +375,7 @@ TheUnbound Operations Team`
           </div>
           <button
             onClick={() => setGenerationFeedback(null)}
-            className="p-1 text-slate-400 hover:text-slate-700 rounded-lg hover:bg-slate-200/50"
+            className="p-1 text-slate-400 hover:text-slate-700 rounded-lg hover:bg-slate-200/50 cursor-pointer"
           >
             <X className="w-3.5 h-3.5" />
           </button>
@@ -365,7 +384,7 @@ TheUnbound Operations Team`
 
       {/* Vouchers Grid / Table */}
       {activityVouchers.length > 0 ? (
-        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">
+        <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
           {activityVouchers.map(voucher => {
             const isCancelled = voucher.status === 'CANCELLED';
             const isOutdated = voucher.status === 'OUTDATED';
@@ -374,35 +393,35 @@ TheUnbound Operations Team`
             return (
               <div
                 key={voucher.id}
-                className={`bg-white rounded-3xl border p-5 shadow-xs flex flex-col justify-between transition-all space-y-4 ${
+                className={`bg-white rounded-2xl border p-5 flex flex-col justify-between transition-colors space-y-4 ${
                   isCancelled ? 'border-rose-200 bg-rose-50/20 opacity-75' :
                   isOutdated ? 'border-amber-200 bg-amber-50/20' :
-                  'border-slate-200 hover:border-teal-300'
+                  'border-slate-200 hover:border-slate-300'
                 }`}
               >
                 {/* Header */}
                 <div className="flex items-start justify-between gap-2">
                   <div>
                     <div className="flex items-center gap-1.5">
-                      <span className="font-mono text-xs font-black text-teal-800">
+                      <span className="font-mono text-xs font-semibold text-[#008972]">
                         #{voucher.voucherNumber}
                       </span>
                       {voucher.version && voucher.version > 1 && (
-                        <span className="px-1.5 py-0.2 rounded bg-slate-100 text-[10px] font-bold text-slate-600">
+                        <span className="px-1.5 py-0.2 rounded bg-slate-100 text-[10px] font-semibold text-slate-600 tabular-nums">
                           v{voucher.version}
                         </span>
                       )}
                     </div>
-                    <h3 className="text-sm font-black text-slate-900 mt-1 line-clamp-1">
+                    <h3 className="text-sm font-semibold text-slate-900 mt-1 line-clamp-1">
                       {voucher.serviceName}
                     </h3>
                   </div>
 
-                  <span className={`px-2.5 py-0.5 rounded-full text-[10px] font-black uppercase tracking-wider border shrink-0 ${
-                    isCancelled ? 'bg-rose-100 text-rose-800 border-rose-300' :
-                    isOutdated ? 'bg-amber-100 text-amber-800 border-amber-300' :
-                    isReissued ? 'bg-purple-100 text-purple-800 border-purple-300' :
-                    'bg-emerald-100 text-emerald-800 border-emerald-300'
+                  <span className={`px-2 py-0.5 rounded-md text-[10px] font-semibold uppercase tracking-wider border shrink-0 ${
+                    isCancelled ? 'bg-rose-50 text-rose-700 border-rose-200' :
+                    isOutdated ? 'bg-amber-50 text-amber-800 border-amber-200' :
+                    isReissued ? 'bg-purple-50 text-purple-700 border-purple-200' :
+                    'bg-emerald-50 text-emerald-700 border-emerald-200'
                   }`}>
                     {voucher.status || 'ISSUED'}
                   </span>

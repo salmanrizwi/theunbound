@@ -191,75 +191,74 @@ export const DeskTimelineSection: React.FC<DeskTimelineSectionProps> = ({
   };
 
   return (
-    <div id="desk-timeline-section" className="space-y-6">
+    <div id="desk-timeline-section" className="space-y-4">
       {/* Search & Category Filter Controls */}
-      <div className="bg-white rounded-3xl p-5 border border-slate-200 shadow-xs flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+      <div className="bg-white rounded-2xl p-4 border border-slate-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
         <div className="relative flex-1 min-w-[220px]">
           <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
           <input
             type="text"
-            placeholder="Search audit trail, users, services, amounts..."
+            placeholder="Search activity history, team members, services, amounts..."
             value={searchQuery}
             onChange={e => setSearchQuery(e.target.value)}
-            className="w-full pl-9 pr-3.5 py-2 rounded-xl bg-slate-50 border border-slate-200 text-xs focus:outline-none focus:border-[#008f77]"
+            className="w-full pl-9 pr-3.5 py-2 rounded-xl bg-slate-50 border border-slate-200 text-xs focus:outline-none focus:border-[#008972]"
           />
         </div>
 
         <div className="flex items-center gap-2">
-          <Filter className="w-4 h-4 text-slate-400" />
+          <Filter className="w-4 h-4 text-slate-400 shrink-0" />
           <select
             value={categoryFilter}
             onChange={e => setCategoryFilter(e.target.value)}
-            className="px-3 py-2 rounded-xl bg-slate-50 border border-slate-200 text-xs font-bold text-slate-700 cursor-pointer focus:outline-none focus:border-[#008f77]"
+            className="px-3 py-2 rounded-xl bg-slate-50 border border-slate-200 text-xs font-semibold text-slate-700 cursor-pointer focus:outline-none focus:border-[#008972]"
           >
-            <option value="ALL">All Audit Events ({consolidatedEvents.length})</option>
+            <option value="ALL">All Booking Updates ({consolidatedEvents.length})</option>
             <option value="SUPPLIER">Supplier Allocations</option>
             <option value="PRICING">Commercial Pricing</option>
-            <option value="STATUS">Status & Amendments</option>
-            <option value="PAYMENT">Payments & Tranches</option>
+            <option value="STATUS">Status &amp; Amendments</option>
+            <option value="PAYMENT">Payments &amp; Tranches</option>
             <option value="PASSENGERS">Passengers</option>
-            <option value="DOCS">Documents & Vouchers</option>
+            <option value="DOCS">Documents &amp; Vouchers</option>
           </select>
         </div>
       </div>
 
       {/* Main Consolidated Timeline */}
-      <div className="bg-white rounded-3xl p-6 border border-slate-200 shadow-xs space-y-6">
-        <div className="flex items-center justify-between pb-4 border-b border-slate-100">
+      <div className="bg-white rounded-2xl p-5 sm:p-6 border border-slate-200 space-y-5">
+        <div className="flex items-center justify-between pb-3.5 border-b border-slate-100">
           <div>
-            <h3 className="text-sm font-black text-slate-900 tracking-tight flex items-center gap-2">
-              <Clock className="w-4 h-4 text-[#008f77]" />
-              Authoritative Booking Timeline & Audit Log
+            <h3 className="text-sm font-semibold text-slate-900 tracking-tight flex items-center gap-2">
+              <Clock className="w-4 h-4 text-[#008972]" />
+              Booking Updates &amp; Activity History
             </h3>
             <p className="text-xs text-slate-500 mt-0.5">
-              Consolidated, tamper-evident chronological ledger of booking actions, status changes, supplier assignments, and price versions.
+              Chronological audit ledger (latest first) of status updates, assignments, supplier allocations, pricing revisions and documents.
             </p>
           </div>
-          <span className="text-[11px] font-mono text-slate-400">
-            {filteredEvents.length} recorded events
+          <span className="text-xs font-mono tabular-nums text-slate-400 shrink-0">
+            {filteredEvents.length} events
           </span>
         </div>
 
         {filteredEvents.length === 0 ? (
-          <div className="p-12 text-center space-y-2">
-            <Layers className="w-8 h-8 text-slate-300 mx-auto" />
-            <p className="text-xs text-slate-500 font-bold">No events found matching this filter.</p>
+          <div className="p-10 text-center space-y-2">
+            <Layers className="w-7 h-7 text-slate-300 mx-auto" />
+            <p className="text-xs text-slate-500 font-medium">No activity updates found matching this filter.</p>
           </div>
         ) : (
-          <div className="relative pl-6 space-y-6 before:absolute before:left-2.5 before:top-2 before:bottom-2 before:w-0.5 before:bg-slate-200">
+          <div className="relative pl-6 space-y-4 before:absolute before:left-2 before:top-2 before:bottom-2 before:w-px before:bg-slate-200">
             {filteredEvents.map(ev => {
-              const IconComponent = getEventIcon(ev.category);
               const badgeClass = getEventBadge(ev.category);
 
               return (
                 <div key={ev.id} className="relative group">
-                  {/* Timeline Dot */}
-                  <div className="absolute -left-6 top-1 w-5 h-5 rounded-full bg-white border-2 border-[#008f77] flex items-center justify-center shadow-xs">
-                    <div className="w-1.5 h-1.5 rounded-full bg-[#008f77]" />
+                  {/* Timeline Node */}
+                  <div className="absolute -left-6 top-1.5 w-4 h-4 rounded-full bg-white border-2 border-[#008972] flex items-center justify-center">
+                    <div className="w-1.5 h-1.5 rounded-full bg-[#008972]" />
                   </div>
 
                   {/* Event Card */}
-                  <div className="bg-slate-50/70 group-hover:bg-slate-50 border border-slate-200/80 rounded-2xl p-4 transition-all space-y-2">
+                  <div className="bg-slate-50/70 group-hover:bg-slate-50 border border-slate-200/80 rounded-xl p-4 transition-colors space-y-2">
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <div className="flex items-center gap-2">
                         <span className={`px-2 py-0.5 rounded-md text-[10px] font-bold border uppercase tracking-wider ${badgeClass}`}>

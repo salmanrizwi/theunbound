@@ -4580,26 +4580,106 @@ export interface PassengerComplianceDocument {
   updatedAt: string;
 }
 
+export type PaymentProofFileExtension = 'pdf' | 'jpg' | 'jpeg' | 'png' | 'webp' | 'heic' | 'heif';
+
+export type PaymentProofMimeType =
+  | 'application/pdf'
+  | 'image/jpeg'
+  | 'image/png'
+  | 'image/webp'
+  | 'image/heic'
+  | 'image/heif';
+
+export type PaymentProofUploadStatus =
+  | 'UPLOADED_TO_STORAGE'
+  | 'METADATA_SAVED'
+  | 'ATTACHED'
+  | 'FAILED';
+
+export type PaymentProofVerificationStatus =
+  | 'PENDING_VERIFICATION'
+  | 'UNDER_REVIEW'
+  | 'VERIFIED'
+  | 'REJECTED'
+  | 'REPLACEMENT_REQUIRED'
+  | 'SUPERSEDED';
+
 export interface BookingPaymentProof {
   id: string;
+  paymentId?: string;
+  bookingId?: string;
+  paymentScheduleId?: string;
+  trancheId?: string;
+  trancheTitle?: string;
   amount: number;
   currency: CurrencyCode;
   trancheLabel: string; // e.g. "Tranche 1 (Deposit 30%)", "Tranche 2 (Final Balance)"
   paymentDate: string;
   paymentMethod: string; // 'BANK_TRANSFER' | 'CREDIT_CARD' | 'UPI' | 'WIRE' | 'CASH' | 'CHEQUE' | 'OTHER'
   transactionRef: string;
-  proofFileUrl: string;
+  proofId?: string;
+  storagePath?: string;
+  proofFileUrl: string; // Authoritative Storage reference (`storage://...`) or verified download URL (NEVER base64 or blob URL)
   proofFileName?: string;
-  proofFileType?: 'PDF' | 'JPG' | 'JPEG' | 'PNG';
+  proofFileType?: 'PDF' | 'JPG' | 'JPEG' | 'PNG' | 'WEBP' | 'HEIC' | 'HEIF' | 'IMAGE';
+  proofMimeType?: string;
+  proofFileSize?: number;
+  proofVersion?: number;
+  proofCount?: number;
+  uploadStatus?: PaymentProofUploadStatus;
   uploadedBy?: string;
+  uploadedByUid?: string;
   uploadedByName?: string;
   uploadedAt: string;
-  verificationStatus: 'PENDING_VERIFICATION' | 'VERIFIED' | 'REJECTED' | 'REPLACEMENT_REQUIRED';
+  verificationStatus: 'PENDING_VERIFICATION' | 'UNDER_REVIEW' | 'VERIFIED' | 'REJECTED' | 'REPLACEMENT_REQUIRED';
   verifiedBy?: string;
   verifiedByName?: string;
   verifiedAt?: string;
   verificationNotes?: string;
+  rejectionReason?: string;
   notes?: string;
+  idempotencyKey?: string;
+  updatedAt?: string;
+}
+
+export interface BookingPaymentProofDocument {
+  id: string;
+  proofId: string;
+  bookingId: string;
+  bookingReference?: string;
+  paymentId: string;
+  paymentScheduleId?: string;
+  trancheId?: string;
+  trancheLabel?: string;
+  storagePath: string;
+  downloadUrl?: string;
+  originalFileName: string;
+  sanitizedFileName: string;
+  mimeType: PaymentProofMimeType;
+  fileExtension: PaymentProofFileExtension;
+  fileSize: number;
+  uploadedByUid: string;
+  uploadedByName: string;
+  uploadedByRole: string;
+  uploadedAt: string;
+  uploadStatus: PaymentProofUploadStatus;
+  verificationStatus: PaymentProofVerificationStatus;
+  verificationNotes?: string;
+  rejectionReason?: string;
+  verifiedByUid?: string;
+  verifiedByName?: string;
+  verifiedAt?: string;
+  documentVersion: number;
+  isCurrent: boolean;
+  replacesProofId?: string;
+  replacedByProofId?: string;
+  replaceReason?: string;
+  replacedAt?: string;
+  replacedByUid?: string;
+  replacedByName?: string;
+  idempotencyKey?: string;
+  createdAt: string;
+  updatedAt: string;
 }
 
 export interface BookingInternalNote {

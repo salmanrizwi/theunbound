@@ -106,6 +106,7 @@ import {
   BookingPassenger,
   PassengerComplianceDocument,
   BookingPaymentProof,
+  BookingPaymentProofDocument,
   BookingItem,
   BookingTimelineEvent,
   BookingInternalNote,
@@ -1489,6 +1490,9 @@ export class AppDatabase {
       if (collectionName === 'quotations') {
         enrichedData = this.prepareFirestoreQuotationPayload(docId, enrichedData);
       }
+      if (collectionName === 'bookings') {
+        enrichedData = this.stripInlineBase64FromBookingPaymentProofs(enrichedData);
+      }
       const cleanData = cleanForFirestore(enrichedData);
       performanceMonitor.recordFirestoreWrite(1);
       setDoc(doc(firestoreDb, collectionName, docId), cleanData, { merge: true }).catch((err) => {
@@ -1543,6 +1547,9 @@ export class AppDatabase {
         }
         enrichedData = this.prepareFirestoreQuotationPayload(docId, enrichedData);
       }
+      if (collectionName === 'bookings') {
+        enrichedData = this.stripInlineBase64FromBookingPaymentProofs(enrichedData);
+      }
       const cleanData = cleanForFirestore(enrichedData);
       performanceMonitor.recordFirestoreWrite(1);
       await withBoundedTimeout(
@@ -1556,6 +1563,23 @@ export class AppDatabase {
       console.warn(`[DB] Firestore syncDocAsync failed (${collectionName}/${docId}):`, e?.message || e);
       return false;
     }
+  }
+
+  private stripInlineBase64FromBookingPaymentProofs(bookingData: any): any {
+    if (!bookingData || !Array.isArray(bookingData.paymentProofs)) return bookingData;
+    let mutated = false;
+    const sanitizedProofs = bookingData.paymentProofs.map((p: any) => {
+      if (!p || typeof p !== 'object') return p;
+      const hasInlineDataUrl = typeof p.proofFileUrl === 'string' && /^data:/i.test(p.proofFileUrl.trim());
+      const hasBlobUrl = typeof p.proofFileUrl === 'string' && /^blob:/i.test(p.proofFileUrl.trim());
+      if (!hasInlineDataUrl && !hasBlobUrl) return p;
+      mutated = true;
+      return {
+        ...p,
+        proofFileUrl: p.storagePath ? `storage://${p.storagePath}` : ''
+      };
+    });
+    return mutated ? { ...bookingData, paymentProofs: sanitizedProofs } : bookingData;
   }
 
   public getDeletedEntityIds(): Set<string> {
@@ -12832,6 +12856,59 @@ export class AppDatabase {
   }
 
   // ----------------------------------------------------
+  // PAYMENT PROOF DOCUMENTS (INTERNAL CACHE MIRROR)
+  // Authoritative source of truth is Firestore `bookings/{bookingId}/payment_proofs/{proofId}`
+  // and Firebase Storage `bookings/{bookingId}/payments/{paymentId}/proofs/{proofId}/{fileName}`.
+  // ----------------------------------------------------
+  private paymentProofDocumentsMemoryCache: Map<string, BookingPaymentProofDocument[]> = new Map();
+
+  public getPaymentProofDocumentsLocal(
+    bookingId: string,
+    paymentId?: string,
+    options?: { includeSuperseded?: boolean }
+  ): BookingPaymentProofDocument[] {
+    const list = this.paymentProofDocumentsMemoryCache.get(bookingId) || [];
+    return list
+      .filter(d => {
+        if (paymentId && d.paymentId !== paymentId) return false;
+        if (!options?.includeSuperseded && !d.isCurrent) return false;
+        return true;
+      })
+      .sort((a, b) => new Date(b.uploadedAt || 0).getTime() - new Date(a.uploadedAt || 0).getTime());
+  }
+
+  public upsertPaymentProofDocumentLocal(docRecord: BookingPaymentProofDocument): void {
+    const current = [...(this.paymentProofDocumentsMemoryCache.get(docRecord.bookingId) || [])];
+    const idx = current.findIndex(d => d.proofId === docRecord.proofId || d.id === docRecord.id);
+    if (idx >= 0) {
+      current[idx] = docRecord;
+    } else {
+      current.unshift(docRecord);
+    }
+    this.paymentProofDocumentsMemoryCache.set(docRecord.bookingId, current);
+  }
+
+  public mergePaymentProofDocumentsLocal(
+    bookingId: string,
+    remoteDocs: BookingPaymentProofDocument[]
+  ): void {
+    const dedup = new Map<string, BookingPaymentProofDocument>();
+    remoteDocs.forEach(d => {
+      const key = d?.proofId || d?.id;
+      if (key) dedup.set(key, d);
+    });
+    this.paymentProofDocumentsMemoryCache.set(bookingId, Array.from(dedup.values()));
+  }
+
+  public clearPaymentProofDocumentsCache(bookingId?: string): void {
+    if (bookingId) {
+      this.paymentProofDocumentsMemoryCache.delete(bookingId);
+    } else {
+      this.paymentProofDocumentsMemoryCache.clear();
+    }
+  }
+
+  // ----------------------------------------------------
   // MULTI-TRANCHE PAYMENT MANAGEMENT & VERIFICATION
   // ----------------------------------------------------
   public addBookingPaymentTranche(bookingId: string, proofData: Omit<BookingPaymentProof, 'id' | 'uploadedAt' | 'verificationStatus'>, user: User | null): BookingPaymentProof {
@@ -12883,10 +12960,205 @@ export class AppDatabase {
     return newProof;
   }
 
+  public async addBookingPaymentTrancheAsync(
+    bookingId: string,
+    proofData: Omit<BookingPaymentProof, 'uploadedAt' | 'verificationStatus'> & { id: string },
+    user: User | null
+  ): Promise<{ ok: boolean; payment?: BookingPaymentProof; error?: string }> {
+    const all = this.getAllBookings();
+    const index = all.findIndex(item => item.id === bookingId || item.bookingReference === bookingId);
+    if (index < 0) {
+      return { ok: false, error: `Booking ${bookingId} not found.` };
+    }
+
+    if (typeof proofData.proofFileUrl === 'string' && /^(data:|blob:)/i.test(proofData.proofFileUrl.trim())) {
+      return {
+        ok: false,
+        error: 'Inline Base64 or temporary blob URLs are forbidden in Firestore payment records. Upload the file to Firebase Storage first.'
+      };
+    }
+
+    const existingBooking = all[index];
+    const existingProofs = existingBooking.paymentProofs ? [...existingBooking.paymentProofs] : [];
+
+    // Idempotent duplicate check by payment ID or idempotency key
+    const duplicate = existingProofs.find(
+      p =>
+        p.id === proofData.id ||
+        (proofData.idempotencyKey && p.idempotencyKey && p.idempotencyKey === proofData.idempotencyKey)
+    );
+    if (duplicate) {
+      return { ok: true, payment: duplicate };
+    }
+
+    const timestamp = new Date().toISOString();
+    const trancheIndex = existingProofs.length + 1;
+
+    const newProof: BookingPaymentProof = {
+      ...proofData,
+      id: proofData.id,
+      paymentId: proofData.paymentId || proofData.id,
+      bookingId: existingBooking.id,
+      trancheLabel: proofData.trancheLabel || `Tranche ${trancheIndex}`,
+      uploadedBy: user?.id || proofData.uploadedBy,
+      uploadedByUid: auth.currentUser?.uid || user?.id || proofData.uploadedByUid,
+      uploadedByName: user?.name || proofData.uploadedByName || existingBooking.customer.leadTravelerName,
+      uploadedAt: timestamp,
+      updatedAt: timestamp,
+      uploadStatus: 'ATTACHED',
+      verificationStatus: 'PENDING_VERIFICATION'
+    };
+
+    const candidateProofs = [...existingProofs, newProof];
+    const candidateBooking: Booking = {
+      ...existingBooking,
+      paymentProofs: candidateProofs,
+      timeline: [
+        {
+          id: `tl-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
+          title: `Payment Proof Uploaded (${newProof.trancheLabel})`,
+          description: `Uploaded remittance proof "${newProof.proofFileName || 'document'}" for ${newProof.currency} ${newProof.amount} (Ref: ${newProof.transactionRef}). Pending verification.`,
+          timestamp,
+          type: 'PAYMENT',
+          actorName: user?.name || 'Admin / Operations'
+        },
+        ...(existingBooking.timeline || [])
+      ],
+      updatedAt: timestamp
+    };
+
+    const finAfterUpload = resolveAuthoritativeBookingFinancials(candidateBooking);
+    const immutableOriginalPrice =
+      typeof existingBooking.original_selling_price === 'number' && existingBooking.original_selling_price > 0
+        ? existingBooking.original_selling_price
+        : finAfterUpload.original_selling_price;
+
+    const updatedBooking: Booking = {
+      ...candidateBooking,
+      amountPaid: finAfterUpload.verifiedPaidAmount,
+      paidAmount: finAfterUpload.verifiedPaidAmount,
+      balanceDue: finAfterUpload.outstandingBalance,
+      pendingPaymentAmount: finAfterUpload.outstandingBalance,
+      creditBalance: finAfterUpload.creditBalance,
+      overpaidAmount: finAfterUpload.creditBalance,
+      excessPaymentAmount: finAfterUpload.creditBalance,
+      paymentStatus: finAfterUpload.paymentStatus,
+      original_selling_price: immutableOriginalPrice,
+      originalBookingAmount: candidateBooking.originalBookingAmount ?? immutableOriginalPrice,
+      current_selling_price: finAfterUpload.current_selling_price,
+      paymentSchedule: candidateBooking.paymentSchedule
+        ? recalculateBookingPaymentSchedule(
+            candidateBooking,
+            finAfterUpload.current_selling_price,
+            finAfterUpload.verifiedPaidAmount,
+            finAfterUpload.currency,
+            timestamp
+          )
+        : finAfterUpload.paymentSchedule
+    };
+
+    // Persist to Firestore FIRST — commit local cache ONLY after Firestore confirms write.
+    const synced = await this.syncFirestoreDocAsync('bookings', updatedBooking.id, updatedBooking);
+    if (!synced) {
+      return {
+        ok: false,
+        error: 'Firestore rejected or timed out while attaching this payment record to the booking. No unpersisted record was committed.'
+      };
+    }
+
+    const latestAll = this.getAllBookings();
+    const latestIdx = latestAll.findIndex(item => item.id === updatedBooking.id);
+    if (latestIdx >= 0) {
+      latestAll[latestIdx] = updatedBooking;
+    } else {
+      latestAll.unshift(updatedBooking);
+    }
+    this.setItem('bookings', latestAll);
+    this.logAudit(
+      user,
+      'BOOKING_UPDATED',
+      'Booking',
+      updatedBooking.id,
+      `Attached payment proof ${newProof.proofId || newProof.id} (${newProof.trancheLabel}) to booking ${updatedBooking.bookingReference}`
+    );
+
+    return { ok: true, payment: newProof };
+  }
+
+  public async syncBookingPaymentProofSummaryAsync(
+    bookingId: string,
+    paymentId: string,
+    patch: Partial<BookingPaymentProof>,
+    user: User | null
+  ): Promise<{ ok: boolean; error?: string }> {
+    const all = this.getAllBookings();
+    const index = all.findIndex(item => item.id === bookingId || item.bookingReference === bookingId);
+    if (index < 0) {
+      return { ok: false, error: `Booking ${bookingId} not found.` };
+    }
+
+    if (typeof patch.proofFileUrl === 'string' && /^(data:|blob:)/i.test(patch.proofFileUrl.trim())) {
+      return {
+        ok: false,
+        error: 'Inline Base64 or temporary blob URLs are forbidden in Firestore payment proof summaries.'
+      };
+    }
+
+    const existingBooking = all[index];
+    const existingProofs = existingBooking.paymentProofs ? [...existingBooking.paymentProofs] : [];
+    const pIdx = existingProofs.findIndex(p => p.id === paymentId || p.paymentId === paymentId);
+    if (pIdx < 0) {
+      return { ok: false, error: `Payment transaction ${paymentId} not found on booking ${bookingId}.` };
+    }
+
+    const timestamp = new Date().toISOString();
+    const updatedTarget: BookingPaymentProof = {
+      ...existingProofs[pIdx],
+      ...patch,
+      id: existingProofs[pIdx].id,
+      paymentId: existingProofs[pIdx].paymentId || existingProofs[pIdx].id,
+      updatedAt: timestamp
+    };
+
+    const nextProofs = existingProofs.map((item, idx) => (idx === pIdx ? updatedTarget : item));
+    const updatedBooking: Booking = {
+      ...existingBooking,
+      paymentProofs: nextProofs,
+      timeline: [
+        {
+          id: `tl-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
+          title: `Payment Proof Updated (${updatedTarget.trancheLabel})`,
+          description: `Updated attached proof "${updatedTarget.proofFileName || 'document'}" (v${updatedTarget.proofVersion || 1}) for ${updatedTarget.currency} ${updatedTarget.amount}.`,
+          timestamp,
+          type: 'PAYMENT',
+          actorName: user?.name || 'Admin / Operations'
+        },
+        ...(existingBooking.timeline || [])
+      ],
+      updatedAt: timestamp
+    };
+
+    const synced = await this.syncFirestoreDocAsync('bookings', updatedBooking.id, updatedBooking);
+    if (!synced) {
+      return {
+        ok: false,
+        error: 'Firestore rejected or timed out while updating the booking payment proof summary.'
+      };
+    }
+
+    const latestAll = this.getAllBookings();
+    const latestIdx = latestAll.findIndex(item => item.id === updatedBooking.id);
+    if (latestIdx >= 0) {
+      latestAll[latestIdx] = updatedBooking;
+    }
+    this.setItem('bookings', latestAll);
+    return { ok: true };
+  }
+
   public verifyBookingPayment(
     bookingId: string, 
     paymentId: string, 
-    status: 'VERIFIED' | 'REJECTED' | 'REPLACEMENT_REQUIRED', 
+    status: 'VERIFIED' | 'REJECTED' | 'REPLACEMENT_REQUIRED' | 'UNDER_REVIEW', 
     notes: string, 
     user: User | null
   ): void {
@@ -12903,6 +13175,9 @@ export class AppDatabase {
     b.paymentProofs[pIdx].verifiedByName = user?.name || 'Finance Lead';
     b.paymentProofs[pIdx].verifiedAt = timestamp;
     b.paymentProofs[pIdx].verificationNotes = notes;
+    if (status === 'REJECTED' || status === 'REPLACEMENT_REQUIRED') {
+      b.paymentProofs[pIdx].rejectionReason = notes;
+    }
 
     const finAfterVerify = resolveAuthoritativeBookingFinancials(b);
     b.amountPaid = finAfterVerify.verifiedPaidAmount;
@@ -12951,6 +13226,140 @@ export class AppDatabase {
         });
       }
     }
+  }
+
+  public async verifyBookingPaymentAsync(
+    bookingId: string,
+    paymentId: string,
+    status: 'VERIFIED' | 'REJECTED' | 'REPLACEMENT_REQUIRED' | 'UNDER_REVIEW',
+    notes: string,
+    user: User | null
+  ): Promise<{ ok: boolean; error?: string }> {
+    const all = this.getAllBookings();
+    const index = all.findIndex(item => item.id === bookingId || item.bookingReference === bookingId);
+    if (index < 0) {
+      return { ok: false, error: `Booking ${bookingId} not found.` };
+    }
+
+    const existingBooking = all[index];
+    const existingProofs = existingBooking.paymentProofs ? [...existingBooking.paymentProofs] : [];
+    const pIdx = existingProofs.findIndex(p => p.id === paymentId || p.paymentId === paymentId);
+    if (pIdx < 0) {
+      return { ok: false, error: `Payment transaction ${paymentId} not found.` };
+    }
+
+    const timestamp = new Date().toISOString();
+    const updatedPayment: BookingPaymentProof = {
+      ...existingProofs[pIdx],
+      verificationStatus: status,
+      verifiedBy: user?.id,
+      verifiedByName: user?.name || 'Finance Lead',
+      verifiedAt: timestamp,
+      verificationNotes: notes,
+      rejectionReason:
+        status === 'REJECTED' || status === 'REPLACEMENT_REQUIRED'
+          ? notes
+          : existingProofs[pIdx].rejectionReason,
+      updatedAt: timestamp
+    };
+
+    const nextProofs = existingProofs.map((p, idx) => (idx === pIdx ? updatedPayment : p));
+    const candidateBooking: Booking = {
+      ...existingBooking,
+      paymentProofs: nextProofs,
+      timeline: [
+        {
+          id: `tl-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
+          title: `Payment ${(status || 'RECORD').replace(/_/g, ' ')} (${updatedPayment.trancheLabel})`,
+          description: `${updatedPayment.currency} ${updatedPayment.amount} verification marked as ${status}. ${notes ? 'Notes: ' + notes : ''}`,
+          timestamp,
+          type: 'PAYMENT',
+          actorName: user?.name || 'Finance / Operations Lead'
+        },
+        ...(existingBooking.timeline || [])
+      ],
+      updatedAt: timestamp
+    };
+
+    const finAfterVerify = resolveAuthoritativeBookingFinancials(candidateBooking);
+    const immutableOriginalPrice =
+      typeof existingBooking.original_selling_price === 'number' && existingBooking.original_selling_price > 0
+        ? existingBooking.original_selling_price
+        : finAfterVerify.original_selling_price;
+
+    const updatedBooking: Booking = {
+      ...candidateBooking,
+      amountPaid: finAfterVerify.verifiedPaidAmount,
+      paidAmount: finAfterVerify.verifiedPaidAmount,
+      balanceDue: finAfterVerify.outstandingBalance,
+      pendingPaymentAmount: finAfterVerify.outstandingBalance,
+      creditBalance: finAfterVerify.creditBalance,
+      overpaidAmount: finAfterVerify.creditBalance,
+      excessPaymentAmount: finAfterVerify.creditBalance,
+      paymentStatus: finAfterVerify.paymentStatus,
+      original_selling_price: immutableOriginalPrice,
+      originalBookingAmount: candidateBooking.originalBookingAmount ?? immutableOriginalPrice,
+      current_selling_price: finAfterVerify.current_selling_price,
+      paymentSchedule: candidateBooking.paymentSchedule
+        ? recalculateBookingPaymentSchedule(
+            candidateBooking,
+            finAfterVerify.current_selling_price,
+            finAfterVerify.verifiedPaidAmount,
+            finAfterVerify.currency,
+            timestamp
+          )
+        : finAfterVerify.paymentSchedule
+    };
+
+    const synced = await this.syncFirestoreDocAsync('bookings', updatedBooking.id, updatedBooking);
+    if (!synced) {
+      return {
+        ok: false,
+        error: 'Firestore rejected or timed out while persisting payment verification status. Ledger was not modified.'
+      };
+    }
+
+    const latestAll = this.getAllBookings();
+    const latestIdx = latestAll.findIndex(item => item.id === updatedBooking.id);
+    if (latestIdx >= 0) {
+      latestAll[latestIdx] = updatedBooking;
+    }
+    this.setItem('bookings', latestAll);
+    this.logAudit(
+      user,
+      'BOOKING_UPDATED',
+      'Booking',
+      updatedBooking.id,
+      `Payment ${paymentId} marked ${status} on booking ${updatedBooking.bookingReference}`
+    );
+
+    if (status === 'VERIFIED') {
+      if (this.actionCenterHooks?.onPaymentVerified) {
+        try {
+          this.actionCenterHooks.onPaymentVerified(updatedBooking.id, updatedBooking.bookingReference, paymentId, user);
+        } catch (err) {
+          console.warn('Action center payment hook error:', err);
+        }
+      }
+      if (
+        updatedBooking.status === 'NEW' ||
+        updatedBooking.status === 'PENDING_CONFIRMATION' ||
+        updatedBooking.status === 'TO_BE_PROCESSED'
+      ) {
+        const autoTarget: BookingStatus =
+          finAfterVerify.paymentStatus === 'PAID' &&
+          updatedBooking.supplierAllocationStatus === 'FULLY_CONFIRMED_BY_SUPPLIERS'
+            ? 'CONFIRMED'
+            : 'PROCESSING';
+        this.applyAutomatedBookingStatusEvent(updatedBooking.id, autoTarget, 'PAYMENT_AUTOMATION', {
+          actor: user,
+          relatedReference: paymentId,
+          reason: `Payment verification approved (${updatedPayment.trancheLabel})`
+        });
+      }
+    }
+
+    return { ok: true };
   }
 
   // ----------------------------------------------------

@@ -129,43 +129,37 @@ export const DeskFinancialsSection: React.FC<DeskFinancialsSectionProps> = ({
   }, [proformaInvoices, booking]);
 
   return (
-    <div id="desk-financials-section" className="space-y-6">
-      {/* Top Banner */}
-      <div className="bg-white rounded-3xl p-6 border border-slate-200 shadow-xs flex flex-col md:flex-row md:items-center justify-between gap-4">
-        <div>
-          <div className="flex items-center gap-2 mb-1">
-            <span className="text-xs font-black uppercase tracking-wider text-teal-700 flex items-center gap-1.5">
-              <Coins className="w-4 h-4" />
-              Financial Operations & Native Ledger
-            </span>
-            <span className="text-slate-300">•</span>
-            <span className="font-mono text-xs text-slate-500 font-bold">
-              Currency: {booking.currency || 'USD'}
-            </span>
-          </div>
-          <h2 className="text-xl font-black text-slate-900 tracking-tight">
-            Commercial Selling, Payments & Profitability
-          </h2>
-          <p className="text-xs text-slate-500 max-w-2xl mt-0.5">
-            Full financial audit trail: customer selling price locked at quotation, authoritative payment tranches, wire proof verifications, and real-time supplier margin realization.
-          </p>
+    <div id="desk-financials-section" className="space-y-5">
+      {/* Compact Financial Action Toolbar */}
+      <div className="bg-white rounded-2xl p-4 sm:p-5 border border-slate-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+        <div className="flex flex-wrap items-center gap-2 text-xs text-slate-600">
+          <span className="font-semibold text-slate-900 inline-flex items-center gap-1.5">
+            <Coins className="w-4 h-4 text-[#008972]" />
+            Commercial Ledger
+          </span>
+          <span className="text-slate-300">·</span>
+          <span className="font-mono text-slate-700 font-medium">Currency: {booking.currency || 'USD'}</span>
+          <span className="text-slate-300">·</span>
+          <span className="font-mono text-slate-500">Snapshot v{financials.latestSnapshotVersion}</span>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           {onNavigateToSection && (
             <button
+              type="button"
               onClick={() => onNavigateToSection('PROFORMA_INVOICE')}
-              className="px-4 py-2 rounded-xl bg-teal-600 hover:bg-teal-700 text-white text-xs font-bold transition-all flex items-center gap-1.5 cursor-pointer shadow-xs"
+              className="px-3.5 py-2 rounded-xl bg-[#008972] hover:bg-[#007360] text-white text-xs font-semibold transition-colors inline-flex items-center gap-1.5 cursor-pointer"
             >
               <Receipt className="w-3.5 h-3.5" />
-              <span>Proforma Invoice ({proformaInvoices.length})</span>
+              <span>Proforma Invoices ({proformaInvoices.length})</span>
             </button>
           )}
 
           {isInternal && (
             <button
+              type="button"
               onClick={() => setIsAdjustmentModalOpen(true)}
-              className="px-3.5 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold transition-all flex items-center cursor-pointer"
+              className="px-3.5 py-2 rounded-xl bg-slate-50 hover:bg-slate-100 border border-slate-200 text-slate-700 text-xs font-semibold transition-colors inline-flex items-center cursor-pointer"
             >
               <span>Record Adjustment</span>
             </button>
@@ -179,11 +173,11 @@ export const DeskFinancialsSection: React.FC<DeskFinancialsSectionProps> = ({
           <div className="flex items-start gap-2.5 text-xs text-amber-950">
             <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
             <div>
-              <p className="font-bold">
-                Existing Proforma Invoice Is Outdated After Pricing Revision (Current Snapshot v{financials.latestSnapshotVersion})
+              <p className="font-semibold">
+                Existing Proforma Invoice Is Outdated After Pricing Revision (Snapshot v{financials.latestSnapshotVersion})
               </p>
-              <p className="text-[11px] text-amber-800 mt-0.5">
-                Historical invoices remain immutable. Open Proforma Invoices to generate a Revised Proforma Invoice for {formatCurrency(financials.revisedBookingAmount, financials.currency)}.
+              <p className="text-xs text-amber-800 mt-0.5">
+                Historical invoices remain immutable. Generate a Revised Proforma Invoice for {formatCurrency(financials.revisedBookingAmount, financials.currency)}.
               </p>
             </div>
           </div>
@@ -191,7 +185,7 @@ export const DeskFinancialsSection: React.FC<DeskFinancialsSectionProps> = ({
             <button
               type="button"
               onClick={() => onNavigateToSection('PROFORMA_INVOICE')}
-              className="px-3.5 py-2 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-xs font-bold shrink-0 cursor-pointer"
+              className="px-3.5 py-2 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-xs font-semibold shrink-0 cursor-pointer"
             >
               Issue Revised Proforma
             </button>
@@ -200,54 +194,53 @@ export const DeskFinancialsSection: React.FC<DeskFinancialsSectionProps> = ({
       )}
 
       {/* 4 Core Financial Metric Cards */}
-      <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
-        <div className="bg-white p-5 rounded-3xl border border-slate-200 shadow-xs space-y-1">
-          <span className="text-[10px] font-bold text-slate-400 uppercase block tracking-wider">
+      <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
+        <div className="bg-white p-4 sm:p-5 rounded-2xl border border-slate-200 space-y-1">
+          <span className="text-[11px] font-medium text-slate-500 block">
             {financials.hasManualDiscount ? `Revised Booking Amount (${financials.currency})` : `Total Selling Price (${financials.currency})`}
           </span>
-          <div className="text-xl font-black text-slate-900 font-mono">
+          <div className="text-xl font-semibold text-slate-900 font-mono tabular-nums">
             {formatCurrency(financials.revisedBookingAmount, financials.currency)}
           </div>
           {financials.hasManualDiscount ? (
-            <div className="text-[11px] text-indigo-700 font-semibold space-y-0.5 mt-1">
+            <div className="text-[11px] text-indigo-700 font-medium space-y-0.5 mt-1 tabular-nums">
               <div className="text-slate-400 line-through font-mono">
                 Orig: {formatCurrency(financials.originalBookingAmount, financials.currency)}
               </div>
               <div>
-                Manual Discount: -{formatCurrency(financials.adminManualDiscountTotal, financials.currency)} (Snap v{financials.latestSnapshotVersion})
+                Discount: -{formatCurrency(financials.adminManualDiscountTotal, financials.currency)}
               </div>
             </div>
           ) : (
-            <div className="text-[11px] text-slate-500 flex items-center gap-1 mt-1">
-              <span>Snap v{financials.latestSnapshotVersion} •</span>
-              <span className="font-semibold text-slate-700">{items.length} Service Line Items</span>
+            <div className="text-[11px] text-slate-500 mt-1 tabular-nums">
+              Snapshot v{financials.latestSnapshotVersion} · {items.length} line items
             </div>
           )}
         </div>
 
-        <div className="bg-white p-5 rounded-3xl border border-slate-200 shadow-xs space-y-1">
-          <span className="text-[10px] font-bold text-slate-400 uppercase block tracking-wider">
+        <div className="bg-white p-4 sm:p-5 rounded-2xl border border-slate-200 space-y-1">
+          <span className="text-[11px] font-medium text-slate-500 block">
             Amount Received (Verified)
           </span>
-          <div className="text-xl font-black text-emerald-700 font-mono">
+          <div className="text-xl font-semibold text-emerald-700 font-mono tabular-nums">
             {formatCurrency(financials.verifiedPaidAmount, financials.currency)}
           </div>
-          <div className="text-[11px] text-emerald-600 font-bold flex items-center gap-1 mt-1">
-            <CheckCircle2 className="w-3 h-3" />
+          <div className="text-[11px] text-emerald-700 font-medium flex items-center gap-1 mt-1 tabular-nums">
+            <CheckCircle2 className="w-3.5 h-3.5" />
             <span>
               {financials.revisedBookingAmount > 0
                 ? Math.min(100, Math.round((financials.verifiedPaidAmount / financials.revisedBookingAmount) * 100))
-                : 0}% Collected
+                : 0}% collected
             </span>
           </div>
         </div>
 
-        <div className="bg-white p-5 rounded-3xl border border-slate-200 shadow-xs space-y-1">
-          <span className="text-[10px] font-bold text-slate-400 uppercase block tracking-wider">
-            {financials.isOverpaid ? 'Credit / Overpayment Position' : 'Balance Outstanding'}
+        <div className="bg-white p-4 sm:p-5 rounded-2xl border border-slate-200 space-y-1">
+          <span className="text-[11px] font-medium text-slate-500 block">
+            {financials.isOverpaid ? 'Credit / Overpayment' : 'Balance Outstanding'}
           </span>
           <div
-            className={`text-xl font-black font-mono ${
+            className={`text-xl font-semibold font-mono tabular-nums ${
               financials.isOverpaid
                 ? 'text-indigo-700'
                 : financials.outstandingBalance > 0
@@ -262,23 +255,24 @@ export const DeskFinancialsSection: React.FC<DeskFinancialsSectionProps> = ({
           <div className="text-[11px] text-slate-500 flex items-center gap-1 mt-1">
             <Clock className="w-3 h-3 text-slate-400" />
             <span>
-              Status: <strong className="text-slate-700">{financials.paymentStatus || 'PENDING_PAYMENT'}</strong>
+              Status: <strong className="text-slate-700">{(financials.paymentStatus || 'PENDING_PAYMENT').replace(/_/g, ' ')}</strong>
             </span>
           </div>
         </div>
 
-        <div className="bg-white p-5 rounded-3xl border border-slate-200 shadow-xs space-y-1">
-          <span className="text-[10px] font-bold text-slate-400 uppercase block tracking-wider">
-            FX Display Conversion
+        <div className="bg-white p-4 sm:p-5 rounded-2xl border border-slate-200 space-y-1">
+          <span className="text-[11px] font-medium text-slate-500 block">
+            FX Display Preview
           </span>
-          <div className="flex items-center gap-2">
-            <span className="text-lg font-black text-slate-800 font-mono">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-lg font-semibold text-slate-900 font-mono tabular-nums truncate">
               {formatCurrency(convertedSellingPrice, targetDisplayCurrency)}
             </span>
             <select
+              aria-label="Select FX preview currency"
               value={targetDisplayCurrency}
               onChange={e => setTargetDisplayCurrency(e.target.value as CurrencyCode)}
-              className="text-[10px] font-bold bg-slate-100 border border-slate-200 rounded-lg px-1.5 py-0.5 text-slate-700"
+              className="text-xs font-semibold bg-slate-50 border border-slate-200 rounded-lg px-2 py-1 text-slate-700 cursor-pointer shrink-0"
             >
               <option value="USD">USD</option>
               <option value="EUR">EUR</option>
@@ -289,8 +283,8 @@ export const DeskFinancialsSection: React.FC<DeskFinancialsSectionProps> = ({
               <option value="INR">INR</option>
             </select>
           </div>
-          <div className="text-[10px] text-slate-400 mt-1">
-            Live Google Finance Rate Simulator
+          <div className="text-[11px] text-slate-400 mt-1">
+            Reference display conversion
           </div>
         </div>
       </div>
@@ -298,55 +292,53 @@ export const DeskFinancialsSection: React.FC<DeskFinancialsSectionProps> = ({
       {/* Internal Staff Commercial Profitability Desk (Restricted from B2B Agents) */}
       {isInternal && discountPerms.canViewInternalMargin ? (
         <>
-          <div className="bg-white rounded-3xl p-6 border border-slate-200 shadow-xs space-y-4">
-            <div className="flex items-center justify-between pb-3 border-b border-slate-100">
+          <div className="bg-white rounded-2xl p-5 border border-slate-200 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-slate-100">
               <div className="flex items-center gap-2.5">
-                <div className="p-2 rounded-xl bg-purple-50 text-purple-700">
-                  <TrendingUp className="w-5 h-5" />
-                </div>
+                <TrendingUp className="w-4 h-4 text-[#008972]" />
                 <div>
-                  <h3 className="text-sm font-black text-slate-900 flex items-center gap-2">
-                    <span>Internal Commercial Margin &amp; Profitability Realization</span>
-                    <span className="px-2 py-0.5 rounded-full text-[10px] font-black bg-purple-100 text-purple-800 border border-purple-200">
-                      Confidential
+                  <h3 className="text-sm font-semibold text-slate-900 flex items-center gap-2">
+                    <span>Internal Commercial Margin &amp; Profitability</span>
+                    <span className="px-2 py-0.5 rounded-md text-[11px] font-medium bg-slate-100 text-slate-600 border border-slate-200">
+                      Internal Only
                     </span>
                   </h3>
-                  <p className="text-[11px] text-slate-400">
-                    Strictly hidden from B2B agents and end-clients. Derived from the central booking pricing snapshot (v{latestSnapshot.version}).
+                  <p className="text-xs text-slate-500 mt-0.5">
+                    Derived from central booking pricing snapshot v{latestSnapshot.version}. Hidden from B2B agents and clients.
                   </p>
                 </div>
               </div>
 
-              <span className="text-xs font-black text-purple-800 bg-purple-50 border border-purple-200 px-3 py-1 rounded-xl">
-                Remaining Margin: {grossMarginPercent}%
+              <span className="text-xs font-semibold text-[#006b59] bg-[#00C6A6]/12 px-3 py-1 rounded-lg tabular-nums">
+                Margin: {grossMarginPercent}%
               </span>
             </div>
 
-            <div className="grid grid-cols-2 sm:grid-cols-4 gap-4 pt-2">
-              <div className="p-3.5 rounded-2xl bg-slate-50 border border-slate-200/80">
-                <span className="text-[10px] font-bold text-slate-400 uppercase block">Revised Client Selling</span>
-                <span className="text-base font-black text-slate-900 font-mono mt-0.5 block">
+            <div className="grid grid-cols-2 lg:grid-cols-4 gap-3.5">
+              <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200/70">
+                <span className="text-[11px] font-medium text-slate-500 block">Revised Client Selling</span>
+                <span className="text-base font-semibold text-slate-900 font-mono tabular-nums mt-0.5 block">
                   {formatCurrency(totalSellingPrice, booking.currency)}
                 </span>
               </div>
 
-              <div className="p-3.5 rounded-2xl bg-slate-50 border border-slate-200/80">
-                <span className="text-[10px] font-bold text-slate-400 uppercase block">Supplier Nett Commercial Cost</span>
-                <span className="text-base font-black text-rose-700 font-mono mt-0.5 block">
+              <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200/70">
+                <span className="text-[11px] font-medium text-slate-500 block">Supplier Nett Cost</span>
+                <span className="text-base font-semibold text-rose-700 font-mono tabular-nums mt-0.5 block">
                   {formatCurrency(totalCommercialCost, booking.currency)}
                 </span>
               </div>
 
-              <div className="p-3.5 rounded-2xl bg-slate-50 border border-slate-200/80">
-                <span className="text-[10px] font-bold text-slate-400 uppercase block">Remaining TheUnbound Margin</span>
-                <span className={`text-base font-black font-mono mt-0.5 block ${grossMargin < 0 ? 'text-rose-700' : 'text-emerald-700'}`}>
+              <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200/70">
+                <span className="text-[11px] font-medium text-slate-500 block">Remaining Margin</span>
+                <span className={`text-base font-semibold font-mono tabular-nums mt-0.5 block ${grossMargin < 0 ? 'text-rose-700' : 'text-emerald-700'}`}>
                   {formatCurrency(grossMargin, booking.currency)}
                 </span>
               </div>
 
-              <div className="p-3.5 rounded-2xl bg-slate-50 border border-slate-200/80">
-                <span className="text-[10px] font-bold text-slate-400 uppercase block">Estimated Net Retained (Post-Tax)</span>
-                <span className="text-base font-black text-teal-800 font-mono mt-0.5 block">
+              <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200/70">
+                <span className="text-[11px] font-medium text-slate-500 block">Estimated Net Retained</span>
+                <span className="text-base font-semibold text-[#007a66] font-mono tabular-nums mt-0.5 block">
                   {formatCurrency(netMarginRealized, booking.currency)}
                 </span>
               </div>
